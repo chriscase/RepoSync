@@ -103,6 +103,20 @@ function repoToForm(repo: Repository): EditForm {
   };
 }
 
+/** The settings the edit form submits. Path rules go back as JSON lists, or null when empty. */
+function editConfiguration(value: EditForm): PublicConfiguration {
+  const {svn_password,git_token,allowed_paths,blocked_patterns,...data}=value;
+  void svn_password;void git_token;
+  return {...data,
+    allowed_paths:allowed_paths.trim() ? JSON.stringify(allowed_paths.split('\n').map(v=>v.trim()).filter(Boolean)) : null,
+    blocked_patterns:blocked_patterns.trim() ? JSON.stringify(blocked_patterns.split('\n').map(v=>v.trim()).filter(Boolean)) : null};
+}
+
+/** Whether the pair has any stored path rule. A stored empty list is none. */
+function hasPathRules(repo: Pick<Repository, 'allowed_paths' | 'blocked_patterns'> | null | undefined): boolean {
+  return [repo?.allowed_paths, repo?.blocked_patterns].some(raw => storedListToText(raw).trim() !== '');
+}
+
 /**
  * A stored path rule list as one entry per line. A stored value that is not a JSON
  * array is shown as it is, so the form still opens and the value can be corrected.
@@ -877,13 +891,6 @@ function RepositoryDetailEditor() {
     }
   },[saveFlow.attempt?.configurationReceipt,id,queryClient]);
 
-  function editConfiguration(value: EditForm): PublicConfiguration {
-    const {svn_password,git_token,allowed_paths,blocked_patterns,...data}=value;
-    void svn_password;void git_token;
-    return {...data,
-      allowed_paths:allowed_paths.trim() ? JSON.stringify(allowed_paths.split('\n').map(v=>v.trim()).filter(Boolean)) : null,
-      blocked_patterns:blocked_patterns.trim() ? JSON.stringify(blocked_patterns.split('\n').map(v=>v.trim()).filter(Boolean)) : null};
-  }
   /** A navigation (Back works) that keeps the route's state; nothing is remounted. */
   function showSection(next: RepoSection) {
     if (next === section) return;
@@ -1225,7 +1232,7 @@ function RepositoryDetailEditor() {
               </button>
             </>
           )}
-          {(repo?.allowed_paths || repo?.blocked_patterns) && (
+          {hasPathRules(repo) && (
             <button
               type="button"
               data-testid="download-pre-commit-hook"
@@ -2966,7 +2973,7 @@ export function SyncRecordsBody({ read }: { read: { data?: { entries?: SyncRecor
 
 // Pure helpers, exported for this page's tests only.
 // eslint-disable-next-line react-refresh/only-export-components
-export { storedListToText, syncReplyLabel, normaliseRepoSection, sectionSearch, sectionNavDisplayed, repositoryStatusLine, credentialState, headerSyncSwitch, fetchPreCommitHook, saveTextDownload, skipChoiceHelp, resumeSyncConsequences, removePairWording, latePairStateWord, REPO_SECTIONS };
+export { repoToForm, editConfiguration, hasPathRules, storedListToText, syncReplyLabel, normaliseRepoSection, sectionSearch, sectionNavDisplayed, repositoryStatusLine, credentialState, headerSyncSwitch, fetchPreCommitHook, saveTextDownload, skipChoiceHelp, resumeSyncConsequences, removePairWording, latePairStateWord, REPO_SECTIONS };
 
 /* ---- Sub-components ---- */
 
