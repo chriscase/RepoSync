@@ -80,6 +80,8 @@ type EditForm = {
   auto_merge: boolean;
   allowed_paths: string;
   blocked_patterns: string;
+  /** False when the loaded pair carried no path rule fields at all; an empty field then means "leave as stored". */
+  path_rules_known?: boolean;
 };
 
 function repoToForm(repo: Repository): EditForm {
@@ -100,16 +102,22 @@ function repoToForm(repo: Repository): EditForm {
     auto_merge: repo.auto_merge,
     allowed_paths: storedListToText(repo.allowed_paths),
     blocked_patterns: storedListToText(repo.blocked_patterns),
+    path_rules_known: repo.allowed_paths !== undefined && repo.blocked_patterns !== undefined,
   };
 }
 
-/** The settings the edit form submits. Path rules go back as JSON lists, or null when empty. */
+/**
+ * The settings the edit form submits. Path rules go back as JSON lists. An empty field
+ * clears the stored rules (null), unless the pair was loaded without its rules: then the
+ * field is left out, which the save treats as unchanged.
+ */
 function editConfiguration(value: EditForm): PublicConfiguration {
-  const {svn_password,git_token,allowed_paths,blocked_patterns,...data}=value;
+  const {svn_password,git_token,allowed_paths,blocked_patterns,path_rules_known,...data}=value;
   void svn_password;void git_token;
-  return {...data,
-    allowed_paths:allowed_paths.trim() ? JSON.stringify(allowed_paths.split('\n').map(v=>v.trim()).filter(Boolean)) : null,
-    blocked_patterns:blocked_patterns.trim() ? JSON.stringify(blocked_patterns.split('\n').map(v=>v.trim()).filter(Boolean)) : null};
+  const rules=(text:string)=>text.trim()
+    ? JSON.stringify(text.split('\n').map(v=>v.trim()).filter(Boolean))
+    : path_rules_known===false ? undefined : null;
+  return {...data,allowed_paths:rules(allowed_paths),blocked_patterns:rules(blocked_patterns)};
 }
 
 /** Whether the pair has any stored path rule. A stored empty list is none. */

@@ -24,6 +24,22 @@ describe('pair edit form round trip', () => {
     expect(sent.allowed_paths).toBeNull();
     expect(sent.blocked_patterns).toBeNull();
   });
+  it('does not clear rules it was never shown', () => {
+    // A reply without the fields must not turn into an instruction to clear them.
+    const { allowed_paths, blocked_patterns, ...partial } = repo();
+    void allowed_paths; void blocked_patterns;
+    const sent = editConfiguration(repoToForm(partial as Repository));
+    expect(sent.allowed_paths).toBeUndefined();
+    expect(sent.blocked_patterns).toBeUndefined();
+    expect(JSON.parse(JSON.stringify(sent))).not.toHaveProperty('allowed_paths');
+    expect(sent).not.toHaveProperty('path_rules_known');
+  });
+  it('still sends rules typed into a form that was loaded without them', () => {
+    const { allowed_paths, blocked_patterns, ...partial } = repo();
+    void allowed_paths; void blocked_patterns;
+    const form = { ...repoToForm(partial as Repository), allowed_paths: 'src/' };
+    expect(editConfiguration(form).allowed_paths).toBe('["src/"]');
+  });
   it('keeps the other settings and never sends the secret fields', () => {
     const sent = editConfiguration(repoToForm(repo({ poll_interval_secs: 300, auto_merge: false })));
     expect(sent).toMatchObject({ name: 'Pair', git_branch: 'main', poll_interval_secs: 300, auto_merge: false });
@@ -38,5 +54,7 @@ describe('path rules present', () => {
     expect(hasPathRules(repo({ allowed_paths: '[]', blocked_patterns: '[]' }))).toBe(false);
     expect(hasPathRules(repo({ blocked_patterns: '["*.key"]' }))).toBe(true);
     expect(hasPathRules(null)).toBe(false);
+    // A stored value that is not a list still counts: the pair page flags it separately.
+    expect(hasPathRules(repo({ allowed_paths: 'src/' }))).toBe(true);
   });
 });
