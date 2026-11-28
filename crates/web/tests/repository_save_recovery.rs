@@ -838,6 +838,51 @@ async fn manual_sync_names_the_stored_setting_that_blocks_sync() {
     server.abort();
 }
 
+/// The pair page reads the detail and sends its settings back on save. The
+/// stored path rules must survive that round trip when they were not edited.
+#[tokio::test]
+async fn resending_the_detail_on_save_keeps_the_stored_path_rules() {
+    let (addr, state, server, _tmp) = save_fixture(&[]).await;
+    let client = authed_client();
+    let created = create(
+        &client,
+        addr,
+        &create_body(&uuid::Uuid::new_v4().to_string()),
+    )
+    .await;
+    let id = created["id"].as_str().unwrap();
+    let mut model = state.db.get_repository(id).unwrap().unwrap();
+    model.allowed_paths = Some("[\"src/\",\"docs/my file.md\"]".into());
+    model.blocked_patterns = Some("[\"*.key\"]".into());
+    state.db.update_repository(&model).unwrap();
+
+    let endpoint = format!("http://{addr}/api/repos/{id}");
+    let detail: serde_json::Value = client
+        .get(&endpoint)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let body = serde_json::json!({
+        "save_request_id": uuid::Uuid::new_v4().to_string(),
+        "expected_updated_at": detail["updated_at"],
+        "name": "Renamed",
+        "poll_interval_secs": 300,
+        "allowed_paths": detail["allowed_paths"],
+        "blocked_patterns": detail["blocked_patterns"],
+    });
+    let response = client.put(&endpoint).json(&body).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+
+    let stored = state.db.get_repository(id).unwrap().unwrap();
+    assert_eq!(stored.name, "Renamed");
+    assert_eq!(stored.allowed_paths, model.allowed_paths);
+    assert_eq!(stored.blocked_patterns, model.blocked_patterns);
+    server.abort();
+}
+
 /// A pair held until a write is reconciled is skipped by the scheduler, so
 /// a manual sync request for it is not queued and the reply says why.
 #[tokio::test]
