@@ -1347,6 +1347,12 @@ async fn trigger_sync(
             "held",
             "Sync is held until an unconfirmed write is reconciled for this repository",
         ))
+    } else if sync_held_by_branch_pair_publish(db, &id, repo.parent_id.as_deref())? {
+        Some((
+            "publishing",
+            "A branch pair is being published for this repository. Sync starts again when \
+             that finishes or is reconciled",
+        ))
     } else if let Some(not_ready) = sync_not_ready_after_import(db, &id) {
         Some(not_ready)
     } else {
@@ -1438,6 +1444,30 @@ fn sync_held_for_reconciliation(db: &Database, repo_id: &str) -> Result<bool, Ap
             op.state == GitPushOperationState::ReconciliationRequired && !op.resume_authorized
         });
     Ok(commit_held || push_held)
+}
+
+/// Whether an unfinished branch-pair publish owns this pair: one it started as
+/// the parent, or the one that is creating it as the child. The scheduler
+/// skips the pair for as long as that lasts.
+fn sync_held_by_branch_pair_publish(
+    db: &Database,
+    repo_id: &str,
+    parent_id: Option<&str>,
+) -> Result<bool, AppError> {
+    let unfinished = |owner: &str| {
+        db.latest_late_pair_publish_operation(owner)
+            .map(|op| op.filter(|op| !op.state.is_terminal()))
+            .map_err(|e| AppError::Internal(e.to_string()))
+    };
+    if unfinished(repo_id)?.is_some() {
+        return Ok(true);
+    }
+    Ok(match parent_id {
+        Some(parent_id) => {
+            unfinished(parent_id)?.is_some_and(|op| op.child_repo_id.as_deref() == Some(repo_id))
+        }
+        None => false,
+    })
 }
 
 fn reject_held_import(db: &Database, repo_id: &str) -> Result<(), AppError> {
