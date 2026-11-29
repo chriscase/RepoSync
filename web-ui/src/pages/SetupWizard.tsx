@@ -383,8 +383,8 @@ function AdminSetupWizard() {
     setSaveWarnings([]);
     try {
       const payload = {
-        // The form checks these two trimmed; send them the same way, since the
-        // server refuses an address with stray spaces.
+        // The form checks these trimmed; send them the same way, since the server
+        // refuses an address, trunk path or repository name with stray spaces.
         svn_url: data.svn_url.trim(),
         svn_username: data.svn_username,
         svn_password: data.svn_password || undefined,
@@ -392,12 +392,12 @@ function AdminSetupWizard() {
         // cleared ones included, so the server can say which were not applied.
         svn_password_env: data.svn_password_env,
         svn_layout: data.svn_layout,
-        svn_trunk_path: data.svn_trunk_path,
+        svn_trunk_path: data.svn_trunk_path.trim(),
         svn_branches_path: data.svn_branches_path,
         svn_tags_path: data.svn_tags_path,
         git_provider: data.git_provider,
         git_api_url: data.git_api_url.trim(),
-        git_repo: data.git_repo,
+        git_repo: data.git_repo.trim(),
         git_token: data.git_token || undefined,
         git_token_env: data.git_token_env,
         git_default_branch: data.git_default_branch,

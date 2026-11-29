@@ -500,6 +500,14 @@ async fn an_unusable_svn_or_git_api_address_is_refused_before_anything_is_writte
         assert!(text.contains(names), "{svn:?} {trunk:?} {api:?}: {text}");
         assert!(!text.contains("hunter2"), "{text}");
     }
+    for name in ["org/repo ", " org/repo", "org/my repo", "org/repo\t"] {
+        let mut body = apply_body(None, hostile());
+        body["git_repo"] = json!(name);
+        let (status, json) = apply(&f, body).await;
+        let text = json.to_string();
+        assert_eq!(status, 400, "{name:?}: {text}");
+        assert!(text.contains("Git repository name"), "{name:?}: {text}");
+    }
     assert!(f.state.db.list_repositories().unwrap().is_empty());
     assert!(!f.tmp.path().join("identity-mappings.toml").exists());
     assert!(f
