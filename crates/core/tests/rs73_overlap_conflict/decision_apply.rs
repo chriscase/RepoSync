@@ -676,8 +676,8 @@ async fn rs73_the_decision_on_the_new_conflict_is_applied_and_the_old_one_stays_
     assert_eq!(apply_state(&fx, &first).0, ConflictApplyState::Superseded);
 }
 
-/// Two decisions wait on the same unchanged file: one made while the engine was not
-/// applying decisions, and a later one on the row the engine recorded in the meantime.
+/// Two decisions were recorded on the same unchanged file while the engine was not
+/// applying them, the later one on the row the engine recorded in the meantime.
 /// Only the later one is written; the earlier one is closed and says why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rs73_of_two_waiting_decisions_on_one_file_only_the_newer_is_applied() {
