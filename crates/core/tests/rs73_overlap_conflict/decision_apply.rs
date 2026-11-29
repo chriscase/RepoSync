@@ -981,6 +981,13 @@ async fn rs73_a_rename_away_from_an_edited_file_is_decided_as_an_edit_against_a_
         let row = fx.engine.db().get_conflict_entry(&id).unwrap();
         assert_eq!(row.conflict_type, "edit_delete", "{resolution}");
         assert!(decide(&fx, &id, resolution, None, true), "{resolution}");
+        let request = fx
+            .engine
+            .db()
+            .conflict_apply(REPO_ID, &id)
+            .unwrap()
+            .unwrap();
+        assert!(request.git_absent && !request.svn_absent, "{resolution}");
         for _ in 0..3 {
             fx.engine
                 .run_sync_cycle()
@@ -1027,7 +1034,7 @@ async fn rs73_an_edit_then_a_delete_on_one_side_is_closed_with_its_own_reason() 
     git_cli(&fx.developer, &["commit", "-am", "Git edits shared line"]);
     git_cli(&fx.developer, &["push", "origin", "main"]);
     let svn_before = svn_youngest(&fx.svn_root);
-    let git_before = head_sha(&fx.developer);
+    let git_before = git_output(&fx.bare, &["rev-parse", "refs/heads/main"]);
 
     let id = hold(&fx).await;
     let row = fx.engine.db().get_conflict_entry(&id).unwrap();
@@ -1050,5 +1057,9 @@ async fn rs73_an_edit_then_a_delete_on_one_side_is_closed_with_its_own_reason() 
             .unwrap(),
         GIT_EDIT
     );
-    assert_eq!(head_sha(&fx.developer), git_before);
+    assert_eq!(
+        git_output(&fx.bare, &["rev-parse", "refs/heads/main"]),
+        git_before,
+        "the Git branch moved"
+    );
 }
