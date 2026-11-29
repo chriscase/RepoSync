@@ -635,7 +635,10 @@ async fn rs73_a_side_that_does_not_hold_the_decided_content_is_reported_as_faile
     let (state, detail) = apply_state(&fx, &id);
     assert_eq!(state, ConflictApplyState::Failed, "{detail:?}");
     let detail = detail.unwrap();
-    assert!(detail.contains("not hold the decided content"), "{detail}");
+    assert!(
+        detail.contains("SVN and Git do not hold the decided content"),
+        "{detail}"
+    );
     assert_eq!(
         fx.state(),
         before,
