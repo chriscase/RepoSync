@@ -919,7 +919,30 @@ async fn manual_sync_audit_entry_names_the_user_and_the_pair() {
     let id = created["id"].as_str().unwrap();
 
     // From here on sessions belong to users.
-    actor_session(&state, "dana-token", "admin");
+    let now = chrono::Utc::now();
+    state
+        .db
+        .insert_user(&reposync_core::models::User {
+            id: "user-id-1".into(),
+            username: "dana".into(),
+            display_name: "Dana".into(),
+            email: "dana@example.invalid".into(),
+            password_hash: "unused".into(),
+            role: "admin".into(),
+            enabled: true,
+            created_at: now.to_rfc3339(),
+            updated_at: now.to_rfc3339(),
+        })
+        .unwrap();
+    state
+        .db
+        .insert_session(&reposync_core::models::Session {
+            token: "dana-token".into(),
+            user_id: "user-id-1".into(),
+            created_at: now.to_rfc3339(),
+            expires_at: (now + chrono::Duration::hours(1)).to_rfc3339(),
+        })
+        .unwrap();
     let dana = reqwest::Client::new();
     let ask = || {
         dana.post(format!("http://{addr}/api/repos/{id}/sync"))
@@ -950,11 +973,7 @@ async fn manual_sync_audit_entry_names_the_user_and_the_pair() {
                     .starts_with(starts)
             })
             .unwrap_or_else(|| panic!("no entry '{starts}': {entries:?}"));
-        assert_eq!(
-            entry.author.as_deref(),
-            Some("actor-dana-token"),
-            "{entry:?}"
-        );
+        assert_eq!(entry.author.as_deref(), Some("dana"), "{entry:?}");
         assert_eq!(entry.repo_id.as_deref(), Some(id), "{entry:?}");
     }
     // The repository filter of the audit listing finds them.
