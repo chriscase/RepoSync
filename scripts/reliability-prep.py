@@ -65,6 +65,13 @@ CORE_FIXTURE_PATHS = (
     "crates/core/tests/fixtures/pair_refresh_http_server.py",
 )
 STARTUP_FIXTURE_PATH = "crates/cli/tests/fixtures/startup_provider.py"
+# Read-only data that named tests open through their compile-time checkout
+# path. Enrolled byte for byte when the source has it; never a source tree.
+CHECKOUT_DATA = (
+    "scripts/fixtures/docker-ui-qualify-invalid.toml",
+    "scripts/fixtures/docker-ui-qualify-synthetic.toml",
+    "scripts/git_operation_request.py",
+)
 
 
 def strict_json_loads(text):
@@ -270,7 +277,7 @@ def stage_old_adapter(source, tests):
     inputs = strict_json_loads(manifest.read_text())
     relative = "scripts/legacy_import_generator.rs"
     target = tests.parent / "reliability-runtime-inputs" / relative
-    target.parent.mkdir()
+    target.parent.mkdir(exist_ok=True)
     data = source.read_bytes()
     target.write_bytes(data)
     target.chmod(0o444)
@@ -397,6 +404,14 @@ def package(source, destination, applications=None, fixtures=None, runtime_root=
             stage(path, relative, "fixture", fixture_provenance={
                 "origin": "source_archive", "archive": {"state": "present", **blob_identity(path)},
                 "fallback_allowed": False})
+        for relative in CHECKOUT_DATA:
+            path = root / relative
+            if not path.exists() and not path.is_symlink():
+                require_absent(staging, relative)
+                continue
+            stage(path, relative, "fixture")
+            (staging / relative).chmod(0o444)
+            files[relative]["mode"] = 0o444
         inputs = {"schema": 2, "files": files,
                   "absent_fixtures": sorted(absent, key=lambda item: item["path"]),
                   "historical_admission": provenance["historical_admission"]}
@@ -638,6 +653,32 @@ def self_test():
         assert sealed == {"kind": "fixture", "bytes": staged.stat().st_size, "mode": 0o444,
                           "sha256": sha(repo / relative)}
         assert stat.S_IMODE(staged.stat().st_mode) == 0o444 and sha(staged) == sealed["sha256"]
+        assert not set(CHECKOUT_DATA) & set(enrolled["files"])
+        container = (repo / "scripts/reliability-container.sh").read_text()
+        assert all(relative in container for relative in CHECKOUT_DATA), "container script omits checkout data"
+        for relative in CHECKOUT_DATA:
+            (root / relative).parent.mkdir(parents=True, exist_ok=True)
+            (root / relative).write_text(f"# checkout data control {relative}\n")
+        (root / CHECKOUT_DATA[-1]).chmod(0o755)
+        package(source, root / "with-data", apps, fixtures)
+        sealed = json.loads((root / "with-data/runtime-inputs.json").read_text())["files"]
+        for relative in CHECKOUT_DATA:
+            staged = root / "reliability-runtime-inputs" / relative
+            assert sealed[relative] == {"kind": "fixture", "bytes": staged.stat().st_size, "mode": 0o444,
+                                        "sha256": sha(root / relative)}
+            assert stat.S_IMODE(staged.stat().st_mode) == 0o444
+            (root / relative).unlink()
+            staged.chmod(0o644)
+            staged.unlink()
+        link = root / CHECKOUT_DATA[0]
+        link.symlink_to(repo / "Cargo.toml")
+        try:
+            package(source, root / "linked-data", apps, fixtures)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("symlinked checkout data accepted")
+        link.unlink()
         startup.unlink()
         manifest = json.loads((root / "valid/binaries.json").read_text())
         assert manifest == {"reposync_core": "deps/reposync_core-123", "reposync-core": "deps/reposync_core-123"}

@@ -19,5 +19,7 @@ web-ui/dist
 !docs/reliability/fixtures/
 !docs/reliability/fixtures/Cargo.lock
 !docs/reliability/required-cases.json
+!checkout-data/
+!checkout-data/**
 !legacy-old/
 !legacy-old/**
