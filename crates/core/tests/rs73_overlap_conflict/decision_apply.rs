@@ -815,3 +815,251 @@ async fn rs73_a_manual_edit_decides_an_edit_against_a_delete() {
     edit_delete_applies(true, "custom", Some(CUSTOM), Some(CUSTOM)).await;
     edit_delete_applies(false, "custom", Some(CUSTOM), Some(CUSTOM)).await;
 }
+
+fn svn_rm(fx: &Fixture, path: &str, message: &str) {
+    run_ok(
+        Command::new("svn").args(["rm", fx.wc.join(path).to_str().unwrap()]),
+        "svn rm",
+    );
+    run_ok(
+        Command::new("svn").args([
+            "commit",
+            "-m",
+            message,
+            fx.wc.to_str().unwrap(),
+            "--non-interactive",
+        ]),
+        "svn commit",
+    );
+}
+
+/// A decision to delete, stopped after the Git half and before the SVN half, is still a
+/// decision to delete after a restart. Where Git deleted the file, SVN's copy is removed;
+/// where SVN deleted it, Git's edit is not written back into SVN.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_a_delete_decision_interrupted_before_the_svn_half_is_finished_after_restart() {
+    use sha2::{Digest, Sha256};
+    for git_deletes in [true, false] {
+        let case = format!("git_deletes={git_deletes}");
+        let mut fx = Fixture::new().await;
+        reopen(&mut fx, true);
+        edit_against_delete(&fx, git_deletes);
+        let git_sha = head_sha(&fx.developer);
+        let id = hold(&fx).await;
+        let deleting_side = if git_deletes {
+            "accept_git"
+        } else {
+            "accept_svn"
+        };
+        assert!(decide(&fx, &id, deleting_side, None, true), "{case}");
+
+        let pause = format!(
+            "REPOSYNC_TEST_BEFORE_GIT_TO_SVN_CHECKOUT_{git_sha}_{}",
+            hex::encode(Sha256::digest(fx.bridge.to_string_lossy().as_bytes()))
+        );
+        std::env::set_var(&pause, fx.tmp.path().join("no-such-directory"));
+        let interrupted = fx.engine.run_sync_cycle().await;
+        std::env::remove_var(&pause);
+        assert!(interrupted.is_err(), "{case}: {interrupted:?}");
+        // The Git half is done; SVN is as it was before its half.
+        assert!(!git_has(&fx, "shared.txt"), "{case}");
+        assert_eq!(svn_has(&fx, "shared.txt"), git_deletes, "{case}");
+        assert!(!svn_has(&fx, "beside.txt"), "{case}");
+        assert_eq!(
+            apply_state(&fx, &id).0,
+            ConflictApplyState::Applying,
+            "{case}"
+        );
+
+        reopen(&mut fx, false);
+        fx.engine
+            .run_sync_cycle()
+            .await
+            .unwrap_or_else(|error| panic!("{case}: the resumed cycle failed: {error:?}"));
+        assert!(!svn_has(&fx, "shared.txt"), "{case}: SVN has the file");
+        assert!(!git_has(&fx, "shared.txt"), "{case}");
+        assert_eq!(svn_file(&fx, "beside.txt"), "beside", "{case}");
+        for _ in 0..2 {
+            fx.engine
+                .run_sync_cycle()
+                .await
+                .unwrap_or_else(|error| panic!("{case}: a later cycle failed: {error:?}"));
+        }
+        let (state, detail) = apply_state(&fx, &id);
+        assert_eq!(state, ConflictApplyState::Applied, "{case}: {detail:?}");
+        assert!(
+            !svn_has(&fx, "shared.txt") && !git_has(&fx, "shared.txt"),
+            "{case}"
+        );
+    }
+}
+
+/// The editing side changed the file in two pending changes. A decision to delete covers
+/// both of them, and neither brings the file back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_a_delete_decision_covers_every_pending_edit_of_the_file() {
+    for git_deletes in [true, false] {
+        let case = format!("git_deletes={git_deletes}");
+        let mut fx = Fixture::new().await;
+        reopen(&mut fx, true);
+        svn_update(&fx.wc);
+        if git_deletes {
+            svn_commit_file(&fx.wc, "shared.txt", SVN_EDIT, "SVN edits shared line");
+            svn_commit_file(
+                &fx.wc,
+                "shared.txt",
+                "alpha\nSVN edited it twice\nomega\n",
+                "SVN edits it again",
+            );
+            git_cli(&fx.developer, &["rm", "-q", "--", "shared.txt"]);
+            git_cli(&fx.developer, &["commit", "-m", "Git deletes the file"]);
+        } else {
+            svn_rm(&fx, "shared.txt", "SVN deletes the file");
+            std::fs::write(fx.developer.join("shared.txt"), GIT_EDIT).unwrap();
+            git_cli(&fx.developer, &["commit", "-am", "Git edits shared line"]);
+            std::fs::write(
+                fx.developer.join("shared.txt"),
+                "alpha\nGit edited it twice\nomega\n",
+            )
+            .unwrap();
+            git_cli(&fx.developer, &["commit", "-am", "Git edits it again"]);
+        }
+        git_cli(&fx.developer, &["push", "origin", "main"]);
+
+        let id = hold(&fx).await;
+        let deleting_side = if git_deletes {
+            "accept_git"
+        } else {
+            "accept_svn"
+        };
+        assert!(decide(&fx, &id, deleting_side, None, true), "{case}");
+        fx.engine
+            .run_sync_cycle()
+            .await
+            .unwrap_or_else(|error| panic!("{case}: the applying cycle failed: {error:?}"));
+        let apply = fx
+            .engine
+            .db()
+            .conflict_apply(REPO_ID, &id)
+            .unwrap()
+            .unwrap();
+        assert!(apply.delete, "{case}");
+        assert_eq!(
+            (apply.svn_revs.len(), apply.git_shas.len()),
+            if git_deletes { (2, 1) } else { (1, 2) },
+            "{case}: {apply:?}"
+        );
+        for _ in 0..2 {
+            fx.engine
+                .run_sync_cycle()
+                .await
+                .unwrap_or_else(|error| panic!("{case}: a later cycle failed: {error:?}"));
+        }
+        assert!(!svn_has(&fx, "shared.txt"), "{case}: SVN has the file");
+        assert!(!git_has(&fx, "shared.txt"), "{case}: Git has the file");
+        let (state, detail) = apply_state(&fx, &id);
+        assert_eq!(state, ConflictApplyState::Applied, "{case}: {detail:?}");
+    }
+}
+
+/// Git renames the file while SVN edits it. That is held as an edit against a delete of
+/// the old path. Either decision settles the old path on both sides, and the new path
+/// crosses over as an ordinary added file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_a_rename_away_from_an_edited_file_is_decided_as_an_edit_against_a_delete() {
+    for (resolution, kept) in [("accept_git", None), ("accept_svn", Some(SVN_EDIT))] {
+        let mut fx = Fixture::new().await;
+        reopen(&mut fx, true);
+        let original = git_file(&fx, "shared.txt");
+        svn_update(&fx.wc);
+        svn_commit_file(&fx.wc, "shared.txt", SVN_EDIT, "SVN edits shared line");
+        git_cli(&fx.developer, &["mv", "shared.txt", "moved.txt"]);
+        git_cli(&fx.developer, &["commit", "-m", "Git renames the file"]);
+        git_cli(&fx.developer, &["push", "origin", "main"]);
+
+        let id = hold(&fx).await;
+        let row = fx.engine.db().get_conflict_entry(&id).unwrap();
+        assert_eq!(row.conflict_type, "edit_delete", "{resolution}");
+        assert!(decide(&fx, &id, resolution, None, true), "{resolution}");
+        let request = fx
+            .engine
+            .db()
+            .conflict_apply(REPO_ID, &id)
+            .unwrap()
+            .unwrap();
+        assert!(request.git_absent && !request.svn_absent, "{resolution}");
+        for _ in 0..3 {
+            fx.engine
+                .run_sync_cycle()
+                .await
+                .unwrap_or_else(|error| panic!("{resolution}: a cycle failed: {error:?}"));
+        }
+        match kept {
+            Some(text) => {
+                assert_eq!(svn_file(&fx, "shared.txt"), text.trim_end(), "{resolution}");
+                assert_eq!(git_file(&fx, "shared.txt"), text, "{resolution}");
+            }
+            None => {
+                assert!(!svn_has(&fx, "shared.txt"), "{resolution}");
+                assert!(!git_has(&fx, "shared.txt"), "{resolution}");
+            }
+        }
+        // The renamed file holds what Git renamed: the content from before SVN's edit.
+        assert_eq!(git_file(&fx, "moved.txt"), original, "{resolution}");
+        assert_eq!(
+            svn_file(&fx, "moved.txt"),
+            original.trim_end(),
+            "{resolution}"
+        );
+        let (state, detail) = apply_state(&fx, &id);
+        assert_eq!(
+            state,
+            ConflictApplyState::Applied,
+            "{resolution}: {detail:?}"
+        );
+    }
+}
+
+/// SVN edits the file and deletes it in a second pending revision while Git edits it. The
+/// path is then held as two kinds of conflict, which one decision cannot cover: the
+/// request is closed with that reason, nothing is written, and the conflict stays held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_an_edit_then_a_delete_on_one_side_is_closed_with_its_own_reason() {
+    let mut fx = Fixture::new().await;
+    reopen(&mut fx, true);
+    svn_update(&fx.wc);
+    svn_commit_file(&fx.wc, "shared.txt", SVN_EDIT, "SVN edits shared line");
+    svn_rm(&fx, "shared.txt", "SVN deletes the file");
+    std::fs::write(fx.developer.join("shared.txt"), GIT_EDIT).unwrap();
+    git_cli(&fx.developer, &["commit", "-am", "Git edits shared line"]);
+    git_cli(&fx.developer, &["push", "origin", "main"]);
+    let svn_before = svn_youngest(&fx.svn_root);
+    let git_before = git_output(&fx.bare, &["rev-parse", "refs/heads/main"]);
+
+    let id = hold(&fx).await;
+    let row = fx.engine.db().get_conflict_entry(&id).unwrap();
+    assert_eq!(row.conflict_type, "edit_delete");
+    assert!(decide(&fx, &id, "accept_git", None, true));
+    match fx.engine.run_sync_cycle().await {
+        Err(SyncError::UnresolvableConflict { file_path, .. }) => {
+            assert_eq!(file_path, "shared.txt")
+        }
+        other => panic!("expected the conflict to be held again, got {other:?}"),
+    }
+    let (state, detail) = apply_state(&fx, &id);
+    assert_eq!(state, ConflictApplyState::Superseded, "{detail:?}");
+    let detail = detail.unwrap_or_default();
+    assert!(detail.contains("in separate changes"), "{detail}");
+    assert!(detail.contains("nothing was written"), "{detail}");
+    assert_eq!(svn_youngest(&fx.svn_root), svn_before);
+    assert_eq!(
+        String::from_utf8(tracked_tree_at(&fx.bare, "refs/heads/main")["shared.txt"].clone())
+            .unwrap(),
+        GIT_EDIT
+    );
+    assert_eq!(
+        git_output(&fx.bare, &["rev-parse", "refs/heads/main"]),
+        git_before,
+        "the Git branch moved"
+    );
+}

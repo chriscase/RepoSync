@@ -186,7 +186,8 @@ first cycle after the service starts again. `reposync personal conflicts resolve
   against a delete, and can be decided as one: the old path is deleted or restored as
   decided and the new path crosses over as usual. The page says "deleted" although the
   file was renamed, and the other side's edit is not carried into the new path.
-- A file one side edited and then deleted in separate pending revisions. The page offers
+- A file one side edited and then deleted, or deleted and added again, in separate
+  pending revisions. The page offers
   the decision, the engine closes it as `superseded` with that reason, and nothing is
   written. Settle the file by hand in both repositories.
 - An edit against a delete where the remaining file has no stored text (binary, too
