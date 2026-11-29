@@ -12,6 +12,7 @@ mod status;
 mod svn_hook;
 mod svn_recovery;
 mod svn_recovery_args;
+mod sync_now_guard;
 mod upgrade_preflight;
 
 use std::path::PathBuf;
@@ -155,7 +156,8 @@ enum ConflictsAction {
 
 #[derive(Subcommand, Debug)]
 enum SyncAction {
-    /// Trigger an immediate sync cycle.
+    /// Run one sync cycle for the configuration file's pair. Refused once the
+    /// service has registered a pair; use Sync Now in the service instead.
     Now,
 }
 
@@ -554,6 +556,10 @@ fn cmd_conflicts(db: &Database, action: ConflictsAction, apply_decisions: bool) 
 async fn cmd_sync(db: Database, config: &AppConfig, action: SyncAction) -> Result<()> {
     match action {
         SyncAction::Now => {
+            // Before anything is opened or written.
+            if let Some(refusal) = sync_now_guard::refusal(&db)? {
+                anyhow::bail!(refusal);
+            }
             println!("Triggering immediate sync cycle...");
             println!();
 
