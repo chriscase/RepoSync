@@ -4049,6 +4049,21 @@ impl RepositorySettingsUpdate {
         self.git_branch.as_deref()
     }
 
+    /// The SVN address this edit sets, if it sets one.
+    pub fn svn_url(&self) -> Option<&str> {
+        self.svn_url.as_deref()
+    }
+
+    /// The SVN branch this edit sets, if it sets one.
+    pub fn svn_branch(&self) -> Option<&str> {
+        self.svn_branch.as_deref()
+    }
+
+    /// The Git API address this edit sets, if it sets one.
+    pub fn git_api_url(&self) -> Option<&str> {
+        self.git_api_url.as_deref()
+    }
+
     /// The LFS threshold in MB this edit sets, if it sets one.
     pub fn lfs_threshold_mb(&self) -> Option<i64> {
         self.lfs_threshold_mb

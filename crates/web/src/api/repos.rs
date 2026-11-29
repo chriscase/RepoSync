@@ -475,6 +475,8 @@ async fn create_repo(
     }
     require_valid_git_branch(&body.git_branch)?;
     require_valid_lfs_threshold(body.lfs_threshold_mb)?;
+    require_usable_svn_address(&body.svn_url, &body.svn_branch)?;
+    require_usable_git_api_url(&body.git_api_url)?;
 
     let payload = serde_json::to_vec(&body).map_err(|e| AppError::Internal(e.to_string()))?;
     let request_id = body.save_request_id.clone();
@@ -563,6 +565,24 @@ fn require_valid_lfs_threshold(mb: i64) -> Result<(), AppError> {
     }
 }
 
+/// Refuse an SVN address and branch sync could not build a branch URL from.
+fn require_usable_svn_address(svn_url: &str, svn_branch: &str) -> Result<(), AppError> {
+    match reposync_core::models::svn_branch_address_problem(svn_url, svn_branch) {
+        None => Ok(()),
+        Some(problem) => Err(AppError::BadRequest(format!(
+            "svn_url or svn_branch is not usable: {problem}"
+        ))),
+    }
+}
+
+/// Refuse a Git API address that is not a plain http(s) or file URL. Empty is allowed.
+fn require_usable_git_api_url(value: &str) -> Result<(), AppError> {
+    match crate::api::setup::git_api_address_problem(value, true) {
+        None => Ok(()),
+        Some(problem) => Err(AppError::BadRequest(format!("git_api_url {problem}"))),
+    }
+}
+
 /// Refuse a pair Git branch the engine could not fetch or push.
 fn require_valid_git_branch(name: &str) -> Result<(), AppError> {
     match reposync_core::git::git_branch_name_problem(name) {
@@ -631,8 +651,13 @@ async fn update_repo(
     writable?;
     // Only a changed branch is checked, so a pair saved before this check
     // with a name Git refuses can still have its other settings edited.
-    // The same holds for the LFS threshold.
-    if body.git_branch().is_some() || body.lfs_threshold_mb().is_some() {
+    // The same holds for the LFS threshold and the two addresses.
+    if body.git_branch().is_some()
+        || body.lfs_threshold_mb().is_some()
+        || body.svn_url().is_some()
+        || body.svn_branch().is_some()
+        || body.git_api_url().is_some()
+    {
         let stored = db
             .get_repository(&id)
             .map_err(|e| AppError::Internal(e.to_string()))?;
@@ -644,6 +669,18 @@ async fn update_repo(
         if let Some(mb) = body.lfs_threshold_mb() {
             if stored.as_ref().map(|r| r.lfs_threshold_mb) != Some(mb) {
                 require_valid_lfs_threshold(mb)?;
+            }
+        }
+        if let Some(stored) = stored.as_ref() {
+            let svn_url = body.svn_url().unwrap_or(&stored.svn_url);
+            let svn_branch = body.svn_branch().unwrap_or(&stored.svn_branch);
+            if svn_url != stored.svn_url || svn_branch != stored.svn_branch {
+                require_usable_svn_address(svn_url, svn_branch)?;
+            }
+            if let Some(api) = body.git_api_url() {
+                if api != stored.git_api_url {
+                    require_usable_git_api_url(api)?;
+                }
             }
         }
     }

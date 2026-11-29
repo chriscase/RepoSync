@@ -425,6 +425,17 @@ pub fn lfs_threshold_mb_problem(mb: i64) -> Option<String> {
     }
 }
 
+/// Why sync cannot build a branch URL from a pair's SVN address and branch,
+/// or `None` when it can. The text never contains the address itself.
+pub fn svn_branch_address_problem(svn_url: &str, svn_branch: &str) -> Option<String> {
+    let error = crate::svn::operand::configured_branch_url(svn_url, svn_branch).err()?;
+    let detail = match &error {
+        crate::errors::SvnError::WorkingCopyError { detail, .. } => detail.clone(),
+        other => other.to_string(),
+    };
+    Some(crate::errors::redact_vcs_error_detail(&detail))
+}
+
 impl Repository {
     /// The LFS threshold in bytes; 0 when LFS is disabled. A stored value
     /// from before the bound saturates instead of overflowing.
@@ -442,18 +453,9 @@ impl Repository {
         if let Some(problem) = crate::git::git_branch_name_problem(&self.git_branch) {
             return Some(format!("git_branch {problem}"));
         }
-        if let Err(error) =
-            crate::svn::operand::configured_branch_url(&self.svn_url, &self.svn_branch)
-        {
+        if let Some(problem) = svn_branch_address_problem(&self.svn_url, &self.svn_branch) {
             // The URL is built from both settings, so either can be at fault.
-            let detail = match &error {
-                crate::errors::SvnError::WorkingCopyError { detail, .. } => detail.clone(),
-                other => other.to_string(),
-            };
-            return Some(format!(
-                "svn_url or svn_branch is not usable: {}",
-                crate::errors::redact_vcs_error_detail(&detail)
-            ));
+            return Some(format!("svn_url or svn_branch is not usable: {problem}"));
         }
         for (setting, raw) in [
             ("allowed_paths", self.allowed_paths.as_deref()),
