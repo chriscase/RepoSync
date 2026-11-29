@@ -173,11 +173,17 @@ the remaining direction sync the commit's own content over the decided content.
 `reposync conflicts resolve <id> --accept svn|git` records a decision the same way the page
 does. It is refused when the conflict is already resolved or dismissed, and nothing is
 changed. With the setting on it asks the engine to write the chosen side, under the same
-rules as above. The decision is recorded as made by `cli`. The command cannot record a
-manual edit. It makes no version check: it decides the conflict as stored at that moment,
+rules as above. The decision is recorded as made by `cli`. It makes no version check: it decides the conflict as stored at that moment,
 which may be newer than what `conflicts show` printed. It needs the data directory's
 writer lock, so it runs while the service is stopped, and the request is picked up by the
 first cycle after the service starts again. `reposync personal conflicts resolve` records only.
+
+`reposync conflicts resolve <id> --content-file <path>` records a manual edit: the file's
+text is the resolved content, stored exactly as the page's manual edit stores it. Give
+either `--accept` or `--content-file`, not both. The file must be UTF-8 text with no NUL
+byte and at most 1 MiB; otherwise the command stops and nothing is changed. An empty file
+decides that the file is empty, not that it is deleted. The Personal command has no
+`--content-file`.
 
 ### Not handled
 
