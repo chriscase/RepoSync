@@ -1275,6 +1275,62 @@ async fn manual_sync_is_not_queued_while_a_branch_pair_is_being_published() {
     server.abort();
 }
 
+/// A pair refresh holds the branch pair and its parent, and the scheduler's
+/// writer window refuses both. Sync Now says so for both and queues nothing;
+/// a pair outside the refresh is queued, and so are the two once the hold is gone.
+#[tokio::test]
+async fn manual_sync_is_not_queued_while_a_pair_refresh_holds_the_pair() {
+    let (addr, state, server, _tmp) = save_fixture(&[]).await;
+    let client = authed_client();
+    let mut ids = Vec::new();
+    for name in ["Parent", "Child", "Bystander"] {
+        let mut body = create_body(&uuid::Uuid::new_v4().to_string());
+        body["name"] = serde_json::json!(name);
+        body["git_repo"] = serde_json::json!(format!("test/{}", name.to_lowercase()));
+        let created = create(&client, addr, &body).await;
+        let id = created["id"].as_str().unwrap().to_string();
+        mark_imported(&state, &id);
+        ids.push(id);
+    }
+    let (parent, child, bystander) = (&ids[0], &ids[1], &ids[2]);
+    let ask = |id: &str| {
+        client
+            .post(format!("http://{addr}/api/repos/{id}/sync"))
+            .send()
+    };
+
+    let hold_key = "pair_refresh_local_hold:fixture";
+    state
+        .db
+        .set_state(
+            hold_key,
+            &serde_json::json!({"child": child, "parent": parent, "request_id": "fixture",
+                "operation_id": "fixture"})
+            .to_string(),
+        )
+        .unwrap();
+    for id in [parent, child] {
+        let body: serde_json::Value = ask(id).await.unwrap().json().await.unwrap();
+        assert_eq!(body["ok"], true, "{body}");
+        assert_eq!(body["queued"], false, "{body}");
+        assert_eq!(body["not_queued_reason"], "refreshing", "{body}");
+        assert!(!state.db.manual_sync_requested(id));
+    }
+    let body: serde_json::Value = ask(bystander).await.unwrap().json().await.unwrap();
+    assert_eq!(body["queued"], true, "{body}");
+
+    state
+        .db
+        .conn()
+        .execute("DELETE FROM kv_state WHERE key=?1", [hold_key])
+        .unwrap();
+    for id in [parent, child] {
+        let body: serde_json::Value = ask(id).await.unwrap().json().await.unwrap();
+        assert_eq!(body["queued"], true, "{body}");
+    }
+    server.abort();
+}
+
 /// A manual sync request is queued for the scheduler only when the pair can
 /// act on it: sync is on and its stored settings are usable.
 #[tokio::test]
