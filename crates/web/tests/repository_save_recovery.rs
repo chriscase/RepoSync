@@ -153,6 +153,27 @@ fn create_body(request: &str) -> serde_json::Value {
     serde_json::json!({"name":"Synthetic recovery","svn_url":"svn://127.0.0.1/nonexistent", "svn_branch":"trunk",
         "git_repo":"test/repo","git_branch":"main","save_request_id":request})
 }
+/// Give the pair the checkpoint a finished import leaves, so the scheduler would sync it.
+fn mark_imported(state: &AppState, id: &str) {
+    let sha = "a".repeat(40);
+    state
+        .db
+        .conn()
+        .execute(
+            "UPDATE repositories SET last_svn_rev=2,last_git_sha=?1,last_sync_at=datetime('now') WHERE id=?2",
+            rusqlite::params![sha, id],
+        )
+        .unwrap();
+    state
+        .db
+        .set_state(&format!("last_svn_rev_{id}"), "2")
+        .unwrap();
+    state
+        .db
+        .set_state(&format!("last_git_sha_{id}"), &sha)
+        .unwrap();
+}
+
 async fn create(
     client: &reqwest::Client,
     addr: SocketAddr,
@@ -760,6 +781,7 @@ async fn manual_sync_names_the_stored_setting_that_blocks_sync() {
     .await;
     let id = created["id"].as_str().unwrap();
     let url = format!("http://{addr}/api/repos/{id}/sync");
+    mark_imported(&state, id);
     let detail_url = format!("http://{addr}/api/repos/{id}");
     let good = state.db.get_repository(id).unwrap().unwrap();
 
@@ -898,6 +920,7 @@ async fn manual_sync_is_not_queued_for_a_pair_held_for_reconciliation() {
     .await;
     let id = created["id"].as_str().unwrap();
     let url = format!("http://{addr}/api/repos/{id}/sync");
+    mark_imported(&state, id);
     let sha = "a".repeat(40);
     let tree = "b".repeat(40);
     let push = state
@@ -965,6 +988,28 @@ async fn manual_sync_queues_a_request_only_for_a_pair_that_can_sync() {
     .await;
     let id = created["id"].as_str().unwrap();
     let url = format!("http://{addr}/api/repos/{id}/sync");
+
+    // Never imported: the scheduler would skip the pair, so nothing is queued.
+    let body: serde_json::Value = client
+        .post(&url)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["queued"], false, "{body}");
+    assert_eq!(body["not_queued_reason"], "not_imported");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains("not been imported"),
+        "{body}"
+    );
+    assert!(!state.db.manual_sync_requested(id));
+    mark_imported(&state, id);
     assert!(!state.db.manual_sync_requested(id));
 
     let body: serde_json::Value = client
@@ -1080,7 +1125,12 @@ async fn manual_sync_queues_a_request_only_for_a_pair_that_can_sync() {
         .filter(|d| d.starts_with("Manual sync triggered"))
         .count();
     assert_eq!(triggered, 2, "{audit:?}");
-    for why in ["started moments ago", "paused after an error", "turned off"] {
+    for why in [
+        "not been imported",
+        "started moments ago",
+        "paused after an error",
+        "turned off",
+    ] {
         assert_eq!(
             audit
                 .iter()
@@ -1090,7 +1140,7 @@ async fn manual_sync_queues_a_request_only_for_a_pair_that_can_sync() {
             "{why}: {audit:?}"
         );
     }
-    assert_eq!(audit.len(), 5, "{audit:?}");
+    assert_eq!(audit.len(), 6, "{audit:?}");
 
     // Unusable stored settings: refused, and nothing is queued.
     let mut broken = off.clone();

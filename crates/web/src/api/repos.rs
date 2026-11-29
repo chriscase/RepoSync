@@ -1202,6 +1202,33 @@ async fn get_removal(
     Ok((status, body).into_response())
 }
 
+/// Why the scheduler would skip this pair for lack of a usable import baseline, if it
+/// would. The scheduler asks the same question before every cycle; a request it would
+/// skip is not queued, so that it does not run unasked once an import finishes.
+fn sync_not_ready_after_import(db: &Database, id: &str) -> Option<(&'static str, &'static str)> {
+    match resolve_repo_import_baseline(db, id) {
+        Ok(RepoImportBaseline::Verified { .. }) => None,
+        Ok(RepoImportBaseline::Pending) => Some((
+            "not_imported",
+            "This repository has not been imported yet. Run the import first",
+        )),
+        Ok(RepoImportBaseline::ReconciliationRequired { reason, detail }) => {
+            info!(repo_id = %id, %reason, %detail, "manual sync not queued: import baseline not usable");
+            Some((
+                "import_unfinished",
+                "Sync waits until this repository's import is finished or reconciled",
+            ))
+        }
+        Err(error) => {
+            warn!(repo_id = %id, %error, "could not read the import baseline for a manual sync request");
+            Some((
+                "not_checked",
+                "Could not check whether this repository is ready to sync. Try again",
+            ))
+        }
+    }
+}
+
 async fn trigger_sync(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
@@ -1263,6 +1290,8 @@ async fn trigger_sync(
             "held",
             "Sync is held until an unconfirmed write is reconciled for this repository",
         ))
+    } else if let Some(not_ready) = sync_not_ready_after_import(db, &id) {
+        Some(not_ready)
     } else {
         match db.request_manual_sync(&id) {
             Ok(ManualSyncRequest::Recorded | ManualSyncRequest::AlreadyWaiting) => None,
