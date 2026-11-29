@@ -1229,6 +1229,19 @@ fn sync_not_ready_after_import(db: &Database, id: &str) -> Option<(&'static str,
     }
 }
 
+/// The name of the user a request's session belongs to, for an audit entry. `None` for
+/// the single-password session, which belongs to no user. The session itself was
+/// already validated by the caller; this only reads who it is.
+fn session_username(db: &Database, headers: &axum::http::HeaderMap) -> Option<String> {
+    let token = headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))?;
+    let session = db.get_session(token).ok().flatten()?;
+    let user = db.get_user(&session.user_id).ok().flatten()?;
+    Some(user.username)
+}
+
 async fn trigger_sync(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
@@ -1332,15 +1345,19 @@ async fn trigger_sync(
             repo.name, id, message
         )
     };
-    let _ = db.insert_audit_log(
-        "sync_trigger",
-        Some("api"),
-        None,
-        None,
-        None,
-        Some(&details),
-        true,
-    );
+    // Tagged with the pair, so the Audit page's repository filter finds it, and with
+    // the signed-in user when the session belongs to one.
+    let asked_by = session_username(db, &headers);
+    let _ = db.insert_audit_log_with_repo(reposync_core::db::queries::AuditLogInput {
+        action: "sync_trigger",
+        direction: Some("api"),
+        svn_rev: None,
+        git_sha: None,
+        author: asked_by.as_deref(),
+        details: Some(&details),
+        success: true,
+        repo_id: Some(&id),
+    });
 
     Ok(Json(serde_json::json!({
         "ok": true,
