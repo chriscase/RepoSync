@@ -759,6 +759,70 @@ pub fn resolve_lfs_pointer(repo_root: &Path, pointer_content: &[u8]) -> Result<V
     Ok(smudged)
 }
 
+/// Whether this clone uses Git LFS: its own configuration carries the LFS
+/// filter, or it already stores LFS objects.
+pub fn clone_uses_lfs(repo_root: &Path) -> bool {
+    let Ok(repository) = git2::Repository::open(repo_root) else {
+        return false;
+    };
+    if repository.path().join("lfs/objects").is_dir() {
+        return true;
+    }
+    repository
+        .config()
+        .and_then(|config| config.open_level(git2::ConfigLevel::Local))
+        .is_ok_and(|local| {
+            ["filter.lfs.process", "filter.lfs.clean"]
+                .iter()
+                .any(|key| local.get_entry(key).is_ok())
+        })
+}
+
+/// Builds the command that uploads the LFS objects reachable from `target` (a
+/// branch or commit) to `remote`, or `None` for a clone that does not use LFS.
+///
+/// `git lfs install` leaves this upload to a pre-push hook. Git skips a hook it
+/// cannot execute, for example on a data directory mounted `noexec`, and the
+/// push then succeeds without its objects. Every publication therefore runs
+/// this upload itself, before the Git push, and treats its failure as a failed
+/// publication. The caller applies its own credentials, timeout and
+/// cancellation.
+pub fn lfs_upload_command(repo_root: &Path, remote: &str, target: &str) -> Option<Command> {
+    if !clone_uses_lfs(repo_root) {
+        return None;
+    }
+    let mut command = Command::new("git");
+    command
+        .args(["lfs", "push", remote, target])
+        .current_dir(repo_root);
+    Some(command)
+}
+
+/// Runs [`lfs_upload_command`] to completion with the given HTTP token.
+pub fn upload_lfs_objects(
+    repo_root: &Path,
+    remote: &str,
+    target: &str,
+    token: Option<&str>,
+) -> Result<(), String> {
+    let Some(mut command) = lfs_upload_command(repo_root, remote, target) else {
+        return Ok(());
+    };
+    crate::git::subprocess_auth::apply_git_http_auth_optional(&mut command, token);
+    let output = command
+        .output()
+        .map_err(|error| format!("failed to run git lfs push: {error}"))?;
+    if output.status.success() {
+        info!(path = %repo_root.display(), remote, target, "LFS objects uploaded before push");
+        return Ok(());
+    }
+    Err(format!(
+        "Git LFS upload failed (exit {:?}): {}",
+        output.status.code(),
+        crate::errors::redact_vcs_error_detail(String::from_utf8_lossy(&output.stderr).trim())
+    ))
+}
+
 /// Run `git lfs install` in a repository to set up the LFS hooks.
 pub fn install_lfs_hooks(repo_root: &Path) -> Result<(), String> {
     let output = Command::new("git")
@@ -1330,6 +1394,117 @@ mod tests {
         install_lfs_hooks(repo).unwrap();
         let clean = repo_lfs_ready(repo).unwrap();
         assert!(clean.contains("git-lfs"), "{clean}");
+    }
+
+    fn upload_git(workdir: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(workdir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// A clone with one committed LFS object and a bare `origin`, with the
+    /// pre-push hook removed: what Git sees when it cannot execute the hook.
+    fn clone_without_runnable_hook(root: &Path) -> (PathBuf, PathBuf, String) {
+        use sha2::{Digest, Sha256};
+        let bare = root.join("origin.git");
+        let work = root.join("work");
+        upload_git(root, &["init", "--bare", bare.to_str().unwrap()]);
+        upload_git(root, &["init", "-b", "main", work.to_str().unwrap()]);
+        install_lfs_hooks(&work).unwrap();
+        upload_git(&work, &["lfs", "track", "*.bin"]);
+        let bytes: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(work.join("asset.bin"), &bytes).unwrap();
+        upload_git(&work, &["add", "-A"]);
+        upload_git(&work, &["commit", "-m", "asset"]);
+        let url = format!("file://{}", bare.display());
+        upload_git(&work, &["remote", "add", "origin", &url]);
+        std::fs::remove_file(work.join(".git/hooks/pre-push")).unwrap();
+        (work, bare, hex::encode(Sha256::digest(&bytes)))
+    }
+
+    fn remote_has_object(bare: &Path, oid: &str) -> bool {
+        bare.join("lfs/objects")
+            .join(&oid[0..2])
+            .join(&oid[2..4])
+            .join(oid)
+            .is_file()
+    }
+
+    #[test]
+    fn push_without_a_runnable_hook_leaves_the_remote_without_objects() {
+        // The defect the explicit upload exists for: Git reports success.
+        let dir = tempfile::tempdir().unwrap();
+        let (work, bare, oid) = clone_without_runnable_hook(dir.path());
+        upload_git(&work, &["push", "origin", "main"]);
+        assert!(!remote_has_object(&bare, &oid));
+    }
+
+    #[test]
+    fn explicit_upload_delivers_objects_without_the_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, bare, oid) = clone_without_runnable_hook(dir.path());
+        assert!(clone_uses_lfs(&work));
+        upload_lfs_objects(&work, "origin", "main", None).unwrap();
+        assert!(remote_has_object(&bare, &oid));
+        // A commit id is accepted as well as a branch.
+        let head = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&work)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        upload_lfs_objects(&work, "origin", head.trim(), None).unwrap();
+    }
+
+    #[test]
+    fn explicit_upload_is_skipped_for_a_clone_without_lfs() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("plain");
+        upload_git(dir.path(), &["init", "-b", "main", work.to_str().unwrap()]);
+        assert!(!clone_uses_lfs(&work));
+        assert!(lfs_upload_command(&work, "origin", "main").is_none());
+        // No remote exists, so anything but a skip would fail.
+        upload_lfs_objects(&work, "origin", "main", None).unwrap();
+    }
+
+    #[test]
+    fn explicit_upload_failure_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, bare, oid) = clone_without_runnable_hook(dir.path());
+        std::fs::remove_dir_all(&bare).unwrap();
+        let error = upload_lfs_objects(&work, "origin", "main", None).unwrap_err();
+        assert!(error.starts_with("Git LFS upload failed"), "{error}");
+        assert!(!remote_has_object(&bare, &oid));
+    }
+
+    #[test]
+    fn git_client_push_uploads_objects_without_the_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, bare, oid) = clone_without_runnable_hook(dir.path());
+        let client = crate::git::GitClient::new(&work).unwrap();
+        client.push("origin", "main").unwrap();
+        assert!(remote_has_object(&bare, &oid));
+        let pushed = git2::Repository::open_bare(&bare)
+            .unwrap()
+            .refname_to_id("refs/heads/main")
+            .unwrap();
+        assert_eq!(pushed.to_string(), client.get_head_sha().unwrap());
     }
 
     #[test]

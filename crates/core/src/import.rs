@@ -2774,6 +2774,21 @@ async fn publish_checked(
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return Err("cancelled before publication".into());
     }
+    // Upload LFS objects before any publication intent exists. A failure here
+    // has moved no ref, so it is a plain failure and not an uncertain outcome.
+    if let Some(upload) = crate::lfs::lfs_upload_command(workdir, remote, branch) {
+        let mut upload = tokio::process::Command::from(upload);
+        crate::git::subprocess_auth::apply_git_http_auth_tokio_optional(&mut upload, push_token);
+        let output = crate::process::run(upload, Duration::from_secs(300), cancel)
+            .await
+            .map_err(|e| format!("Git LFS upload failed before publication: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "Git LFS upload failed before publication (exit {:?})",
+                output.status.code()
+            ));
+        }
+    }
     db.begin_import_publication(repo, op, &format!("refs/heads/{branch}"), sha)
         .map_err(|e| format!("cannot persist publication intent: {e}"))?;
     let mut push = tokio::process::Command::new("git");
@@ -4136,6 +4151,12 @@ pub async fn run_full_import(
                         let start = std::time::Instant::now();
                         info!(remote = %remote, branch = %branch, force, "spawn_blocking push starting");
 
+                        if let Err(error) = crate::lfs::upload_lfs_objects(
+                            &rp, &remote, &branch, push_token.as_deref(),
+                        ) {
+                            error!(error = %error, "LFS upload before push failed");
+                            return Err(error);
+                        }
                         let mut args = vec!["push".to_string(), "--progress".to_string()];
                         if force {
                             args.push("--force".to_string());
@@ -4370,6 +4391,7 @@ pub async fn run_full_import(
                 writer_window.mark_unjournalled_publication_possible()?;
                 legacy_publication_possible = true;
                 let push_result = tokio::task::spawn_blocking(move || {
+                    crate::lfs::upload_lfs_objects(&rp, &remote, &branch, push_token.as_deref())?;
                     let mut args = vec!["push".to_string(), "--progress".to_string()];
                     if force {
                         args.push("--force".to_string());

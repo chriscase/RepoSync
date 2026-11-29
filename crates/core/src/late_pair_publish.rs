@@ -703,6 +703,10 @@ pub mod reviewed {
                     "--force-with-lease=refs/heads/{}:{}",
                     plan.git_branch, plan.git_tip
                 );
+                // Nothing has been published yet, so a failed upload is a plain
+                // error and leaves no reconciliation to hold.
+                crate::lfs::upload_lfs_objects(workdir, "origin", intended, token.as_deref())
+                    .map_err(anyhow::Error::msg)?;
                 let output = crate::git::subprocess_auth::git_cli_output(
                     workdir,
                     &["push", &lease, "origin", &refspec],

@@ -655,6 +655,28 @@ impl GitClient {
             "spawning git push subprocess"
         );
 
+        // The LFS pre-push hook may be unable to run; upload explicitly first.
+        if let Some(mut upload) = crate::lfs::lfs_upload_command(repo_path, remote_name, branch) {
+            self.apply_cli_http_auth(&mut upload, None);
+            let output = upload.output().map_err(|e| {
+                error!(error = %e, "failed to spawn git lfs push process");
+                GitError::IoError(e)
+            })?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                error!(exit_code = ?output.status.code(), "git lfs push failed before git push");
+                // No ref has moved: report it as the push that did not happen.
+                return Err(GitError::PushRejected {
+                    branch: branch.to_string(),
+                    detail: format!(
+                        "Git LFS upload failed before push (exit {:?}): {}",
+                        output.status.code(),
+                        crate::errors::redact_vcs_error_detail(stderr.trim())
+                    ),
+                });
+            }
+        }
+
         let mut args = vec!["push", "--progress"];
         if force {
             args.push("--force");
