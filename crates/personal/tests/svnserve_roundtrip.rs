@@ -23,6 +23,7 @@ use reposync_personal::initial_import::{ImportMode, InitialImport};
 use tempfile::TempDir;
 
 const CASE_PERSONAL_ROUNDTRIP: &str = "R01_SVNSERVE_PERSONAL_ROUNDTRIP";
+const CASE_PERSONAL_BOTH_SIDES: &str = "SVNSERVE_PERSONAL_BOTH_SIDES_HELD";
 
 fn emit_evidence(case: &str, status: &str, detail: serde_json::Value) {
     eprintln!(
@@ -559,7 +560,12 @@ fn git_in(dir: &Path, args: &[&str]) -> String {
 /// no conflict: the SVN revision's push is refused by the remote, the pair is held for
 /// reconciliation, and neither side's change is overwritten.
 async fn changes_on_both_sides_are_held(svn_path: &str, git_path: &str) {
-    if toolchain_available().is_some() {
+    if let Some(missing) = toolchain_available() {
+        emit_evidence(
+            CASE_PERSONAL_BOTH_SIDES,
+            "NOT RUN",
+            serde_json::json!({"reason": "missing_tool", "tool": missing}),
+        );
         return;
     }
     let fx = personal_fixture().await;
@@ -631,14 +637,16 @@ async fn changes_on_both_sides_are_held(svn_path: &str, git_path: &str) {
     assert_eq!((stats.svn_to_git_count, stats.git_to_svn_count), (0, 0));
     held_state("first cycle");
 
-    // Later cycles do not get past the hold on their own.
+    // Later cycles do not get past the hold on their own: the clone now holds a commit
+    // the remote does not, and history inspection stops the cycle before either phase.
     let error = fx
         .engine
         .run_cycle()
         .await
         .expect_err("a held pair does not sync");
     assert!(
-        format!("{error:#}").contains("reconciliation required"),
+        format!("{error:#}")
+            .contains("team history reconciliation required (unpublished_local_history)"),
         "{error:#}"
     );
     held_state("second cycle");

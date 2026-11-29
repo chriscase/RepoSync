@@ -93,7 +93,7 @@ reposync personal stop
 reposync personal start --foreground
 ```
 
-**Step 5**: Check for unresolved conflicts blocking sync:
+**Step 5**: Check for conflict records and for a held pair:
 
 ```bash
 reposync personal conflicts list
@@ -113,7 +113,7 @@ curl -H "Authorization: token $REPOSYNC_GITHUB_TOKEN" https://api.github.com/use
 
 ## Conflict Won't Resolve
 
-**Symptom**: Running `reposync personal conflicts resolve` fails or the conflict keeps reappearing.
+**Symptom**: Running `reposync personal conflicts resolve` fails or changes nothing.
 
 **Common causes**:
 
@@ -148,7 +148,7 @@ Personal mode does not create conflict records. When SVN and GitHub both changed
 
 ### Changes on both sides at once
 
-A pull request was merged on GitHub and SVN got a new revision before the daemon's next cycle. The daemon's push of the SVN revision is refused because GitHub's branch has moved. The log shows `failed to push Git commit for SVN r<N>; held for reconcile`, and later cycles fail with `reconciliation required`. Nothing is synced in either direction while the pair is held. Neither GitHub's branch nor SVN has been changed, and no conflict is recorded. It does not matter whether the two changes touch the same file.
+A pull request was merged on GitHub and SVN got a new revision before the daemon's next cycle. The daemon's push of the SVN revision is refused because GitHub's branch has moved. The log shows `failed to push Git commit for SVN r<N>; held for reconcile`. From the next cycle on, a second check stops the cycle before either direction runs: the log shows `personal Git history inspection blocked` with `team history reconciliation required (unpublished_local_history)`, because the daemon's clone now holds a commit that GitHub's branch does not. Nothing is synced in either direction while the pair is held. Neither GitHub's branch nor SVN has been changed, and no conflict is recorded. It does not matter whether the two changes touch the same file.
 
 Personal mode has no command that clears this hold. Stop the daemon. Your changes are safe where they are: the merged pull request is on GitHub and the SVN revision is in SVN. Getting the two back in step is manual work, and this guide has no tested procedure for it. Do not edit the database to skip the held revision.
 

@@ -134,7 +134,7 @@ What it does instead: each cycle first pushes new SVN revisions to GitHub, then 
 
 - leaves GitHub's branch and SVN exactly as they are, so neither change is overwritten;
 - holds the pair for reconciliation and syncs nothing further in either direction;
-- logs `failed to push Git commit for SVN r<N>; held for reconcile`, and on later cycles `reconciliation required`.
+- logs `failed to push Git commit for SVN r<N>; held for reconcile`, and on later cycles `team history reconciliation required`.
 
 This happens whether or not the two changes touch the same file. See [Changes on both sides at once](troubleshooting.md#changes-on-both-sides-at-once) for what to do.
 

@@ -277,7 +277,8 @@ SVN revision r<N> and a merged PR in the same interval
          │
          ▼
   Push operation held: reconciliation_required
-  Later cycles fail with "reconciliation required"
+  Later cycles stop at history inspection:
+  "team history reconciliation required"
   GitHub's branch and SVN are left unchanged
 ```
 

@@ -2,7 +2,7 @@
 
 **Bidirectional SVN <-> Git synchronization bridge that just works.**
 
-RepoSync synchronizes commits between SVN and Git repositories. It can run as a server daemon for entire teams or as a lightweight personal tool on your laptop. It watches both systems, auto-merges non-conflicting changes, and alerts you only when human intervention is needed.
+RepoSync synchronizes commits between SVN and Git repositories. It can run as a server daemon for entire teams or as a lightweight personal tool on your laptop. It watches both systems. In team mode it auto-merges non-conflicting changes and alerts you only when human intervention is needed.
 
 ## Why RepoSync?
 
@@ -36,7 +36,7 @@ See [docs/personal-branch/](docs/personal-branch/) for the full Personal Branch 
 - **Server daemon** -- runs on a VM, watches both repos, syncs automatically (team mode)
 - **Personal branch sync** -- runs on your laptop, PR-based workflow (personal mode)
 - **Author identity mapping** -- SVN usernames mapped to Git name+email, seamlessly preserved
-- **Automatic conflict resolution** -- non-overlapping changes merged automatically
+- **Automatic conflict resolution** -- non-overlapping changes merged automatically (team mode)
 - **Web dashboard** -- React-based UI for monitoring sync status and resolving conflicts (team mode)
 - **Conflict notifications** -- Slack and email alerts when human intervention needed (team mode)
 - **GitHub Enterprise & GitHub.com** -- first-class support via GitHub API and webhooks
