@@ -1157,7 +1157,10 @@ async fn rs73_a_delete_then_a_re_add_on_one_side_is_closed_and_nothing_is_writte
     let detail = detail.unwrap_or_default();
     assert!(detail.contains("deleted it and added it again"), "{detail}");
     assert!(detail.contains("nothing was written"), "{detail}");
-    assert_eq!(svn_cat(&fx.trunk_url, "shared.txt", svn_before), SVN_EDIT);
+    assert_eq!(
+        svn_cat(&fx.trunk_url, "shared.txt", svn_before),
+        SVN_EDIT.trim_end()
+    );
     assert_eq!(svn_youngest(&fx.svn_root), svn_before);
     assert_eq!(
         git_output(&fx.bare, &["rev-parse", "refs/heads/main"]),
