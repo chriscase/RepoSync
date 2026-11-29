@@ -15,6 +15,12 @@ FIXTURE = Path("/fixture")
 OUTPUT = Path("/evidence")
 TESTS = Path("/opt/reliability-tests")
 OLD_ADAPTER = "scripts/legacy_import_generator.rs"
+# Read-only data that named tests open through their compile-time checkout path.
+CHECKOUT_DATA = (
+    "scripts/fixtures/docker-ui-qualify-invalid.toml",
+    "scripts/fixtures/docker-ui-qualify-synthetic.toml",
+    "scripts/git_operation_request.py",
+)
 SECRET = "REPOSYNC_SYNTHETIC_SECRET_CANARY_72"
 MANDATORY = {
     "diagnostics": {"R02_R03_ROUTE", "R06_CHECKPOINT"},
@@ -220,7 +226,7 @@ def runtime_absences(inputs):
         raise ValueError("runtime absences are not sorted")
     applications = {"target/debug/reposync", "target/debug/reposync-personal"}
     present = set(inputs["files"])
-    if (not applications <= present <= applications | known | {OLD_ADAPTER}
+    if (not applications <= present <= applications | known | {OLD_ADAPTER} | set(CHECKOUT_DATA)
             or set(absent) != known - present):
         raise ValueError("inconsistent runtime present/absent partition")
     admission = native_admission(inputs["historical_admission"])
@@ -288,6 +294,11 @@ def validate_runtime_inputs(src=Path("/src"), tests=TESTS, runtime_inputs=None, 
         raise ValueError("old generator adapter enrollment differs from runtime mode")
     if OLD_ADAPTER in inputs["files"] and inputs["files"][OLD_ADAPTER]["mode"] != 0o444:
         raise ValueError("old generator adapter must be read-only data")
+    for relative in CHECKOUT_DATA:
+        if relative in inputs["files"] and inputs["files"][relative] != {
+                "kind": "fixture", "mode": 0o444, "bytes": inputs["files"][relative].get("bytes"),
+                "sha256": inputs["files"][relative].get("sha256")}:
+            raise ValueError("checkout data must be plain read-only data")
     assert_runtime_source_isolation(src, inputs)
     absent, admission = runtime_absences(inputs)
     if admission is not None and ((source_head, source_tree, mode) !=
@@ -1053,6 +1064,39 @@ def baseline_self_test():
         adapter.parent.rmdir()
         del inputs["files"][OLD_ADAPTER]
         write_inputs()
+        # Checkout data: exact read-only bytes are accepted, and nothing beside them.
+        for relative in CHECKOUT_DATA:
+            data_file = src / relative
+            data_file.parent.mkdir(parents=True, exist_ok=True)
+            data_file.write_text(f"# checkout data control {relative}\n")
+            data_file.chmod(0o444)
+            reject_layout()  # Present but not enrolled.
+            inputs["files"][relative] = entry(data_file, "fixture")
+        write_inputs()
+        validate_runtime_inputs(src, root)
+        data_file = src / CHECKOUT_DATA[-1]
+        stray = src / "scripts/deploy.sh"
+        stray.write_text("forbidden neighbour")
+        reject_layout()
+        stray.unlink()
+        data_file.chmod(0o755)
+        reject_layout()
+        inputs["files"][CHECKOUT_DATA[-1]]["mode"] = 0o755
+        write_inputs()
+        reject_layout()
+        data_file.chmod(0o444)
+        inputs["files"][CHECKOUT_DATA[-1]]["mode"] = 0o444
+        inputs["files"][CHECKOUT_DATA[-1]]["packaged_path"] = "reposync"
+        write_inputs()
+        reject_layout()
+        for relative in CHECKOUT_DATA:
+            (src / relative).chmod(0o644)
+            (src / relative).unlink()
+            del inputs["files"][relative]
+        (src / "scripts/fixtures").rmdir()
+        (src / "scripts").rmdir()
+        write_inputs()
+        validate_runtime_inputs(src, root)
         for forbidden in (src / "crates/web/lib.rs", src / "Cargo.toml", src / "crates/core/tests/fixtures/owned_process_group.rs"):
             forbidden.write_text("forbidden runtime content")
             reject_layout()

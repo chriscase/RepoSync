@@ -62,6 +62,28 @@ fixture needs a reviewed image-owned executable and per-repository control data
 under the private fixture. The actual Git push and its effects supply the
 evidence. The writable fixture retains its `noexec` mount. [Issue 213](https://github.com/chriscase/RepoSync/issues/213)
 
+### Checkout data in the image
+
+Four tests open a repository file outside `crates/` through their compile-time
+checkout path: the three `docker_ui_*`/`sync_branches_false` configuration
+tests read `scripts/fixtures/docker-ui-qualify-*.toml`, and
+`rs71_operator_status_reads_named_journals` runs
+`scripts/git_operation_request.py`. The image has no source tree, so they could
+not find those files. `reliability-container.sh` now stages exactly those three
+files, `reliability-prep.py` enrolls each as read-only data (mode 0444, size and
+SHA-256 recorded in `runtime-inputs.json`), and the runtime refuses to start if
+`/src/scripts` holds anything else, apart from the enrolled old-generator
+adapter, or if a file's bytes or mode differ. A source that does not have a file
+gets none. The list is `CHECKOUT_DATA` in both scripts and the staging loop in
+`reliability-container.sh`; the prep self-test checks that the two lists are
+equal and that the loop names every entry.
+
+`rs117_deployment_dry_run_and_failure_contracts` is not enrolled. Its nested
+suite seals a daemon under the temporary directory, and the deployment helper
+refuses a release whose daemon the service cannot execute. On the `noexec`
+fixture that refusal is correct, so the case cannot pass in this lane however
+its files are supplied. It passes in ordinary workspace CI.
+
 ### Image-owned hooks
 
 `scripts/reliability-hooks` now holds one directory per reviewed hook script.

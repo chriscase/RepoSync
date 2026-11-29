@@ -54,6 +54,20 @@ cp "$prepared_context/Cargo.lock" "$prepared_context/docs/reliability/fixtures/C
 phase=runtime_fixture_staging
 python3 "$repo_root/scripts/reliability-prep.py" --stage-fixtures "$prepared_context" \
   "$repo_root" "$artifact_dir/fixture-inputs.json"
+phase=checkout_data_staging
+# Read-only data that named tests open through their compile-time checkout
+# path (CHECKOUT_DATA in reliability-prep.py). A source without a file gets none.
+mkdir "$prepared_context/checkout-data"
+for relative in scripts/fixtures/docker-ui-qualify-invalid.toml \
+    scripts/fixtures/docker-ui-qualify-synthetic.toml scripts/git_operation_request.py; do
+  if [[ -e "$context_root/$relative" || -L "$context_root/$relative" ]]; then
+    [[ -f "$context_root/$relative" && ! -L "$context_root/$relative" ]] || {
+      echo "FAIL: checkout data is not a regular file: $relative" >&2; exit 1;
+    }
+    mkdir -p "$prepared_context/checkout-data/$(dirname "$relative")"
+    cp "$context_root/$relative" "$prepared_context/checkout-data/$relative"
+  fi
+done
 mkdir "$prepared_context/legacy-old"
 phase=old_source_archive
 git archive 87379741779a6259f7eeb52a68cc6f061174e5ef > "$prepared_context/legacy-old.tar"

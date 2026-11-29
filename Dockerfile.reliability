@@ -11,6 +11,8 @@ WORKDIR /src
 COPY Cargo.toml ./
 COPY crates ./crates
 COPY web-ui ./web-ui
+# Data files that named tests read by checkout path; staged by reliability-container.sh.
+COPY checkout-data/ ./
 COPY docs/reliability/legacy-evidence-vocabulary.json ./docs/reliability/legacy-evidence-vocabulary.json
 COPY docs/reliability/fixtures/Cargo.lock ./Cargo.lock
 COPY scripts/reliability-prep.py /usr/local/bin/reliability-prep
