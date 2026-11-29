@@ -1222,8 +1222,8 @@ fn sync_not_ready_after_import(db: &Database, id: &str) -> Option<(&'static str,
         Err(error) => {
             warn!(repo_id = %id, %error, "could not read the import baseline for a manual sync request");
             Some((
-                "import_unfinished",
-                "Sync waits until this repository's import is finished or reconciled",
+                "not_checked",
+                "Could not check whether this repository is ready to sync. Try again",
             ))
         }
     }

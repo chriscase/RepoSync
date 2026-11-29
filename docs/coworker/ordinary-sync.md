@@ -113,7 +113,7 @@ Two later changes, newer than that pin:
   `paused` (sync is paused after an error; resume it first), `held` (an unconfirmed
   commit or push must be reconciled first), `not_imported` (the pair has never been
   imported; run the import first), `import_unfinished` (an import is unfinished or needs
-  reconciling), `too_soon` (the 30-second gap) or `not_recorded` (the request could not
+  reconciling), `not_checked` (the import state could not be read; ask again), `too_soon` (the 30-second gap) or `not_recorded` (the request could not
   be stored). The audit entry says the same.
 
 To see what happened, read [status](status-and-reconciliation.md#reading-the-status), not this reply.
