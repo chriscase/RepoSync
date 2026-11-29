@@ -440,6 +440,108 @@ async fn an_invalid_git_branch_is_refused_before_anything_is_written() {
     );
 }
 
+/// The wizard's SVN and Git API addresses become the pair's. One that cannot
+/// be used is refused before anything is written, and is not echoed back.
+#[tokio::test]
+async fn an_unusable_svn_or_git_api_address_is_refused_before_anything_is_written() {
+    let f = fixture(None).await;
+    let good_svn = "https://svn.example.test/repo";
+    let good_api = "https://git.example.test/api/v3";
+    let cases: &[(&str, Option<&str>, &str, &str)] = &[
+        ("svn.example.test/repo", None, good_api, "SVN URL"),
+        ("ftp://svn.example.test/repo", None, good_api, "SVN URL"),
+        (
+            "https://u:hunter2@svn.example.test/repo",
+            None,
+            good_api,
+            "SVN URL",
+        ),
+        (
+            "https://svn.example.test/repo?x=1",
+            None,
+            good_api,
+            "SVN URL",
+        ),
+        ("https://svn.example.test/a/../b", None, good_api, "SVN URL"),
+        (" https://svn.example.test/repo", None, good_api, "SVN URL"),
+        (good_svn, Some("trunk/../other"), good_api, "SVN URL"),
+        (good_svn, Some("a//b"), good_api, "SVN URL"),
+        (good_svn, None, "git.example.test/api", "Git API URL"),
+        (good_svn, None, "ssh://git.example.test/api", "Git API URL"),
+        (
+            good_svn,
+            None,
+            "https://u:hunter2@git.example.test/api",
+            "Git API URL",
+        ),
+        (
+            good_svn,
+            None,
+            "https://git.example.test/api?token=hunter2",
+            "Git API URL",
+        ),
+        (
+            good_svn,
+            None,
+            "https://git.example.test/api ",
+            "Git API URL",
+        ),
+    ];
+    for (svn, trunk, api, names) in cases {
+        let mut body = apply_body(None, hostile());
+        body["svn_url"] = json!(svn);
+        body["git_api_url"] = json!(api);
+        if let Some(trunk) = trunk {
+            body["svn_trunk_path"] = json!(trunk);
+        }
+        let (status, json) = apply(&f, body).await;
+        let text = json.to_string();
+        assert_eq!(status, 400, "{svn:?} {trunk:?} {api:?}: {text}");
+        assert!(text.contains(names), "{svn:?} {trunk:?} {api:?}: {text}");
+        assert!(!text.contains("hunter2"), "{text}");
+    }
+    assert!(f.state.db.list_repositories().unwrap().is_empty());
+    assert!(!f.tmp.path().join("identity-mappings.toml").exists());
+    assert!(f
+        .state
+        .db
+        .get_state("secret_admin_password_hash")
+        .unwrap()
+        .is_none());
+
+    let mut body = apply_body(None, json!([]));
+    body["svn_url"] = json!(good_svn);
+    body["svn_trunk_path"] = json!("/branches/release 2");
+    body["git_api_url"] = json!(good_api);
+    let (status, json) = apply(&f, body).await;
+    assert_eq!(status, 200, "{json}");
+    let repos = f.state.db.list_repositories().unwrap();
+    assert_eq!(repos[0].svn_url, good_svn);
+    assert_eq!(repos[0].svn_branch, "/branches/release 2");
+    assert_eq!(repos[0].git_api_url, good_api);
+    assert_eq!(repos[0].sync_configuration_problem(), None);
+
+    // Other address forms the engine accepts are still accepted.
+    for (svn, api) in [
+        (
+            "svn+ssh://deploy@svn.example.test/repo/",
+            "http://10.0.0.5:3000/api/v1/",
+        ),
+        ("file:///srv/svn/repo", "https://api.github.com"),
+        ("svn://svn.example.test/repo", ""),
+    ] {
+        let mut body = apply_body(None, json!([]));
+        body["svn_url"] = json!(svn);
+        body["git_api_url"] = json!(api);
+        let (status, json) = apply(&f, body).await;
+        assert_eq!(status, 200, "{svn:?} {api:?}: {json}");
+        let repos = f.state.db.list_repositories().unwrap();
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0].svn_url, svn);
+        assert_eq!(repos[0].git_api_url, api);
+    }
+}
+
 async fn setup_config(f: &Fixture) -> Value {
     reqwest::Client::new()
         .get(format!("http://{}/api/setup/config", f.addr))

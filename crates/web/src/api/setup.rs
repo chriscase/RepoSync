@@ -662,6 +662,31 @@ fn unapplied_settings_warning(
     ))
 }
 
+/// Why a Git API address from the wizard cannot be used, or `None`. Empty is
+/// allowed: the pair is then stored without one, as before. The address is
+/// never echoed, since it could carry a credential.
+fn git_api_url_problem(value: &str) -> Option<&'static str> {
+    if value.is_empty() {
+        return None;
+    }
+    if value.trim() != value || value.chars().any(char::is_control) {
+        return Some("must not contain spaces or control characters");
+    }
+    let Ok(url) = reqwest::Url::parse(value) else {
+        return Some("is not a valid URL");
+    };
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Some("must be an http or https address");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Some("must not contain a user name or password");
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Some("must not contain a query or fragment");
+    }
+    None
+}
+
 async fn apply_config(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
@@ -688,6 +713,26 @@ async fn apply_config(
         })
     {
         return Err(AppError::BadRequest(format!("LFS threshold {problem}")));
+    }
+    // An address left empty is stored as before (the pair page reports it);
+    // one that is given must be usable.
+    if !body.svn_url.is_empty() {
+        if let Err(error) = reposync_core::svn::operand::configured_branch_url(
+            &body.svn_url,
+            body.svn_trunk_path.as_deref().unwrap_or_default(),
+        ) {
+            let detail = match &error {
+                reposync_core::errors::SvnError::WorkingCopyError { detail, .. } => detail.clone(),
+                other => other.to_string(),
+            };
+            return Err(AppError::BadRequest(format!(
+                "SVN URL or trunk path is not usable: {}",
+                reposync_core::errors::redact_vcs_error_detail(&detail)
+            )));
+        }
+    }
+    if let Some(problem) = git_api_url_problem(&body.git_api_url) {
+        return Err(AppError::BadRequest(format!("Git API URL {problem}")));
     }
     let mut warnings = Vec::new();
 

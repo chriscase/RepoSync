@@ -383,7 +383,9 @@ function AdminSetupWizard() {
     setSaveWarnings([]);
     try {
       const payload = {
-        svn_url: data.svn_url,
+        // The form checks these two trimmed; send them the same way, since the
+        // server refuses an address with stray spaces.
+        svn_url: data.svn_url.trim(),
         svn_username: data.svn_username,
         svn_password: data.svn_password || undefined,
         // Settings only the configuration file sets are always sent as shown,
@@ -394,7 +396,7 @@ function AdminSetupWizard() {
         svn_branches_path: data.svn_branches_path,
         svn_tags_path: data.svn_tags_path,
         git_provider: data.git_provider,
-        git_api_url: data.git_api_url,
+        git_api_url: data.git_api_url.trim(),
         git_repo: data.git_repo,
         git_token: data.git_token || undefined,
         git_token_env: data.git_token_env,
