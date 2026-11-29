@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::api::auth::{validate_session, validate_session_with_role};
 use crate::api::status::AppError;
 use crate::AppState;
-use reposync_core::db::queries::ConflictDecisionOutcome;
+use reposync_core::db::queries::{ConflictDecision, ConflictDecisionOutcome};
 
 // ---------------------------------------------------------------------------
 // Request / response types
@@ -66,6 +66,15 @@ struct ConflictDetail {
     resolved_content: Option<String>,
     /// Send back as `expected_version` so a decision is refused if the conflict changed.
     version: String,
+    /// Present when the engine was asked to write the decision to the repositories:
+    /// `requested`, `applying`, `applied`, `failed`, `unverified` or `superseded`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    apply_state: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    apply_detail: Option<String>,
+    /// Whether a decision recorded now would be handed to the engine to apply: the
+    /// service allows it and the engine can apply this kind of conflict.
+    apply_available: bool,
 }
 
 #[derive(Deserialize)]
@@ -96,10 +105,11 @@ async fn deciding_user(state: &Arc<AppState>, headers: &HeaderMap) -> Result<Str
         .unwrap_or(user_id))
 }
 
-/// Turn a decision that was not recorded into the reply that says why.
-fn decision_recorded(id: &str, outcome: ConflictDecisionOutcome) -> Result<(), AppError> {
+/// Turn a decision that was not recorded into the reply that says why. For a recorded one,
+/// say whether the engine was asked to apply it.
+fn decision_recorded(id: &str, outcome: ConflictDecisionOutcome) -> Result<bool, AppError> {
     match outcome {
-        ConflictDecisionOutcome::Recorded => Ok(()),
+        ConflictDecisionOutcome::Recorded { apply_requested } => Ok(apply_requested),
         ConflictDecisionOutcome::NotFound => {
             Err(AppError::NotFound(format!("conflict '{id}' not found")))
         }
@@ -211,9 +221,22 @@ async fn get_conflict(
         .map_err(|e| AppError::Internal(format!("database error: {}", e)))?;
     let version = reposync_core::db::Database::conflict_version(&conflict);
 
+    let apply = match conflict.repo_id.as_deref() {
+        Some(repo_id) => db
+            .conflict_apply(repo_id, &id)
+            .map_err(|e| AppError::Internal(format!("database error: {}", e)))?,
+        None => None,
+    };
+
+    let apply_available = state.config.sync.apply_conflict_decisions
+        && reposync_core::db::Database::conflict_decision_can_be_applied(&conflict);
+
     Ok(Json(ConflictDetail {
         resolved_content,
         version,
+        apply_available,
+        apply_state: apply.as_ref().map(|apply| apply.state.as_str()),
+        apply_detail: apply.and_then(|apply| apply.detail),
         id: conflict.id,
         file_path: conflict.file_path,
         conflict_type: conflict.conflict_type,
@@ -268,14 +291,17 @@ async fn resolve_conflict(
         .db
         .record_conflict_decision(
             &id,
-            "resolved",
-            resolution,
-            &user,
-            content,
-            body.expected_version.as_deref(),
+            ConflictDecision {
+                status: "resolved",
+                resolution,
+                resolved_by: &user,
+                content,
+                expected_version: body.expected_version.as_deref(),
+                request_apply: state.config.sync.apply_conflict_decisions,
+            },
         )
         .map_err(|e| AppError::Internal(format!("failed to resolve conflict: {}", e)))?;
-    decision_recorded(&id, outcome)?;
+    let apply_requested = decision_recorded(&id, outcome)?;
 
     // Broadcast update via WebSocket
     let update = serde_json::json!({
@@ -287,11 +313,17 @@ async fn resolve_conflict(
 
     Ok(Json(serde_json::json!({
         "ok": true,
-        "message": format!(
-            "conflict {} recorded as resolved; RepoSync did not write the resolution to SVN or Git",
-            id
-        ),
+        "message": if apply_requested {
+            format!(
+                "conflict {id} recorded as resolved; RepoSync will write the resolution to SVN and Git when the next sync cycle sees the same conflict"
+            )
+        } else {
+            format!(
+                "conflict {id} recorded as resolved; RepoSync did not write the resolution to SVN or Git"
+            )
+        },
         "applied": false,
+        "apply_requested": apply_requested,
         "content_stored": content.is_some(),
         "resolved_by": user,
     })))
@@ -306,7 +338,17 @@ async fn defer_conflict(
 
     let outcome = state
         .db
-        .record_conflict_decision(&id, "deferred", "deferred", &user, None, None)
+        .record_conflict_decision(
+            &id,
+            ConflictDecision {
+                status: "deferred",
+                resolution: "deferred",
+                resolved_by: &user,
+                content: None,
+                expected_version: None,
+                request_apply: false,
+            },
+        )
         .map_err(|e| AppError::Internal(format!("failed to defer conflict: {}", e)))?;
     decision_recorded(&id, outcome)?;
 

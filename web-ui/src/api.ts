@@ -54,6 +54,11 @@ export interface Conflict {
   resolved_content?: string | null;
   /** Sent back with a decision so the server can refuse it if the conflict changed since this read. */
   version?: string;
+  /** Whether a decision recorded now would be handed to the sync engine to write to SVN and Git. */
+  apply_available?: boolean;
+  /** Present once the engine was asked to write the decision: requested, applying, applied, failed, unverified, superseded. */
+  apply_state?: string;
+  apply_detail?: string;
 }
 
 export interface AuditEntry {

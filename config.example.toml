@@ -96,6 +96,10 @@ admin_password_env = "REPOSYNC_ADMIN_PASSWORD"
 mode = "direct"
 # Attempt automatic 3-way merge for non-overlapping changes
 auto_merge = true
+# Write a decision made on the Conflicts page to both SVN and Git (off by default).
+# When false, a decision is only recorded and you make the change yourself.
+# See docs/reliability/73-conflict-decision-record.md before turning this on.
+apply_conflict_decisions = false
 # Leave the branch list empty to keep the default scope of all branches.
 sync_branches = []
 # Sync tag creation between SVN and Git

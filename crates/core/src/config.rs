@@ -444,6 +444,14 @@ pub struct SyncConfig {
     #[serde(default = "default_true")]
     pub auto_merge: bool,
 
+    /// Write a recorded conflict decision to both repositories (#73).
+    ///
+    /// Off by default: a decision is then only recorded, as before. When on, a decision
+    /// made on the Conflicts page for a paired repository is applied by the next sync
+    /// cycle that sees the same conflict.
+    #[serde(default)]
+    pub apply_conflict_decisions: bool,
+
     /// Branch names to synchronize.
     ///
     /// An empty list selects every branch. It does not disable synchronization.
@@ -484,6 +492,7 @@ impl Default for SyncConfig {
         Self {
             mode: SyncMode::default(),
             auto_merge: true,
+            apply_conflict_decisions: false,
             sync_branches: Vec::new(),
             sync_tags: true,
             pr: PrConfig::default(),

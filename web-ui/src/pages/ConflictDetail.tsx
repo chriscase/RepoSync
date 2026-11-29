@@ -258,6 +258,7 @@ function ConflictEditor() {
           <ResolutionActions
             headingId={`${fieldId}-resolution`}
             status={conflict.status}
+            applyAvailable={conflict.apply_available === true}
             deferredAt={conflict.resolved_at}
             choice={choice}
             manualOffered={activeTab === 'edit' || choice === 'custom'}
@@ -291,18 +292,33 @@ function ConflictEditor() {
               <> on {new Date(conflict.resolved_at).toLocaleString()}</>
             )}
           </p>
-          <RecordedResolution content={conflict.resolved_content} />
+          <RecordedResolution content={conflict.resolved_content} applyState={conflict.apply_state} applyDetail={conflict.apply_detail} />
         </div>
       )}
     </div>
   );
 }
 
-/** #73: what a resolved conflict's record holds, and that nothing was written to either repository. */
-export function RecordedResolution({ content }: { content?: string | null }) {
+const RECORD_ONLY = 'This is a record only. RepoSync did not write the resolution to SVN or Git.';
+/** #73: what the engine has done with a decision it was asked to write, by the server's apply state. */
+const APPLY_TEXT: Record<string, string> = {
+  requested: 'Not written yet. RepoSync writes it to SVN and Git when a sync cycle sees this same conflict.',
+  applying: 'RepoSync is writing this to SVN and Git. It is confirmed on a later sync cycle, after both are read back.',
+  applied: 'Written to SVN and Git, and read back from both.',
+  failed: 'RepoSync did not get this onto both SVN and Git.',
+  unverified: 'RepoSync finished its part; not verified.',
+  superseded: 'Not applied.',
+};
+
+/** #73: what a resolved conflict's record holds, and what was or was not written to the repositories. */
+export function RecordedResolution({ content, applyState, applyDetail }: { content?: string | null; applyState?: string; applyDetail?: string }) {
+  const outcome = APPLY_TEXT[applyState ?? ''] ?? (applyState ? `Apply state: ${applyState}.` : RECORD_ONLY);
+  const problem = applyState === 'failed' || applyState === 'superseded';
   return (
     <div className="mt-2 text-sm text-green-100 space-y-2">
-      <p>This is a record only. RepoSync did not write the resolution to SVN or Git.</p>
+      <p role={problem ? 'alert' : undefined} className={problem ? 'text-amber-200' : undefined}>
+        {outcome}{applyDetail && <> {applyDetail}</>}
+      </p>
       {content != null && (
         <details>
           <summary className="cursor-pointer">Recorded text{content === '' ? ' (empty file)' : ''}</summary>
@@ -369,6 +385,8 @@ export function ConflictReadFailure({ error, onRetry }: { error: Error; onRetry:
 interface ResolutionActionsProps {
   headingId: string;
   status: string;
+  /** The server would hand a decision recorded now to the sync engine. */
+  applyAvailable?: boolean;
   deferredAt: string | null;
   choice: ConflictChoice | null;
   manualOffered: boolean;
@@ -385,7 +403,7 @@ interface ResolutionActionsProps {
  * call. "Defer" records a deferral at once, as before.
  */
 export function ResolutionActions({
-  headingId, status, deferredAt, choice, manualOffered, busy, stale, pendingText, onChoose, onRecord, onDefer,
+  headingId, status, applyAvailable, deferredAt, choice, manualOffered, busy, stale, pendingText, onChoose, onRecord, onDefer,
 }: ResolutionActionsProps) {
   const reason = stale ? STALE_REASON : choice ? '' : CHOOSE_REASON;
   const choices: ConflictChoice[] = manualOffered ? ['accept_svn', 'accept_git', 'custom'] : ['accept_svn', 'accept_git'];
@@ -416,8 +434,17 @@ export function ResolutionActions({
         })}
       </div>
       <div className="rs-bn rs-bn--info bg-blue-900/30 border border-blue-700 rounded-lg p-3 text-sm text-blue-100">
-        <p className="font-medium">At this version RepoSync records your decision. It does not write the chosen content to SVN or Git.</p>
-        <p className="mt-1">Applying resolved content is open work (issue #73). Make the change in the repositories yourself.</p>
+        {applyAvailable ? (
+          <>
+            <p className="font-medium">RepoSync records your decision and writes the chosen content to SVN and Git on the next sync cycle that sees this same conflict.</p>
+            <p className="mt-1">If either side changes this file first, nothing is written and the new conflict is held for a new decision.</p>
+          </>
+        ) : (
+          <>
+            <p className="font-medium">At this version RepoSync records your decision. It does not write the chosen content to SVN or Git.</p>
+            <p className="mt-1">Applying resolved content is open work (issue #73). Make the change in the repositories yourself.</p>
+          </>
+        )}
       </div>
       <div className="flex flex-wrap items-center gap-3">
         <button
@@ -467,7 +494,9 @@ export function DecisionConfirmation({ isOpen, conflict, choice, repoName, busy,
     <Dialog
       isOpen={isOpen}
       title="Record this decision?"
-      description="This marks the conflict resolved in RepoSync. It does not change either repository."
+      description={conflict.apply_available
+        ? 'This marks the conflict resolved in RepoSync. The next sync cycle that sees this same conflict writes the decision to SVN and Git.'
+        : 'This marks the conflict resolved in RepoSync. It does not change either repository.'}
       onClose={onCancel}
       busy={busy}
     >
@@ -482,7 +511,11 @@ export function DecisionConfirmation({ isOpen, conflict, choice, repoName, busy,
         <dd className="text-gray-200">{notChosen}</dd>
       </dl>
       {choice === 'custom' && (
-        <p className="text-sm text-gray-300 mb-4">The edited text is stored with the decision exactly as written. At this version RepoSync does not apply it.</p>
+        <p className="text-sm text-gray-300 mb-4">
+          {conflict.apply_available
+            ? 'The edited text is stored with the decision exactly as written, and is what RepoSync writes to both sides.'
+            : 'The edited text is stored with the decision exactly as written. At this version RepoSync does not apply it.'}
+        </p>
       )}
       {stale && <p className="text-sm text-amber-200 mb-4">{STALE_REASON}</p>}
       <div className="flex justify-end space-x-3">

@@ -26,6 +26,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 
+mod conflict_apply;
+
 use crate::config::AppConfig;
 use crate::conflict::detector::{ChangeKind, ConflictDetector, FileChange};
 use crate::conflict::merger::Merger;
@@ -2583,6 +2585,17 @@ impl SyncEngine {
         self.refuse_ambiguous_svn_publication(&admission, &svn_changes, &git_fetch)
             .await?;
 
+        // #73: a decision is verified once nothing it covers is pending any more.
+        {
+            let pending_git: Vec<&GitChangeSet> = git_fetch
+                .conflict_coverage
+                .iter()
+                .chain(git_fetch.replay_batch.iter())
+                .collect();
+            self.settle_conflict_decisions(&svn_changes, &pending_git)
+                .await;
+        }
+
         let batch_continuation =
             git_fetch
                 .continuation_to_persist
@@ -2628,6 +2641,13 @@ impl SyncEngine {
             if !held.is_empty() {
                 self.attach_conflict_evidence(&mut held, &svn_changes, &git_fetch)
                     .await;
+                // #73: a conflict that is exactly the one a recorded decision was made
+                // on is not held again. When that is every conflict, the cycle runs and
+                // writes the decided content; otherwise the rest are held as usual.
+                let decided = self
+                    .authorize_conflict_decisions(&held, &svn_changes, &git_fetch.conflict_coverage)
+                    .await?;
+                held.retain(|conflict| !decided.contains(&conflict.file_path));
             }
             let unresolved = held.len();
             let first_unresolved_path = held.first().map(|c| c.file_path.clone());
@@ -3005,8 +3025,20 @@ impl SyncEngine {
                 "SVN diff converted for git apply"
             );
 
+            // #73: paths with a decided conflict take the decided content, not this
+            // revision's change to them.
+            let decided = self.conflict_overrides_for_svn_rev(change.revision)?;
+            let decided_paths: Vec<String> = decided.iter().map(|(path, _)| path.clone()).collect();
+            let only_decided_paths = !decided.is_empty()
+                && change
+                    .changed_files
+                    .iter()
+                    .all(|cf| decided_paths.contains(&cf.path));
+
             let mut apply_error = None;
-            let diff_applied = if !git_diff.trim().is_empty() {
+            let diff_applied = if only_decided_paths {
+                true
+            } else if !git_diff.trim().is_empty() {
                 #[cfg(debug_assertions)]
                 let inject_apply_fault =
                     self.svn_apply_test_fault_matches(&repo_path, change.revision);
@@ -3018,6 +3050,7 @@ impl SyncEngine {
                     Some(change.revision),
                     None,
                     inject_apply_fault,
+                    &decided_paths,
                 )
                 .await;
                 if result.is_ok() {
@@ -3075,6 +3108,21 @@ impl SyncEngine {
             } else {
                 false
             };
+            let no_target_detail = if decided.is_empty() {
+                "No file-content delta under active SVN path"
+            } else {
+                "The decided conflict content leaves Git unchanged for this revision"
+            };
+            let (diff_applied, no_target_content) = if diff_applied && !decided.is_empty() {
+                // With the decided content in place, a revision that only touched the
+                // decided path may leave Git exactly as it is.
+                let changed = tokio::task::block_in_place(|| {
+                    self.write_conflict_overrides_to_git(&repo_path, &decided)
+                })?;
+                (changed, !changed)
+            } else {
+                (diff_applied, no_target_content)
+            };
             if !diff_applied && no_target_content {
                 info!(
                     rev = change.revision,
@@ -3124,7 +3172,7 @@ impl SyncEngine {
                         svn_rev: Some(change.revision),
                         git_sha: None,
                         author: Some(&change.author),
-                        details: Some("No file-content delta under active SVN path"),
+                        details: Some(no_target_detail),
                         success: true,
                         repo_id: self.effective_repo_id(),
                     })
@@ -4191,7 +4239,9 @@ impl SyncEngine {
                     }
                 }
             }
-            let file_contents = projected.into_file_contents();
+            let mut file_contents = projected.into_file_contents();
+            self.apply_conflict_overrides_to_git_replay(&change.sha, &mut file_contents)?;
+            let file_contents = file_contents;
             for (_, path, _) in &file_contents {
                 crate::svn::operand::validate_relative_path(path).map_err(SyncError::SvnError)?;
             }
@@ -6340,7 +6390,7 @@ pub async fn apply_diff_to_path(
     repo_path: &std::path::Path,
     diff_content: &str,
 ) -> Result<(), crate::errors::GitError> {
-    apply_diff_to_path_revision(repo_path, diff_content, None, None, false).await
+    apply_diff_to_path_revision(repo_path, diff_content, None, None, false, &[]).await
 }
 
 /// The existing Git apply path with import-scoped subprocess supervision.
@@ -6349,7 +6399,7 @@ pub async fn apply_diff_to_path_for_import(
     diff_content: &str,
     cancel: &Arc<AtomicBool>,
 ) -> Result<(), crate::errors::GitError> {
-    apply_diff_to_path_revision(repo_path, diff_content, None, Some(cancel), false).await
+    apply_diff_to_path_revision(repo_path, diff_content, None, Some(cancel), false, &[]).await
 }
 
 async fn apply_diff_to_path_revision(
@@ -6358,6 +6408,7 @@ async fn apply_diff_to_path_revision(
     revision: Option<i64>,
     cancel: Option<&Arc<AtomicBool>>,
     inject_from_engine: bool,
+    exclude: &[String],
 ) -> Result<(), crate::errors::GitError> {
     use std::process::Stdio;
     use tokio::process::Command;
@@ -6366,10 +6417,11 @@ async fn apply_diff_to_path_revision(
     } else {
         Command::new("git")
     };
-    cmd.current_dir(repo_path)
-        .args(["apply", "--3way", "-p0", "-"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.current_dir(repo_path).args(["apply", "--3way", "-p0"]);
+    for path in exclude {
+        cmd.arg(format!("--exclude={path}"));
+    }
+    cmd.arg("-").stdout(Stdio::piped()).stderr(Stdio::piped());
     // Only debug fixture runs may replace one exact SVN revision's patch
     // bytes. The production git-apply subprocess and error path still run.
     #[cfg(debug_assertions)]

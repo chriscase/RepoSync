@@ -1,8 +1,10 @@
-# Conflict decisions: what is recorded (#73, step 1)
+# Conflict decisions: what is recorded and what is applied (#73)
 
-RepoSync does not yet write a conflict's resolution to SVN or Git. This step makes the
-record of a decision exact, so that a later applier has something trustworthy to work
-from, and so that nobody reads a recorded decision as an applied one.
+By default RepoSync records a conflict decision and writes nothing to SVN or Git. The
+record is exact: who decided, on which version of the conflict, and the edited text.
+
+With `sync.apply_conflict_decisions = true` the sync engine also writes the decision to
+both repositories. That part is described under [Applying a decision](#applying-a-decision).
 
 ## Reading a conflict
 
@@ -53,3 +55,101 @@ password and no users it is `legacy`.
 The page sends the version of the read on which you first chose a decision or opened the
 editor, not of a later background refresh. If the conflict changes meanwhile it says so,
 and a refused decision clears the choice and the edited text so you start from the new one.
+
+## Applying a decision
+
+Off by default. Set `apply_conflict_decisions = true` under `[sync]` and restart the
+service to turn it on.
+
+### What can be applied
+
+A decision is handed to the engine only when all of these hold. Otherwise it stays a
+record, and the reply says `"apply_requested": false`.
+
+- The conflict belongs to a paired repository (not Personal mode).
+- It is a content conflict: both sides changed the same file.
+- RepoSync holds the text of both sides. Binary files, files over 1 MiB, files that are
+  not valid UTF-8, LFS pointers and SVN special files have no stored text.
+- The path has none of the characters `*`, `?`, `[` or `\`.
+- The content to write is at most 1 MiB and has no NUL byte.
+
+If the file's SVN properties cannot be read, the cycle fails before anything is written or
+recorded, and the next cycle asks again.
+
+A file with the SVN property `svn:keywords` or `svn:eol-style` passes these checks but is
+refused when the engine picks the request up: SVN returns such a file differently from how
+it is written, so the result could not be verified. The request is closed as `superseded`
+with that reason, nothing is written, and the conflict is held again.
+
+`GET /api/conflicts/{id}` says this up front as `"apply_available"`.
+
+### What happens
+
+1. Recording the decision stores an apply request with the conflict exactly as decided:
+   path, SVN revision, Git commit, both texts, and the content to write. Nothing is
+   written to either repository yet. State: `requested`.
+2. The next cycle detects the conflict again. If every conflict held for the path is
+   exactly the conflict in the request, and every other conflict the cycle would hold has
+   a matching request too, the cycle is allowed to run. State: `applying`. The request now lists the pending SVN
+   revisions and Git commits that touch the path.
+3. SVN to Git: each listed revision is applied to Git without its change to the path, and
+   the decided content is written to the path instead. The commit and push are the
+   ordinary journaled ones. A revision that then changes nothing in Git is recorded as
+   having no Git content.
+4. Git to SVN: each listed commit is written to SVN with the decided content at the
+   path in place of the commit's own. The SVN commit is the ordinary journaled one. A
+   commit that then changes nothing in SVN is recorded as having no SVN change.
+5. A later cycle verifies. Once none of the listed revisions and commits is pending any
+   more, both repositories are read back. If both hold the decided content the state is
+   `applied`; if a side differs it is `failed` and the detail says which. Until then the
+   state stays `applying`, also when both sides already look right. A side that cannot be
+   read is tried again on the next cycle. So `applied` appears one cycle after the writes.
+
+If a newer change to the same file is already waiting when the request would be
+verified, the heads can no longer show whether the decision arrived. The request is then
+closed as `unverified`: RepoSync finished its part and could not read the result back.
+
+A `failed` can be wrong when something outside RepoSync rewrites the file on the way in:
+Git attributes that normalise line endings, or the LFS threshold turning the file into a
+pointer. Check the two files before acting on it.
+
+Both original histories are kept. The SVN revision and the Git commit that conflicted stay
+in their repositories; the decision adds a commit on the side that needed one.
+
+### When the conflict changed
+
+If either side changes the file between the decision and the cycle, the detected conflict
+no longer matches. The request is closed as `superseded`, nothing is written for it, and
+the new conflict is held for a new decision. If that happens while a request is already
+`applying`, part of it may be written; the detail says so.
+
+### After an interruption
+
+The decided content is looked up by SVN revision and Git commit, not by detecting the
+conflict again. After the SVN to Git direction is complete the conflict is no longer
+detectable, so a cycle that starts after a stop or restart still writes the decided
+content to SVN.
+
+A stop part way through the SVN to Git direction, with several SVN revisions on the path,
+is different: the next cycle detects a conflict again, now against the decided content
+already in Git. That is not the conflict in the request, so the request is closed as
+`superseded` with a note that part of it may be written, and the new conflict is held for
+a new decision. Nothing is lost on either side. A commit or push whose outcome is uncertain is held by the existing
+reconciliation rules, as for any other sync.
+
+### Turning it off
+
+With the setting off, new decisions are only recorded and a `requested` one is not picked
+up. A request that is already `applying` is still finished: stopping half way would let
+the remaining direction sync the commit's own content over the decided content.
+
+### Not handled
+
+- Edit against delete, renames, property and binary conflicts: never handed to the engine.
+- Auto-merge. It does not merge anything today; every same-file change is held.
+- The command line. `reposync conflicts resolve` only records. It can also overwrite the
+  recorded resolution of a conflict whose request the engine already holds; the engine
+  keeps applying the request as it was made on the page.
+- A conflict detected for a path with an open request, where a different conflict on
+  another path is undecided, waits until every held conflict has a matching decision.
+- Decisions recorded before the setting was turned on are not applied.

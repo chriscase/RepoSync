@@ -1,0 +1,554 @@
+//! #73: a recorded decision is written to both repositories by the real engine, only when
+//! the service allows it and only for the conflict it was made on. Same owned, disposable
+//! fixtures as the overlap test: `file://` SVN, a local bare Git origin, temporary SQLite.
+
+use super::*;
+use reposync_core::db::conflict_apply::ConflictApplyState;
+use reposync_core::db::queries::ConflictDecisionOutcome;
+
+const CUSTOM: &str = "alpha\nmerged by hand: SVN and Git\nomega\n";
+
+/// Replace the fixture's engine with one that has decision applying on or off.
+fn reopen(fx: &mut Fixture, apply_decisions: bool) {
+    let db = Database::new(&fx.db_path).unwrap();
+    db.initialize().unwrap();
+    let engine = open_engine_with(
+        db,
+        GitClient::new(&fx.bridge).unwrap(),
+        &fx.svn_root,
+        &fx.trunk_url,
+        fx.tmp.path(),
+        apply_decisions,
+    );
+    drop(std::mem::replace(&mut fx.engine, engine));
+}
+
+/// Divergent edits to the same line on both sides. Returns (SVN revision, Git commit).
+fn diverge(fx: &Fixture) -> (i64, String) {
+    svn_update(&fx.wc);
+    let rev = svn_commit_file(&fx.wc, "shared.txt", SVN_EDIT, "SVN edits shared line");
+    std::fs::write(fx.developer.join("shared.txt"), GIT_EDIT).unwrap();
+    git_cli(&fx.developer, &["add", "--", "shared.txt"]);
+    git_cli(&fx.developer, &["commit", "-m", "Git edits shared line"]);
+    git_cli(&fx.developer, &["push", "origin", "main"]);
+    (rev, head_sha(&fx.developer))
+}
+
+/// Run the cycle that holds the conflict and return its row id.
+async fn hold(fx: &Fixture) -> String {
+    match fx.engine.run_sync_cycle().await {
+        Err(SyncError::UnresolvableConflict { file_path, .. }) => {
+            assert_eq!(file_path, "shared.txt")
+        }
+        other => panic!("expected the conflict to be held, got {other:?}"),
+    }
+    let rows = fx.engine.db().list_conflicts(Some("detected"), 10).unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    rows[0].id.clone()
+}
+
+/// Record a decision the way the web handler does, against the row as it is now.
+fn decide(fx: &Fixture, id: &str, resolution: &str, content: Option<&str>, apply: bool) -> bool {
+    let db = fx.engine.db();
+    let entry = db.get_conflict_entry(id).unwrap();
+    let version = Database::conflict_version(&entry);
+    match db
+        .record_conflict_decision(
+            id,
+            reposync_core::db::queries::ConflictDecision {
+                status: "resolved",
+                resolution,
+                resolved_by: "dana",
+                content,
+                expected_version: Some(&version),
+                request_apply: apply,
+            },
+        )
+        .unwrap()
+    {
+        ConflictDecisionOutcome::Recorded { apply_requested } => apply_requested,
+        other => panic!("decision was not recorded: {other:?}"),
+    }
+}
+
+fn apply_state(fx: &Fixture, id: &str) -> (ConflictApplyState, Option<String>) {
+    let apply = fx
+        .engine
+        .db()
+        .conflict_apply(REPO_ID, id)
+        .unwrap()
+        .expect("apply record");
+    (apply.state, apply.detail)
+}
+
+fn both_sides(fx: &Fixture) -> (String, String) {
+    let state = fx.state();
+    (
+        state.svn_shared,
+        String::from_utf8(
+            state
+                .remote_files
+                .get("shared.txt")
+                .cloned()
+                .unwrap_or_default(),
+        )
+        .unwrap(),
+    )
+}
+
+/// Decide the held conflict, let the engine apply it, and prove both sides and the record.
+async fn applies(resolution: &str, content: Option<&str>, expected: &str) {
+    let mut fx = Fixture::new().await;
+    reopen(&mut fx, true);
+    let (svn_rev, git_sha) = diverge(&fx);
+    let id = hold(&fx).await;
+    let held = fx.state();
+    assert!(decide(&fx, &id, resolution, content, true));
+    assert_eq!(apply_state(&fx, &id).0, ConflictApplyState::Requested);
+    assert_eq!(
+        fx.state(),
+        held,
+        "recording a decision writes to neither repository"
+    );
+
+    let stats = fx
+        .engine
+        .run_sync_cycle()
+        .await
+        .unwrap_or_else(|error| panic!("{resolution}: the applying cycle failed: {error:?}"));
+    assert_eq!(
+        stats.conflicts_detected, 1,
+        "the same conflict is seen once more"
+    );
+
+    let (svn, git) = both_sides(&fx);
+    assert_eq!(svn, expected.trim_end(), "{resolution}: SVN content");
+    assert_eq!(git, expected, "{resolution}: Git content");
+    // Written, and not called applied before the next cycle has seen that nothing the
+    // decision covers is pending and has read both sides back.
+    assert_eq!(apply_state(&fx, &id).0, ConflictApplyState::Applying);
+
+    // Both original histories are kept: the SVN edit is still a revision, the Git edit
+    // still an ancestor of the branch.
+    let after = fx.state();
+    assert!(after.svn_youngest >= svn_rev);
+    assert_eq!(
+        svn_cat(&fx.trunk_url, "shared.txt", svn_rev),
+        SVN_EDIT.trim_end()
+    );
+    assert!(after.remote_commits.contains(&git_sha));
+    assert!(after.git_push_active.is_none() && after.svn_commit_active.is_none());
+    assert_eq!(
+        fx.engine
+            .db()
+            .count_conflicts_blocking_apply_for_repo(REPO_ID)
+            .unwrap(),
+        0
+    );
+
+    // Nothing is left: later cycles are quiet and change neither side.
+    for _ in 0..2 {
+        let quiet = fx.engine.run_sync_cycle().await.expect("quiet cycle");
+        assert_eq!(
+            (
+                quiet.conflicts_detected,
+                quiet.svn_to_git_count,
+                quiet.git_to_svn_count
+            ),
+            (0, 0, 0)
+        );
+    }
+    let settled = fx.state();
+    assert_eq!(settled.svn_youngest, after.svn_youngest);
+    assert_eq!(settled.remote_sha, after.remote_sha);
+    let (state, detail) = apply_state(&fx, &id);
+    assert_eq!(state, ConflictApplyState::Applied, "{detail:?}");
+    assert!(detail.unwrap().starts_with("Read back from SVN r"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_a_manual_edit_is_written_to_both_repositories() {
+    applies("custom", Some(CUSTOM), CUSTOM).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_accepting_svn_writes_the_svn_text_to_git() {
+    applies("accept_svn", None, SVN_EDIT).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_accepting_git_writes_the_git_text_to_svn() {
+    applies("accept_git", None, GIT_EDIT).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_with_applying_off_a_decision_stays_a_record_and_the_conflict_is_held_again() {
+    let fx = Fixture::new().await;
+    diverge(&fx);
+    let id = hold(&fx).await;
+    let held = fx.state();
+    // The web handler passes the service setting, which is off here.
+    assert!(!decide(&fx, &id, "custom", Some(CUSTOM), false));
+    assert!(fx
+        .engine
+        .db()
+        .conflict_apply(REPO_ID, &id)
+        .unwrap()
+        .is_none());
+    let again = hold(&fx).await;
+    assert_ne!(again, id, "the conflict is recorded again as a new row");
+    assert_eq!(
+        fx.state(),
+        held,
+        "neither repository nor any checkpoint moved"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_a_request_is_ignored_by_an_engine_with_applying_off() {
+    let mut fx = Fixture::new().await;
+    diverge(&fx);
+    let id = hold(&fx).await;
+    let held = fx.state();
+    assert!(decide(&fx, &id, "custom", Some(CUSTOM), true));
+    reopen(&mut fx, false);
+    hold(&fx).await;
+    assert_eq!(fx.state(), held);
+    assert_eq!(apply_state(&fx, &id).0, ConflictApplyState::Requested);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_a_decision_is_not_applied_to_a_conflict_that_changed() {
+    let mut fx = Fixture::new().await;
+    reopen(&mut fx, true);
+    diverge(&fx);
+    let id = hold(&fx).await;
+    assert!(decide(&fx, &id, "accept_git", None, true));
+
+    // SVN moves on before the engine sees the decision.
+    svn_update(&fx.wc);
+    let later = "alpha\nSVN edited the shared line again\nomega\n";
+    svn_commit_file(&fx.wc, "shared.txt", later, "SVN edits shared line again");
+    let before = fx.state();
+
+    let new_row = hold(&fx).await;
+    assert_ne!(new_row, id);
+    let (state, detail) = apply_state(&fx, &id);
+    assert_eq!(state, ConflictApplyState::Superseded);
+    assert!(detail.unwrap().contains("Nothing was written"));
+    assert_eq!(
+        fx.state(),
+        before,
+        "neither repository nor any checkpoint moved"
+    );
+    let (svn, git) = both_sides(&fx);
+    assert_eq!((svn.as_str(), git.as_str()), (later.trim_end(), GIT_EDIT));
+}
+
+/// The engine stops after the Git half and before the SVN half. The conflict is then no
+/// longer detectable, so the SVN half must find the decided content by commit, also in a
+/// new engine after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_a_decision_interrupted_between_git_and_svn_is_finished_after_restart() {
+    use sha2::{Digest, Sha256};
+    let mut fx = Fixture::new().await;
+    reopen(&mut fx, true);
+    let (svn_rev, git_sha) = diverge(&fx);
+    let id = hold(&fx).await;
+    assert!(decide(&fx, &id, "custom", Some(CUSTOM), true));
+
+    // The engine's debug pause point before the Git→SVN checkout of this commit, pointed
+    // at a directory that does not exist, fails the cycle at exactly that point.
+    let pause = format!(
+        "REPOSYNC_TEST_BEFORE_GIT_TO_SVN_CHECKOUT_{git_sha}_{}",
+        hex::encode(Sha256::digest(fx.bridge.to_string_lossy().as_bytes()))
+    );
+    std::env::set_var(&pause, fx.tmp.path().join("no-such-directory"));
+    let interrupted = fx.engine.run_sync_cycle().await;
+    std::env::remove_var(&pause);
+    assert!(
+        interrupted.is_err(),
+        "the cycle must stop before the SVN half: {interrupted:?}"
+    );
+
+    // Git has the decided content, SVN still has its own edit, the decision is open.
+    let (svn, git) = both_sides(&fx);
+    assert_eq!((svn.as_str(), git.as_str()), (SVN_EDIT.trim_end(), CUSTOM));
+    assert_eq!(fx.state().svn_youngest, svn_rev);
+    assert_eq!(apply_state(&fx, &id).0, ConflictApplyState::Applying);
+
+    // Even with the setting turned off meanwhile, what was started is finished.
+    reopen(&mut fx, false);
+    let stats = fx.engine.run_sync_cycle().await.expect("the resumed cycle");
+    assert_eq!(
+        stats.conflicts_detected, 0,
+        "nothing is detectable any more"
+    );
+    let (svn, git) = both_sides(&fx);
+    assert_eq!((svn.as_str(), git.as_str()), (CUSTOM.trim_end(), CUSTOM));
+    let quiet = fx.engine.run_sync_cycle().await.expect("quiet cycle");
+    assert_eq!((quiet.svn_to_git_count, quiet.git_to_svn_count), (0, 0));
+    let (state, detail) = apply_state(&fx, &id);
+    assert_eq!(state, ConflictApplyState::Applied, "{detail:?}");
+}
+
+fn svn_file(fx: &Fixture, path: &str) -> String {
+    svn_cat(&fx.trunk_url, path, svn_youngest(&fx.svn_root))
+}
+
+fn git_file(fx: &Fixture, path: &str) -> String {
+    String::from_utf8(
+        tracked_tree_at(&fx.bare, "refs/heads/main")
+            .get(path)
+            .cloned()
+            .unwrap_or_else(|| panic!("{path} is missing on the Git branch")),
+    )
+    .unwrap()
+}
+
+/// The revision and the commit that conflict on `shared.txt` each also change another
+/// file. Those other changes cross over untouched; only the decided path is replaced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_other_files_in_the_conflicting_revision_and_commit_still_cross_over() {
+    let mut fx = Fixture::new().await;
+    reopen(&mut fx, true);
+    svn_update(&fx.wc);
+    std::fs::write(fx.wc.join("from-svn.txt"), "added on SVN\n").unwrap();
+    run_ok(
+        Command::new("svn")
+            .current_dir(&fx.wc)
+            .args(["add", "from-svn.txt"]),
+        "svn add",
+    );
+    svn_commit_file(
+        &fx.wc,
+        "shared.txt",
+        SVN_EDIT,
+        "SVN edits shared line and adds a file",
+    );
+    std::fs::write(fx.developer.join("shared.txt"), GIT_EDIT).unwrap();
+    std::fs::write(fx.developer.join("from-git.txt"), "added on Git\n").unwrap();
+    git_cli(&fx.developer, &["add", "--", "shared.txt", "from-git.txt"]);
+    git_cli(
+        &fx.developer,
+        &["commit", "-m", "Git edits shared line and adds a file"],
+    );
+    git_cli(&fx.developer, &["push", "origin", "main"]);
+
+    let id = hold(&fx).await;
+    assert!(decide(&fx, &id, "custom", Some(CUSTOM), true));
+    fx.engine
+        .run_sync_cycle()
+        .await
+        .expect("the applying cycle");
+
+    assert_eq!(svn_file(&fx, "shared.txt"), CUSTOM.trim_end());
+    assert_eq!(git_file(&fx, "shared.txt"), CUSTOM);
+    assert_eq!(git_file(&fx, "from-svn.txt"), "added on SVN\n");
+    assert_eq!(svn_file(&fx, "from-git.txt"), "added on Git");
+    let quiet = fx.engine.run_sync_cycle().await.expect("quiet cycle");
+    assert_eq!((quiet.svn_to_git_count, quiet.git_to_svn_count), (0, 0));
+    assert_eq!(apply_state(&fx, &id).0, ConflictApplyState::Applied);
+}
+
+/// Two files conflict. With one decided the pair stays held and nothing is written; once
+/// both are decided, both are applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_nothing_is_written_until_every_held_conflict_has_its_decision() {
+    let mut fx = Fixture::new().await;
+    reopen(&mut fx, true);
+    // A second SVN-origin file, synced to Git as a baseline.
+    svn_update(&fx.wc);
+    std::fs::write(fx.wc.join("second.txt"), "one\ntwo\nthree\n").unwrap();
+    run_ok(
+        Command::new("svn")
+            .current_dir(&fx.wc)
+            .args(["add", "second.txt"]),
+        "svn add",
+    );
+    svn_commit_file(&fx.wc, "second.txt", "one\ntwo\nthree\n", "Add second file");
+    fx.engine
+        .run_sync_cycle()
+        .await
+        .expect("baseline for second.txt");
+    git_cli(&fx.developer, &["pull", "--ff-only", "origin", "main"]);
+
+    svn_update(&fx.wc);
+    svn_commit_file(&fx.wc, "shared.txt", SVN_EDIT, "SVN edits shared");
+    svn_commit_file(
+        &fx.wc,
+        "second.txt",
+        "one\nSVN two\nthree\n",
+        "SVN edits second",
+    );
+    std::fs::write(fx.developer.join("shared.txt"), GIT_EDIT).unwrap();
+    std::fs::write(fx.developer.join("second.txt"), "one\nGit two\nthree\n").unwrap();
+    git_cli(&fx.developer, &["add", "--", "shared.txt", "second.txt"]);
+    git_cli(&fx.developer, &["commit", "-m", "Git edits both"]);
+    git_cli(&fx.developer, &["push", "origin", "main"]);
+
+    assert!(fx.engine.run_sync_cycle().await.is_err());
+    let rows = fx.engine.db().list_conflicts(Some("detected"), 10).unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let shared = rows
+        .iter()
+        .find(|row| row.file_path == "shared.txt")
+        .unwrap();
+    let second = rows
+        .iter()
+        .find(|row| row.file_path == "second.txt")
+        .unwrap();
+    let held = fx.state();
+
+    assert!(decide(&fx, &shared.id, "accept_svn", None, true));
+    assert!(
+        fx.engine.run_sync_cycle().await.is_err(),
+        "one undecided conflict keeps the pair held"
+    );
+    assert_eq!(
+        fx.state(),
+        held,
+        "nothing was written for the decided one alone"
+    );
+    assert_eq!(
+        apply_state(&fx, &shared.id).0,
+        ConflictApplyState::Requested
+    );
+    let open = fx.engine.db().list_conflicts(Some("detected"), 10).unwrap();
+    assert_eq!(
+        open.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+        vec![second.id.as_str()],
+        "the decided conflict is not recorded again"
+    );
+
+    assert!(decide(&fx, &second.id, "accept_git", None, true));
+    fx.engine
+        .run_sync_cycle()
+        .await
+        .expect("the applying cycle");
+    assert_eq!(svn_file(&fx, "shared.txt"), SVN_EDIT.trim_end());
+    assert_eq!(git_file(&fx, "shared.txt"), SVN_EDIT);
+    assert_eq!(svn_file(&fx, "second.txt"), "one\nGit two\nthree");
+    assert_eq!(git_file(&fx, "second.txt"), "one\nGit two\nthree\n");
+    fx.engine.run_sync_cycle().await.expect("quiet cycle");
+    assert_eq!(apply_state(&fx, &shared.id).0, ConflictApplyState::Applied);
+    assert_eq!(apply_state(&fx, &second.id).0, ConflictApplyState::Applied);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_an_intentionally_empty_manual_edit_empties_the_file_on_both_sides() {
+    applies("custom", Some(""), "").await;
+}
+
+/// Two SVN revisions and two Git commits all change the path. Every one of them is
+/// covered: none carries its own text across after the decision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_every_pending_revision_and_commit_on_the_path_gets_the_decided_content() {
+    let mut fx = Fixture::new().await;
+    reopen(&mut fx, true);
+    svn_update(&fx.wc);
+    svn_commit_file(&fx.wc, "shared.txt", SVN_EDIT, "SVN edits shared line");
+    let svn_second = "alpha\nSVN edited shared line twice\nomega\n";
+    let svn_tip = svn_commit_file(&fx.wc, "shared.txt", svn_second, "SVN edits it again");
+    std::fs::write(fx.developer.join("shared.txt"), GIT_EDIT).unwrap();
+    git_cli(&fx.developer, &["commit", "-am", "Git edits shared line"]);
+    let git_first = head_sha(&fx.developer);
+    let git_second = "alpha\nGit edited shared line twice\nomega\n";
+    std::fs::write(fx.developer.join("shared.txt"), git_second).unwrap();
+    git_cli(&fx.developer, &["commit", "-am", "Git edits it again"]);
+    let git_tip = head_sha(&fx.developer);
+    git_cli(&fx.developer, &["push", "origin", "main"]);
+
+    let id = hold(&fx).await;
+    assert!(decide(&fx, &id, "custom", Some(CUSTOM), true));
+    fx.engine
+        .run_sync_cycle()
+        .await
+        .expect("the applying cycle");
+    let apply = fx
+        .engine
+        .db()
+        .conflict_apply(REPO_ID, &id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(apply.svn_revs, vec![svn_tip - 1, svn_tip]);
+    assert_eq!(apply.git_shas, vec![git_first, git_tip]);
+    assert_eq!(svn_file(&fx, "shared.txt"), CUSTOM.trim_end());
+    assert_eq!(git_file(&fx, "shared.txt"), CUSTOM);
+    for _ in 0..2 {
+        fx.engine.run_sync_cycle().await.expect("quiet cycle");
+    }
+    assert_eq!(svn_file(&fx, "shared.txt"), CUSTOM.trim_end());
+    assert_eq!(git_file(&fx, "shared.txt"), CUSTOM);
+    assert_eq!(apply_state(&fx, &id).0, ConflictApplyState::Applied);
+}
+
+/// A file with `svn:keywords` reads back differently from what is written, so a decision
+/// on it is closed without writing anything and the conflict is held again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_a_file_with_svn_keywords_is_never_written_by_a_decision() {
+    let mut fx = Fixture::new().await;
+    reopen(&mut fx, true);
+    svn_update(&fx.wc);
+    run_ok(
+        Command::new("svn").current_dir(&fx.wc).args([
+            "propset",
+            "svn:keywords",
+            "Rev",
+            "shared.txt",
+        ]),
+        "svn propset",
+    );
+    svn_commit_file(
+        &fx.wc,
+        "shared.txt",
+        SVN_EDIT,
+        "SVN edits shared line, with keywords",
+    );
+    std::fs::write(fx.developer.join("shared.txt"), GIT_EDIT).unwrap();
+    git_cli(&fx.developer, &["commit", "-am", "Git edits shared line"]);
+    git_cli(&fx.developer, &["push", "origin", "main"]);
+
+    let id = hold(&fx).await;
+    let held = fx.state();
+    assert!(decide(&fx, &id, "accept_git", None, true));
+    let again = hold(&fx).await;
+    assert_ne!(again, id);
+    let (state, detail) = apply_state(&fx, &id);
+    assert_eq!(state, ConflictApplyState::Superseded);
+    assert!(detail.unwrap().contains("svn:keywords"));
+    assert_eq!(
+        fx.state(),
+        held,
+        "neither repository nor any checkpoint moved"
+    );
+}
+
+/// The file is edited again right after the decision was written. The next cycle can no
+/// longer tell from the heads whether the decision arrived, so it says "unverified" and
+/// never "failed", and the new edit syncs as usual.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_a_later_edit_before_verification_is_not_reported_as_a_failed_decision() {
+    let mut fx = Fixture::new().await;
+    reopen(&mut fx, true);
+    diverge(&fx);
+    let id = hold(&fx).await;
+    assert!(decide(&fx, &id, "custom", Some(CUSTOM), true));
+    fx.engine
+        .run_sync_cycle()
+        .await
+        .expect("the applying cycle");
+    assert_eq!(apply_state(&fx, &id).0, ConflictApplyState::Applying);
+
+    svn_update(&fx.wc);
+    let later = "alpha\nedited after the decision\nomega\n";
+    svn_commit_file(&fx.wc, "shared.txt", later, "A later SVN edit");
+    fx.engine
+        .run_sync_cycle()
+        .await
+        .expect("the later edit syncs");
+    let (state, detail) = apply_state(&fx, &id);
+    assert_eq!(state, ConflictApplyState::Unverified, "{detail:?}");
+    assert_eq!(svn_file(&fx, "shared.txt"), later.trim_end());
+    assert_eq!(git_file(&fx, "shared.txt"), later);
+}
