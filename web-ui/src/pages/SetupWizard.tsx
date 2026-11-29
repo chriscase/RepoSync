@@ -383,8 +383,8 @@ function AdminSetupWizard() {
     setSaveWarnings([]);
     try {
       const payload = {
-        // The form checks these trimmed; send them the same way, since the server
-        // refuses an address, trunk path or repository name with stray spaces.
+        // The form checks these trimmed; send them as checked. The server refuses
+        // an address or a repository name with stray spaces.
         svn_url: data.svn_url.trim(),
         svn_username: data.svn_username,
         svn_password: data.svn_password || undefined,
