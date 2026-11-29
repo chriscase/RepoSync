@@ -35,7 +35,8 @@ Same-path siblings are never used for inference (branch pairs share relative
 paths; deleted repositories leave orphan scoped rows). Rows that remain NULL
 still block every scoped engine; apply refusal names their ids and paths and
 tells operators to set `conflicts.repo_id` or dismiss each row. Cycles with no repository id on the engine consult **all**
-blocking rows before apply (CLI `sync now` path).
+blocking rows before apply (CLI `sync now` path, which is refused once any pair is
+registered).
 
 ## Conflict upsert integrity
 

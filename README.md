@@ -220,7 +220,7 @@ See [docs/architecture.md](docs/architecture.md) for the full technical design.
 reposync status                              # Show sync status
 reposync conflicts list                      # List active conflicts
 reposync conflicts resolve <id> --accept git # Resolve from CLI
-reposync sync now                            # Trigger immediate sync
+reposync sync now                            # One cycle, only before any pair is registered
 reposync identity lookup jsmith              # Look up one SVN user's Git identity
 reposync audit --limit 20                    # Recent sync history
 ```
