@@ -1294,6 +1294,32 @@ mod tests {
         assert_eq!(client.get_head_sha().unwrap(), oid.to_string());
     }
 
+    /// #73: "absent" must mean the tree has nothing there. A commit that cannot be read
+    /// is an error, never proof of absence.
+    #[test]
+    fn path_absent_at_commit_tells_a_missing_path_from_an_unreadable_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        Repository::init(dir.path()).unwrap();
+        let client = GitClient::new(dir.path()).unwrap();
+        std::fs::create_dir_all(dir.path().join("dir")).unwrap();
+        std::fs::write(dir.path().join("dir/kept.txt"), "kept").unwrap();
+        let sha = client
+            .commit("init", "T", "t@t.com", "T", "t@t.com")
+            .unwrap()
+            .to_string();
+        assert!(!client.path_absent_at_commit(&sha, "dir/kept.txt").unwrap());
+        // A directory at the path is something, not nothing.
+        assert!(!client.path_absent_at_commit(&sha, "dir").unwrap());
+        assert!(client.path_absent_at_commit(&sha, "dir/gone.txt").unwrap());
+        assert!(client.path_absent_at_commit(&sha, "gone/gone.txt").unwrap());
+        assert!(client
+            .path_absent_at_commit(&"0".repeat(40), "dir/kept.txt")
+            .is_err());
+        assert!(client
+            .path_absent_at_commit("not a sha", "dir/kept.txt")
+            .is_err());
+    }
+
     #[test]
     fn test_create_and_delete_branch() {
         let dir = tempfile::tempdir().unwrap();
