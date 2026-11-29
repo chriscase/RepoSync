@@ -39,6 +39,14 @@ replayed. A push that is not a descendant of what RepoSync has handled is
 **rejected for replay and the pair is held**. The rejection reasons are listed
 in [Status and reconciliation](status-and-reconciliation.md#why-a-pair-gets-held).
 
+A pair can have its own poll interval. On the timer, a pair whose interval is
+longer than the service interval is inspected once that interval has passed since
+its last cycle started. An interval that is not longer than the service interval
+changes nothing, because the timer cannot wake more often than the service
+interval. A webhook or a manual sync request inspects every pair at once and does
+not wait for a pair's interval. The record of each pair's last start is kept in
+memory, so after a daemon restart every pair is inspected on the first timer wake.
+
 RepoSync's ordinary Git publication goes through a plain (non-force) push
 method. The setup and import paths differ from each other, so they are not
 lumped together:
