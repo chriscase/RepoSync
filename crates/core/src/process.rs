@@ -84,6 +84,11 @@ async fn fixture_cleanup_fault(command: &Command) -> io::Result<()> {
         .get_args()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
+    // `git lfs push` is the object upload that precedes a push, not the
+    // `git-push` stage these faults name.
+    if args.first().is_some_and(|arg| arg == "lfs") {
+        return Ok(());
+    }
     let program = command.as_std().get_program().to_string_lossy();
     let kind = if program.contains("svn") || args.first().is_some_and(|a| a.contains("svn")) {
         "svn"

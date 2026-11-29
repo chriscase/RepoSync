@@ -2774,6 +2774,22 @@ async fn publish_checked(
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return Err("cancelled before publication".into());
     }
+    // Upload LFS objects before any publication intent exists, so a failed
+    // upload leaves no intent behind. Callers still route every error from
+    // here to reconciliation, as they do for a cancellation at this point.
+    if let Some(upload) = crate::lfs::lfs_upload_command(workdir, remote, branch) {
+        let mut upload = tokio::process::Command::from(upload);
+        crate::git::subprocess_auth::apply_git_http_auth_tokio_optional(&mut upload, push_token);
+        let output = crate::process::run(upload, Duration::from_secs(300), cancel)
+            .await
+            .map_err(|e| format!("Git LFS upload failed before publication: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "Git LFS upload failed before publication (exit {:?})",
+                output.status.code()
+            ));
+        }
+    }
     db.begin_import_publication(repo, op, &format!("refs/heads/{branch}"), sha)
         .map_err(|e| format!("cannot persist publication intent: {e}"))?;
     let mut push = tokio::process::Command::new("git");
@@ -4103,6 +4119,27 @@ pub async fn run_full_import(
                         let rp = repo_path.clone();
                         let push_token = import_config.push_token.clone();
 
+                        // Upload LFS objects before publication is marked possible: a
+                        // failed upload has moved no ref and is a plain import failure.
+                        {
+                            let (rp, remote, branch, push_token) = (
+                                rp.clone(),
+                                remote.clone(),
+                                branch.clone(),
+                                push_token.clone(),
+                            );
+                            tokio::task::spawn_blocking(move || {
+                                crate::lfs::upload_lfs_objects(
+                                    &rp,
+                                    &remote,
+                                    &branch,
+                                    push_token.as_deref(),
+                                )
+                            })
+                            .await
+                            .context("Git LFS upload task failed")?
+                            .map_err(anyhow::Error::msg)?;
+                        }
                         db.require_legacy_import_watermarks_available()?;
                         writer_window.mark_unjournalled_publication_possible()?;
 
@@ -4366,6 +4403,22 @@ pub async fn run_full_import(
                 let rp = repo_path.clone();
                 let push_token = import_config.push_token.clone();
 
+                // Upload LFS objects before publication is marked possible: a
+                // failed upload has moved no ref and is a plain import failure.
+                {
+                    let (rp, remote, branch, push_token) = (
+                        rp.clone(),
+                        remote.clone(),
+                        branch.clone(),
+                        push_token.clone(),
+                    );
+                    tokio::task::spawn_blocking(move || {
+                        crate::lfs::upload_lfs_objects(&rp, &remote, &branch, push_token.as_deref())
+                    })
+                    .await
+                    .context("Git LFS upload task failed")?
+                    .map_err(anyhow::Error::msg)?;
+                }
                 db.require_legacy_import_watermarks_available()?;
                 writer_window.mark_unjournalled_publication_possible()?;
                 legacy_publication_possible = true;
