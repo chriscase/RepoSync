@@ -2,7 +2,7 @@
 
 **Bidirectional SVN <-> Git synchronization bridge that just works.**
 
-RepoSync synchronizes commits between SVN and Git repositories. It can run as a server daemon for entire teams or as a lightweight personal tool on your laptop. It watches both systems, auto-merges non-conflicting changes, and alerts you only when human intervention is needed.
+RepoSync synchronizes commits between SVN and Git repositories. It can run as a server daemon for entire teams or as a lightweight personal tool on your laptop. It watches both systems. In team mode it auto-merges non-conflicting changes and alerts you only when human intervention is needed.
 
 ## Why RepoSync?
 
@@ -36,7 +36,7 @@ See [docs/personal-branch/](docs/personal-branch/) for the full Personal Branch 
 - **Server daemon** -- runs on a VM, watches both repos, syncs automatically (team mode)
 - **Personal branch sync** -- runs on your laptop, PR-based workflow (personal mode)
 - **Author identity mapping** -- SVN usernames mapped to Git name+email, seamlessly preserved
-- **Automatic conflict resolution** -- non-overlapping changes merged automatically
+- **Automatic conflict resolution** -- non-overlapping changes merged automatically (team mode)
 - **Web dashboard** -- React-based UI for monitoring sync status and resolving conflicts (team mode)
 - **Conflict notifications** -- Slack and email alerts when human intervention needed (team mode)
 - **GitHub Enterprise & GitHub.com** -- first-class support via GitHub API and webhooks
@@ -294,9 +294,11 @@ reposync personal status                         # Show sync dashboard
 reposync personal log                            # Show sync history
 reposync personal pr-log                         # Show PR sync history
 reposync personal doctor                         # Run health checks
-reposync personal conflicts list                 # List conflicts
-reposync personal conflicts resolve ID --accept git  # Resolve a conflict
+reposync personal conflicts list                 # List conflict records (Personal mode writes none)
+reposync personal conflicts resolve ID --accept git  # Record a decision; nothing is written
 ```
+
+Personal mode does not merge or record conflicts. If SVN and GitHub both change between two cycles, it holds the pair: see [Handling Conflicts](docs/personal-branch/workflows.md#handling-conflicts).
 
 ## Development
 

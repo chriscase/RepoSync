@@ -23,6 +23,7 @@ use reposync_personal::initial_import::{ImportMode, InitialImport};
 use tempfile::TempDir;
 
 const CASE_PERSONAL_ROUNDTRIP: &str = "R01_SVNSERVE_PERSONAL_ROUNDTRIP";
+const CASE_PERSONAL_BOTH_SIDES: &str = "SVNSERVE_PERSONAL_BOTH_SIDES_HELD";
 
 fn emit_evidence(case: &str, status: &str, detail: serde_json::Value) {
     eprintln!(
@@ -317,23 +318,31 @@ fn personal_commit_map_git_sha(db: &Database, direction: &str, git_sha: &str) ->
         .any(|row| row.direction == direction && row.git_sha == git_sha)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scenario_r01_svnserve_personal_roundtrip() {
-    if let Some(missing) = toolchain_available() {
-        emit_evidence(
-            CASE_PERSONAL_ROUNDTRIP,
-            "NOT RUN",
-            serde_json::json!({"reason": "missing_tool", "tool": missing}),
-        );
-        return;
-    }
+const FIXTURE_USER: &str = "personal";
+const FIXTURE_PASS: &str = "personal-svnserve-secret";
 
+/// A Personal pair after a snapshot import and one quiet cycle: SVN over svnserve, a bare
+/// Git remote, and the engine's own clone.
+struct PersonalFixture {
+    tmp: TempDir,
+    _daemon: SvnserveDaemon,
+    svn_url: String,
+    wc: std::path::PathBuf,
+    svn_after_seed: i64,
+    git_work: std::path::PathBuf,
+    bare: std::path::PathBuf,
+    db_path: std::path::PathBuf,
+    api_url: String,
+    config: PersonalConfig,
+    engine: PersonalSyncEngine,
+}
+
+async fn personal_fixture() -> PersonalFixture {
     let tmp = TempDir::new().unwrap();
     let svn_root = tmp.path().join("svnserve-root");
     std::fs::create_dir_all(&svn_root).unwrap();
-    let daemon = SvnserveDaemon::start(&svn_root);
-    let user = "personal";
-    let pass = "personal-svnserve-secret";
+    let _daemon = SvnserveDaemon::start(&svn_root);
+    let (user, pass) = (FIXTURE_USER, FIXTURE_PASS);
     let repo_dir = svn_root.join("personal_repo");
     assert!(Command::new("svnadmin")
         .args(["create", repo_dir.to_str().unwrap()])
@@ -341,7 +350,7 @@ async fn scenario_r01_svnserve_personal_roundtrip() {
         .unwrap()
         .success());
     write_svnserve_auth(&repo_dir, user, pass);
-    let svn_url = daemon.repo_url("personal_repo");
+    let svn_url = _daemon.repo_url("personal_repo");
     let wc = tmp.path().join("wc");
     svn_checkout(&svn_url, &wc, user, pass);
     svn_commit_file(&wc, "seed.txt", "personal seed\n", "Seed", user, pass);
@@ -392,6 +401,47 @@ async fn scenario_r01_svnserve_personal_roundtrip() {
         GitHubClient::new(&api_url, "fixture-token", GitProvider::GitHub),
     );
     engine.run_cycle().await.expect("post-import cycle");
+
+    PersonalFixture {
+        tmp,
+        _daemon,
+        svn_url,
+        wc,
+        svn_after_seed,
+        git_work,
+        bare,
+        db_path,
+        api_url,
+        config,
+        engine,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_r01_svnserve_personal_roundtrip() {
+    if let Some(missing) = toolchain_available() {
+        emit_evidence(
+            CASE_PERSONAL_ROUNDTRIP,
+            "NOT RUN",
+            serde_json::json!({"reason": "missing_tool", "tool": missing}),
+        );
+        return;
+    }
+
+    let PersonalFixture {
+        tmp,
+        _daemon,
+        svn_url,
+        wc,
+        svn_after_seed,
+        git_work,
+        bare: _,
+        db_path,
+        api_url,
+        config,
+        engine,
+    } = personal_fixture().await;
+    let (user, pass) = (FIXTURE_USER, FIXTURE_PASS);
 
     let svn_personal_rev = svn_commit_file(
         &wc,
@@ -481,4 +531,157 @@ async fn scenario_r01_svnserve_personal_roundtrip() {
             "commit_map_checked": true,
         }),
     );
+}
+
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args([
+            "-c",
+            "user.name=Other Developer",
+            "-c",
+            "user.email=other@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// SVN gets a revision and the Git remote gets a commit from elsewhere (as a merged pull
+/// request does) before the next cycle. Personal mode does not merge the two and records
+/// no conflict: the SVN revision's push is refused by the remote, the pair is held for
+/// reconciliation, and neither side's change is overwritten.
+async fn changes_on_both_sides_are_held(svn_path: &str, git_path: &str) {
+    if let Some(missing) = toolchain_available() {
+        emit_evidence(
+            CASE_PERSONAL_BOTH_SIDES,
+            "NOT RUN",
+            serde_json::json!({"reason": "missing_tool", "tool": missing}),
+        );
+        return;
+    }
+    let fx = personal_fixture().await;
+    let (user, pass) = (FIXTURE_USER, FIXTURE_PASS);
+
+    let other = fx.tmp.path().join("other-clone");
+    git_in(
+        fx.tmp.path(),
+        &[
+            "clone",
+            "-q",
+            "-b",
+            "main",
+            fx.bare.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(other.join(git_path), "changed in Git\n").unwrap();
+    git_in(&other, &["add", "-A"]);
+    git_in(&other, &["commit", "-q", "-m", "Merged pull request"]);
+    git_in(&other, &["push", "-q", "origin", "main"]);
+    let merged = git_in(&other, &["rev-parse", "HEAD"]);
+    let svn_rev = svn_commit_file(&fx.wc, svn_path, "changed in SVN\n", "SVN edit", user, pass);
+
+    let held_state = |when: &str| {
+        let db = Database::new(&fx.db_path).unwrap();
+        let op = db
+            .active_personal_git_push_operation()
+            .unwrap()
+            .unwrap_or_else(|| panic!("{when}: the refused push is held"));
+        assert_eq!(
+            op.state,
+            reposync_core::db::git_push_operations::GitPushOperationState::ReconciliationRequired,
+            "{when}"
+        );
+        assert_eq!(op.source_svn_rev, svn_rev, "{when}");
+        assert!(
+            db.list_conflicts(None, 10).unwrap().is_empty(),
+            "{when}: Personal mode records no conflict"
+        );
+        assert_eq!(
+            git_in(&fx.bare, &["rev-parse", "main"]),
+            merged,
+            "{when}: the remote branch still ends at the merged commit"
+        );
+        assert_eq!(
+            git_show_blob(&fx.bare, "main", git_path),
+            "changed in Git\n",
+            "{when}"
+        );
+        let youngest = Command::new("svnlook")
+            .arg("youngest")
+            .arg(fx.tmp.path().join("svnserve-root/personal_repo"))
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&youngest.stdout).trim(),
+            svn_rev.to_string(),
+            "{when}: nothing was committed to SVN"
+        );
+    };
+
+    // The cycle itself reports no error for the refused push; it syncs nothing.
+    let stats = fx
+        .engine
+        .run_cycle()
+        .await
+        .expect("cycle with both changes");
+    assert_eq!((stats.svn_to_git_count, stats.git_to_svn_count), (0, 0));
+    held_state("first cycle");
+
+    // Later cycles do not get past the hold on their own: the clone now holds a commit
+    // the remote does not, and history inspection stops the cycle before either phase.
+    let error = fx
+        .engine
+        .run_cycle()
+        .await
+        .expect_err("a held pair does not sync");
+    assert!(
+        format!("{error:#}")
+            .contains("team history reconciliation required (unpublished_local_history)"),
+        "{error:#}"
+    );
+    held_state("second cycle");
+
+    // The merged commit is not replayed into SVN while the push is held.
+    let svn_wc = fx.tmp.path().join("replay-wc");
+    svn_checkout(&fx.svn_url, &svn_wc, user, pass);
+    let replay = GitToSvnSync::new(
+        SvnClient::new(&fx.svn_url, user, pass),
+        GitHubClient::new(&fx.api_url, "fixture-token", GitProvider::GitHub),
+        Arc::new(Database::new(&fx.db_path).unwrap()),
+        &fx.config,
+        svn_wc,
+        fx.git_work.clone(),
+    )
+    .replay_commit(
+        &github_commit(merged.clone(), "Merged pull request"),
+        9,
+        "feature/elsewhere",
+    )
+    .await
+    .expect_err("a held pair does not replay Git commits into SVN");
+    assert!(
+        format!("{replay:#}").contains("personal svn-to-git push held"),
+        "{replay:#}"
+    );
+    held_state("after the refused replay");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn personal_changes_to_one_file_on_both_sides_are_held_not_merged() {
+    changes_on_both_sides_are_held("seed.txt", "seed.txt").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn personal_changes_to_different_files_on_both_sides_are_held_too() {
+    changes_on_both_sides_are_held("only_in_svn.txt", "only_in_git.txt").await;
 }

@@ -25,7 +25,7 @@ If your entire team is ready to move to Git, look at the full [team deployment](
 | Web dashboard | Yes (React UI via Axum) | No |
 | Multi-user identity mapping | Yes (LDAP/file-based) | No (single SVN user) |
 | Webhook receiver | Yes (GitHub webhooks) | No (polls GitHub API) |
-| Conflict resolution UI | Web-based | CLI-based |
+| Changes on both sides | Detected per file and held for a decision in the web UI | Not merged and not recorded as a conflict; sync is held |
 | Setup | Config files + server provisioning | Interactive CLI wizard |
 | SVN hook required | `pre-revprop-change` | None |
 
@@ -70,9 +70,9 @@ Before your first import, use an absolute `[personal].data_dir` and set the name
 
 `reposync personal doctor` checks the local configuration and reports on the data directory, database, Git checkout, daemon and stored sync positions. Before the first import, the database and checkout may be absent.
 
-### Conflict Detection and Resolution
+### Changes on Both Sides
 
-If someone commits to SVN while you have unsynced PR merges (or vice versa), the daemon detects the divergence and pauses sync. It presents the conflict in your terminal with options to rebase your changes on top, take one side, or manually resolve.
+Personal mode does not merge and does not record conflicts. If a pull request is merged on GitHub and someone commits to SVN before the daemon's next cycle, the daemon cannot push the SVN revision, because GitHub's branch has moved. It stops syncing and holds the pair for reconciliation. Neither side's change is overwritten. This happens whether or not the two changes touch the same file. [What to do](troubleshooting.md#changes-on-both-sides-at-once)
 
 ### Auto-Create GitHub Repository
 

@@ -77,11 +77,9 @@ The personal sync engine runs as a linear pipeline on each polling cycle. Every 
                                          │ Error │────(next cycle)────┘
                                          └───────┘
 
-    Any state ──(overlapping changes)──▶ ┌──────────────────┐
-                                         │ ConflictDetected │
-                                         │ (user resolves   │
-                                         │  via CLI)        │
-                                         └──────────────────┘
+    SVN revision and merged PR in the same interval:
+    the SVN revision's push is refused and the pair is
+    held for reconciliation (no merge, no conflict record)
 ```
 
 The cycle always runs both phases (SVN-to-Git and Git-to-SVN) in sequence. If SVN-to-Git fails, the engine logs the error and continues to the Git-to-SVN phase rather than aborting the entire cycle.
@@ -193,7 +191,7 @@ Indexed on `created_at` and `action`.
 ### Other tables
 
 - `sync_state` -- state machine snapshots for crash recovery
-- `conflicts` -- unresolved conflicts with full content for 3-way diff
+- `conflicts` -- conflict records; Personal mode does not write any
 - `sync_records` -- individual sync operation records
 - `kv_state` -- general-purpose key/value store
 
@@ -263,48 +261,28 @@ The watermark design provides automatic crash recovery:
 
 - If the daemon crashes **after** committing but **before** advancing the watermark, the idempotency check (commit_map lookup) skips the already-synced revision and advances the watermark.
 
-## Conflict Resolution Flow
+## Changes on Both Sides
+
+Personal mode has no conflict detection, no 3-way merge and no conflict records. The engine's `ConflictDetected` state is never entered, and the `auto_merge` option in `[options]` is not read by Personal mode.
+
+Each SVN revision is written to the local clone as a commit on top of the clone's branch and pushed without force. If GitHub's branch has moved since the clone last matched it (a pull request was merged), the push is refused. The engine records the push as `reconciliation_required` and stops:
 
 ```
-Change detected on both sides
-  (SVN and Git modified same file since last sync)
+SVN revision r<N> and a merged PR in the same interval
          │
          ▼
-  3-way merge attempt
-  (base = last synced version of the file)
+  Commit r<N> on the local clone, push to GitHub
          │
-    ┌────┴────┐
-    │         │
- SUCCESS   FAILURE
-    │         │
-    ▼         ▼
- Auto-apply  Enter ConflictDetected state
- the merge   Record in `conflicts` table
-             │
-             ▼
-     User resolves via CLI:
-     ┌────────────────────────────────────┐
-     │ reposync personal conflicts list │
-     │ reposync personal conflicts      │
-     │   resolve <id> --accept svn        │
-     │   resolve <id> --accept git        │
-     └────────────────────────────────────┘
-             │
-             ▼
-     Resolution applied to both repos
-     Conflict marked as "resolved" in DB
+      refused (GitHub's branch moved)
+         │
+         ▼
+  Push operation held: reconciliation_required
+  Later cycles stop at history inspection:
+  "team history reconciliation required"
+  GitHub's branch and SVN are left unchanged
 ```
 
-Conflict types and their handling:
-
-| Type        | Description                          | Auto-resolvable? |
-|-------------|--------------------------------------|------------------|
-| Content     | Same lines changed differently       | No               |
-| Edit/Delete | One side edited, other deleted        | No               |
-| Binary      | Binary file modified on both sides   | No (choose one side) |
-| Property    | SVN properties vs Git attributes     | Sometimes        |
-
-The `auto_merge` option in `[options]` controls whether the engine attempts 3-way merge for non-overlapping changes to the same file. When disabled, any file modified on both sides becomes a conflict.
+This applies whether or not the two changes touch the same file. Personal mode has no command that clears the hold; see [Troubleshooting](troubleshooting.md#changes-on-both-sides-at-once).
 
 ## PR Merge Strategy Detection
 
@@ -428,5 +406,5 @@ All personal commands live under `reposync personal`:
 | `status`    | Show daemon and sync status                      |
 | `log`       | Show recent sync activity from audit_log         |
 | `pr-log`    | Show PR sync history from pr_sync_log            |
-| `conflicts` | List and resolve active conflicts                |
+| `conflicts` | List conflict records (Personal mode writes none)|
 | `doctor`    | Run health checks on the entire setup            |

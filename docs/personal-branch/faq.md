@@ -51,14 +51,9 @@ Each instance maintains its own database, watermarks, and Git repository clone.
 
 Binary files (images, compiled assets, archives, etc.) are copied as-is during sync. They pass through the SVN export and Git commit process just like text files.
 
-However, **binary files cannot be 3-way merged**. If the same binary file is modified on both sides between sync cycles, a conflict is created and you must choose one version:
+Personal mode never merges file contents, binary or text. If SVN and GitHub both change between sync cycles, the pair is held; see [Handling Conflicts](workflows.md#handling-conflicts).
 
-```bash
-reposync personal conflicts resolve <id> --accept svn   # keep SVN version
-reposync personal conflicts resolve <id> --accept git   # keep Git version
-```
-
-There is no "manual edit" option for binary conflicts. Use `max_file_size` in `[options]` to skip files above a certain size, and `ignore_patterns` to exclude specific paths entirely. Both options are **enforced at runtime** across all sync paths (import, SVN→Git, Git→SVN). Blocked files produce structured log warnings and `file_policy_skip` audit entries — there is no silent pass-through.
+Use `max_file_size` in `[options]` to skip files above a certain size, and `ignore_patterns` to exclude specific paths entirely. Both options are **enforced at runtime** across all sync paths (import, SVN→Git, Git→SVN). Blocked files produce structured log warnings and `file_policy_skip` audit entries — there is no silent pass-through.
 
 ### What happens if I delete a file in Git?
 
@@ -153,7 +148,7 @@ SVN commits from each person are independent. If Alice and Bob both run personal
 - When Alice merges a PR, her daemon commits to SVN under her username
 - When Bob merges a PR, his daemon commits to SVN under his username
 
-There is no cross-talk between their GitHub mirrors. Conflicts only arise if they both modify the same SVN files between sync cycles, which is the same conflict scenario as two people committing to SVN normally.
+There is no cross-talk between their GitHub mirrors. One case stops a daemon: if Alice merges a pull request and anyone commits to SVN before her daemon's next cycle, her daemon holds her pair, whatever files were changed. See [Handling Conflicts](workflows.md#handling-conflicts).
 
 ### What is the difference between personal and team mode?
 
@@ -164,7 +159,7 @@ There is no cross-talk between their GitHub mirrors. Conflicts only arise if the
 | **GitHub repo**     | Private, owned by you          | Shared org repo                    |
 | **Git-to-SVN gate** | PR merge on your private repo | Direct sync |
 | **Identity mapping**| Single developer config        | LDAP or mapping file (all team members) |
-| **Conflict resolution** | CLI only                  | Web dashboard + CLI + notifications |
+| **Changes on both sides** | Held, no merge, no record | Detected per file; web dashboard + CLI + notifications |
 | **Web UI**          | None (optional status port)    | Full React dashboard               |
 | **Notifications**   | None                           | Slack + email                      |
 | **Process model**   | Background daemon with PID file| systemd service or Docker container|
