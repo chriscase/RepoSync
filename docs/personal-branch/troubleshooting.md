@@ -136,7 +136,7 @@ curl -H "Authorization: token $REPOSYNC_GITHUB_TOKEN" https://api.github.com/use
    reposync personal conflicts resolve abc12345 --accept mine
    ```
 
-3. **Conflict reappears after resolution**: If new changes arrive to the same file on both sides before the resolved version is applied, a new conflict is created. This is expected behavior. Resolve the new conflict, and coordinate with your team to avoid concurrent edits to the same file.
+3. **Conflict reappears after resolution**: Resolving records your decision; RepoSync does not write the chosen version in Personal mode. If the two sides still differ, or new changes arrive to the same file on both sides, a new conflict is created. This is expected behavior. Resolve the new conflict, and coordinate with your team to avoid concurrent edits to the same file.
 
 **Manual resolution steps** (if automated resolution is not working):
 

@@ -58,6 +58,7 @@ pub fn record(db: &Database, id: &str, accept: &str, request_apply: bool) -> Res
                 .map(|value| format!(" by {value}"))
                 .unwrap_or_default(),
         ),
+        // Not reachable while the command sends no expected version.
         ConflictDecisionOutcome::Changed => {
             bail!("conflict '{id}' changed while it was being decided; nothing was changed")
         }
@@ -123,9 +124,39 @@ mod tests {
         record(&db, &id, "svn", false).unwrap();
         assert!(db.conflict_apply("repo-a", &id).unwrap().is_none());
 
-        let (_tmp, db, id) = db_with_conflict(None);
-        let line = record(&db, &id, "svn", true).unwrap();
-        assert!(line.contains("did not write"), "{line}");
+        for scope in [
+            None,
+            Some(reposync_core::db::personal_scope::PERSONAL_SCOPE_KEY),
+        ] {
+            let (_tmp, db, id) = db_with_conflict(scope);
+            let line = record(&db, &id, "svn", true).unwrap();
+            assert!(line.contains("did not write"), "{scope:?}: {line}");
+            assert!(db
+                .conflict_applies_for_repo(scope.unwrap_or(""))
+                .unwrap()
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn a_deferred_conflict_can_be_resolved_and_a_dismissed_one_cannot() {
+        let (_tmp, db, id) = db_with_conflict(Some("repo-a"));
+        db.resolve_conflict(&id, "deferred", "deferred", "someone")
+            .unwrap();
+        record(&db, &id, "git", false).unwrap();
+        let row = db.get_conflict(&id).unwrap().unwrap();
+        assert_eq!(
+            (row.status.as_str(), row.resolution.as_deref()),
+            ("resolved", Some("accept_git"))
+        );
+
+        let (_tmp, db, id) = db_with_conflict(Some("repo-a"));
+        db.resolve_conflict(&id, "dismissed", "dismissed", "someone")
+            .unwrap();
+        let error = record(&db, &id, "git", true).unwrap_err().to_string();
+        assert!(error.contains("already dismissed"), "{error}");
+        assert_eq!(db.get_conflict(&id).unwrap().unwrap().status, "dismissed");
+        assert!(db.conflict_apply("repo-a", &id).unwrap().is_none());
     }
 
     #[test]

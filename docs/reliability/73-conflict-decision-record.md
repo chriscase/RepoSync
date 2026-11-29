@@ -149,7 +149,10 @@ the remaining direction sync the commit's own content over the decided content.
 does. It is refused when the conflict is already resolved or dismissed, and nothing is
 changed. With the setting on it asks the engine to write the chosen side, under the same
 rules as above. The decision is recorded as made by `cli`. The command cannot record a
-manual edit. `reposync personal conflicts resolve` records only.
+manual edit. It makes no version check: it decides the conflict as stored at that moment,
+which may be newer than what `conflicts show` printed. It needs the data directory's
+writer lock, so it runs while the service is stopped, and the request is picked up by the
+first cycle after the service starts again. `reposync personal conflicts resolve` records only.
 
 ### Not handled
 
