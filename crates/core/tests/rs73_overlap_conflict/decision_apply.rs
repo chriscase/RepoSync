@@ -833,44 +833,65 @@ fn svn_rm(fx: &Fixture, path: &str, message: &str) {
     );
 }
 
-/// A decision to delete, stopped after the Git half and before the SVN delete, is still a
-/// decision to delete after a restart: the SVN file is removed, not emptied or kept.
+/// A decision to delete, stopped after the Git half and before the SVN half, is still a
+/// decision to delete after a restart. Where Git deleted the file, SVN's copy is removed;
+/// where SVN deleted it, Git's edit is not written back into SVN.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rs73_a_delete_decision_interrupted_before_the_svn_half_is_finished_after_restart() {
     use sha2::{Digest, Sha256};
-    let mut fx = Fixture::new().await;
-    reopen(&mut fx, true);
-    edit_against_delete(&fx, true);
-    let git_sha = head_sha(&fx.developer);
-    let id = hold(&fx).await;
-    assert!(decide(&fx, &id, "accept_git", None, true));
+    for git_deletes in [true, false] {
+        let case = format!("git_deletes={git_deletes}");
+        let mut fx = Fixture::new().await;
+        reopen(&mut fx, true);
+        edit_against_delete(&fx, git_deletes);
+        let git_sha = head_sha(&fx.developer);
+        let id = hold(&fx).await;
+        let deleting_side = if git_deletes {
+            "accept_git"
+        } else {
+            "accept_svn"
+        };
+        assert!(decide(&fx, &id, deleting_side, None, true), "{case}");
 
-    let pause = format!(
-        "REPOSYNC_TEST_BEFORE_GIT_TO_SVN_CHECKOUT_{git_sha}_{}",
-        hex::encode(Sha256::digest(fx.bridge.to_string_lossy().as_bytes()))
-    );
-    std::env::set_var(&pause, fx.tmp.path().join("no-such-directory"));
-    let interrupted = fx.engine.run_sync_cycle().await;
-    std::env::remove_var(&pause);
-    assert!(interrupted.is_err(), "{interrupted:?}");
-    assert!(
-        svn_has(&fx, "shared.txt"),
-        "SVN is untouched before its half"
-    );
-    assert!(!git_has(&fx, "shared.txt"));
-    assert_eq!(apply_state(&fx, &id).0, ConflictApplyState::Applying);
+        let pause = format!(
+            "REPOSYNC_TEST_BEFORE_GIT_TO_SVN_CHECKOUT_{git_sha}_{}",
+            hex::encode(Sha256::digest(fx.bridge.to_string_lossy().as_bytes()))
+        );
+        std::env::set_var(&pause, fx.tmp.path().join("no-such-directory"));
+        let interrupted = fx.engine.run_sync_cycle().await;
+        std::env::remove_var(&pause);
+        assert!(interrupted.is_err(), "{case}: {interrupted:?}");
+        // The Git half is done; SVN is as it was before its half.
+        assert!(!git_has(&fx, "shared.txt"), "{case}");
+        assert_eq!(svn_has(&fx, "shared.txt"), git_deletes, "{case}");
+        assert!(!svn_has(&fx, "beside.txt"), "{case}");
+        assert_eq!(
+            apply_state(&fx, &id).0,
+            ConflictApplyState::Applying,
+            "{case}"
+        );
 
-    reopen(&mut fx, false);
-    fx.engine.run_sync_cycle().await.expect("the resumed cycle");
-    assert!(!svn_has(&fx, "shared.txt"), "the SVN file must be deleted");
-    assert!(!git_has(&fx, "shared.txt"));
-    assert_eq!(svn_file(&fx, "beside.txt"), "beside");
-    for _ in 0..2 {
-        fx.engine.run_sync_cycle().await.expect("quiet cycle");
+        reopen(&mut fx, false);
+        fx.engine
+            .run_sync_cycle()
+            .await
+            .unwrap_or_else(|error| panic!("{case}: the resumed cycle failed: {error:?}"));
+        assert!(!svn_has(&fx, "shared.txt"), "{case}: SVN has the file");
+        assert!(!git_has(&fx, "shared.txt"), "{case}");
+        assert_eq!(svn_file(&fx, "beside.txt"), "beside", "{case}");
+        for _ in 0..2 {
+            fx.engine
+                .run_sync_cycle()
+                .await
+                .unwrap_or_else(|error| panic!("{case}: a later cycle failed: {error:?}"));
+        }
+        let (state, detail) = apply_state(&fx, &id);
+        assert_eq!(state, ConflictApplyState::Applied, "{case}: {detail:?}");
+        assert!(
+            !svn_has(&fx, "shared.txt") && !git_has(&fx, "shared.txt"),
+            "{case}"
+        );
     }
-    let (state, detail) = apply_state(&fx, &id);
-    assert_eq!(state, ConflictApplyState::Applied, "{detail:?}");
-    assert!(!svn_has(&fx, "shared.txt") && !git_has(&fx, "shared.txt"));
 }
 
 /// The editing side changed the file in two pending changes. A decision to delete covers
