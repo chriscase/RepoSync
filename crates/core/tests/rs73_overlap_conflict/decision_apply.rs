@@ -552,3 +552,126 @@ async fn rs73_a_later_edit_before_verification_is_not_reported_as_a_failed_decis
     assert_eq!(svn_file(&fx, "shared.txt"), later.trim_end());
     assert_eq!(git_file(&fx, "shared.txt"), later);
 }
+
+/// One of the covered Git commits deletes the file and a later one brings it back. The
+/// deleting commit must not delete the file in SVN on its way through: every covered
+/// commit carries the decided content.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_a_covered_commit_that_deletes_the_file_still_ends_with_the_decided_content() {
+    let mut fx = Fixture::new().await;
+    reopen(&mut fx, true);
+    svn_update(&fx.wc);
+    let svn_rev = svn_commit_file(&fx.wc, "shared.txt", SVN_EDIT, "SVN edits shared line");
+    git_cli(&fx.developer, &["rm", "-q", "--", "shared.txt"]);
+    git_cli(&fx.developer, &["commit", "-m", "Git deletes the file"]);
+    let deleting = head_sha(&fx.developer);
+    std::fs::write(fx.developer.join("shared.txt"), GIT_EDIT).unwrap();
+    git_cli(&fx.developer, &["add", "--", "shared.txt"]);
+    git_cli(
+        &fx.developer,
+        &["commit", "-m", "Git brings it back, edited"],
+    );
+    let restoring = head_sha(&fx.developer);
+    git_cli(&fx.developer, &["push", "origin", "main"]);
+
+    let id = hold(&fx).await;
+    assert!(decide(&fx, &id, "custom", Some(CUSTOM), true));
+    fx.engine
+        .run_sync_cycle()
+        .await
+        .expect("the applying cycle");
+    let apply = fx
+        .engine
+        .db()
+        .conflict_apply(REPO_ID, &id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(apply.git_shas, vec![deleting, restoring]);
+    // The deleting commit became one SVN revision that holds the decided content; the
+    // file was never absent from SVN, and the restoring commit had nothing left to add.
+    let youngest = fx.state().svn_youngest;
+    assert_eq!(youngest, svn_rev + 1);
+    assert_eq!(
+        svn_cat(&fx.trunk_url, "shared.txt", youngest),
+        CUSTOM.trim_end()
+    );
+    assert_eq!(svn_file(&fx, "shared.txt"), CUSTOM.trim_end());
+    assert_eq!(git_file(&fx, "shared.txt"), CUSTOM);
+    for _ in 0..2 {
+        fx.engine.run_sync_cycle().await.expect("quiet cycle");
+    }
+    assert_eq!(svn_file(&fx, "shared.txt"), CUSTOM.trim_end());
+    assert_eq!(git_file(&fx, "shared.txt"), CUSTOM);
+    let (state, detail) = apply_state(&fx, &id);
+    assert_eq!(state, ConflictApplyState::Applied, "{detail:?}");
+}
+
+/// The read-back is a real check: when the repositories do not hold what the request says
+/// was decided, the request ends `failed` and says so. A failed request holds nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_a_side_that_does_not_hold_the_decided_content_is_reported_as_failed() {
+    let mut fx = Fixture::new().await;
+    reopen(&mut fx, true);
+    diverge(&fx);
+    let id = hold(&fx).await;
+    assert!(decide(&fx, &id, "custom", Some(CUSTOM), true));
+    fx.engine
+        .run_sync_cycle()
+        .await
+        .expect("the applying cycle");
+    // Stand in for a write that did not land as decided: the request now names content
+    // neither repository holds.
+    let db = fx.engine.db();
+    let mut apply = db.conflict_apply(REPO_ID, &id).unwrap().unwrap();
+    assert_eq!(apply.state, ConflictApplyState::Applying);
+    apply.content = "alpha\nsomething else was decided\nomega\n".into();
+    db.save_conflict_apply(&apply).unwrap();
+    let before = fx.state();
+
+    fx.engine
+        .run_sync_cycle()
+        .await
+        .expect("a failed request does not hold the pair");
+    let (state, detail) = apply_state(&fx, &id);
+    assert_eq!(state, ConflictApplyState::Failed, "{detail:?}");
+    let detail = detail.unwrap();
+    assert!(
+        detail.contains("SVN and Git do not hold the decided content"),
+        "{detail}"
+    );
+    assert_eq!(
+        fx.state(),
+        before,
+        "the verdict writes to neither repository"
+    );
+    fx.engine.run_sync_cycle().await.expect("quiet cycle");
+    assert_eq!(apply_state(&fx, &id).0, ConflictApplyState::Failed);
+}
+
+/// A decision whose conflict changed is closed; the decision made on the new conflict is
+/// the one that is applied, and the closed one stays closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_the_decision_on_the_new_conflict_is_applied_and_the_old_one_stays_closed() {
+    let mut fx = Fixture::new().await;
+    reopen(&mut fx, true);
+    diverge(&fx);
+    let first = hold(&fx).await;
+    assert!(decide(&fx, &first, "accept_git", None, true));
+    svn_update(&fx.wc);
+    let later = "alpha\nSVN edited the shared line again\nomega\n";
+    svn_commit_file(&fx.wc, "shared.txt", later, "SVN edits shared line again");
+    let second = hold(&fx).await;
+    assert_ne!(second, first);
+    assert_eq!(apply_state(&fx, &first).0, ConflictApplyState::Superseded);
+
+    assert!(decide(&fx, &second, "custom", Some(CUSTOM), true));
+    fx.engine
+        .run_sync_cycle()
+        .await
+        .expect("the applying cycle");
+    assert_eq!(svn_file(&fx, "shared.txt"), CUSTOM.trim_end());
+    assert_eq!(git_file(&fx, "shared.txt"), CUSTOM);
+    fx.engine.run_sync_cycle().await.expect("quiet cycle");
+    assert_eq!(apply_state(&fx, &second).0, ConflictApplyState::Applied);
+    assert_eq!(apply_state(&fx, &first).0, ConflictApplyState::Superseded);
+}
