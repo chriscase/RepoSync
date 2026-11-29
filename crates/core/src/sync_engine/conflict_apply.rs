@@ -556,6 +556,10 @@ mod tests {
                 "user.name=Fixture",
                 "-c",
                 "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
                 "commit",
                 "-q",
                 "-m",
@@ -667,7 +671,11 @@ mod tests {
             );
         }
         assert!(!dir.path().join("escaped.txt").exists());
-        assert!(!Path::new("/escaped.txt").exists());
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            0,
+            "no file or directory was created"
+        );
     }
 
     #[test]
