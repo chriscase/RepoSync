@@ -31,13 +31,28 @@ an override is a server-side rule; see [Branch policy](branch-policy-and-hooks.m
 ## What RepoSync does with your push
 
 **In tree.** The scheduler wakes on a timer (`poll_interval_secs`; the example
-configuration uses 15 seconds) and runs one sync cycle per managed repository.
+configuration uses 15 seconds) and runs one sync cycle per managed repository
+that is due (see the pair interval below).
 In a cycle, the team engine fetches the remote branch into an inspection area
 and checks it **before** it resets its own checkout or writes to SVN. A push
 that adds commits on top of what RepoSync has already handled is admitted and
 replayed. A push that is not a descendant of what RepoSync has handled is
 **rejected for replay and the pair is held**. The rejection reasons are listed
 in [Status and reconciliation](status-and-reconciliation.md#why-a-pair-gets-held).
+
+A pair can have its own poll interval. On the timer, a pair whose interval is
+longer than the service interval is inspected once that interval has passed since
+its last cycle started, rounded to the nearest timer wake. A cycle that failed
+counts too, so a failing slow pair is retried after its interval. An interval
+shorter than one and a half service intervals behaves as the service interval,
+because the timer cannot wake more often than that. A pair added from the
+Repositories page gets 300 seconds unless you change it, so without a webhook an
+SVN commit can take about five minutes to reach Git.
+
+A webhook or a manual sync request inspects every pair at once and does not wait
+for any pair's interval, and the cycles it starts count as each pair's last start.
+The record of last starts is kept in memory, so after a daemon restart every pair
+is inspected on the first timer wake.
 
 RepoSync's ordinary Git publication goes through a plain (non-force) push
 method. The setup and import paths differ from each other, so they are not

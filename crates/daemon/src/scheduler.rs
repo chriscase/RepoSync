@@ -4,7 +4,7 @@
 //! The scheduler manages two kinds of sync:
 //! 1. A global SyncEngine (from the TOML config) for backward compatibility.
 //! 2. Per-repo sync cycles for every enabled repository in the database,
-//!    each honoring its own `poll_interval_secs` and `last_sync_at`.
+//!    each waiting out its own `poll_interval_secs` on the timer.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -216,6 +216,12 @@ pub struct Scheduler {
     /// Maximum RSS in bytes. Sync cycles are skipped when exceeded. 0 = disabled.
     memory_limit_bytes: u64,
     shutdown_gate: Arc<SchedulerShutdownGate>,
+    /// When each pair's last cycle was started, by the inspection that
+    /// started it, whether or not the cycle succeeded: a failed cycle on a
+    /// slow pair is retried after the pair's interval, or at once by a
+    /// webhook or manual request. Kept in memory: after a restart every
+    /// pair is due.
+    last_cycle_started: std::sync::Mutex<std::collections::HashMap<String, time::Instant>>,
     #[cfg(test)]
     reconcile_barrier: std::sync::Mutex<Option<Arc<ReconcileBarrier>>>,
     #[cfg(test)]
@@ -228,6 +234,40 @@ pub struct Scheduler {
 /// practical limit, never a wrapped (tiny or zero) one.
 fn memory_limit_bytes(memory_limit_mb: u64) -> u64 {
     memory_limit_mb.saturating_mul(1024 * 1024)
+}
+
+/// What woke the scheduler to inspect the pairs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Inspection {
+    /// The poll timer. Each pair waits out its own poll interval.
+    Timer,
+    /// A webhook or a manual sync request. Every pair is inspected now.
+    Immediate,
+}
+
+/// How much longer a pair must wait on the timer, or `None` when it is due.
+///
+/// A pair interval no longer than the service interval is due on every
+/// timer inspection (after rounding, so is one shorter than one and a half
+/// service intervals), as is a pair with no cycle started since the daemon
+/// came up. Timer inspections are a whole number of service intervals
+/// apart, give or take the work done before each one, so the pair's
+/// interval is rounded to the nearest inspection: half a service interval
+/// of slack keeps a pair from slipping a whole extra inspection.
+fn own_interval_wait(
+    pair_interval_secs: i64,
+    service_interval: Duration,
+    last_started: Option<time::Instant>,
+    now: time::Instant,
+) -> Option<Duration> {
+    let own = Duration::from_secs(u64::try_from(pair_interval_secs).ok()?);
+    if own <= service_interval {
+        return None;
+    }
+    let elapsed = now.checked_duration_since(last_started?)?;
+    let slack = service_interval / 2;
+    let remaining = own.checked_sub(elapsed + slack)?;
+    (!remaining.is_zero()).then_some(remaining)
 }
 
 /// The configuration a pair's sync engine runs with: the service
@@ -263,6 +303,7 @@ impl Scheduler {
             cached_identity_mapper: std::sync::OnceLock::new(),
             memory_limit_bytes,
             shutdown_gate: Arc::new(SchedulerShutdownGate::default()),
+            last_cycle_started: std::sync::Mutex::new(std::collections::HashMap::new()),
             #[cfg(test)]
             reconcile_barrier: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -452,7 +493,7 @@ impl Scheduler {
         if self.shutdown_requested() {
             return;
         }
-        self.maybe_run_repo_cycles().await;
+        self.run_repo_cycles(Inspection::Immediate).await;
     }
 
     fn run_periodic_maintenance(&self) {
@@ -772,9 +813,17 @@ impl Scheduler {
         }
     }
 
-    /// Check all enabled repositories and spawn sync cycles for those that
-    /// are due (based on `poll_interval_secs` and `last_sync_at`).
+    /// The timer's inspection: each pair waits out its own poll interval.
     async fn maybe_run_repo_cycles(&self) {
+        self.run_repo_cycles(Inspection::Timer).await;
+    }
+
+    /// Check all enabled repositories and spawn sync cycles for those that
+    /// are due. On the timer a pair is due once its own
+    /// `poll_interval_secs` has passed since its last cycle started. A
+    /// webhook or manual wake inspects every pair at once.
+    async fn run_repo_cycles(&self, inspection: Inspection) {
+        let inspection_started = time::Instant::now();
         if self.shutdown_requested() {
             return;
         }
@@ -806,6 +855,9 @@ impl Scheduler {
         };
 
         let now = Utc::now();
+        if let Ok(mut started) = self.last_cycle_started.lock() {
+            started.retain(|id, _| repos.iter().any(|repo| &repo.id == id));
+        }
 
         for repo in repos {
             if self.shutdown_requested() {
@@ -936,7 +988,30 @@ impl Scheduler {
             // An operator's "sync now" request skips this wait once. Every
             // hold, pause and ownership check around it still applies.
             let manual_request = self.db.manual_sync_requested(&repo.id);
-            if let Some(ref last_sync) = repo.last_sync_at {
+            if inspection == Inspection::Timer && !manual_request {
+                let last_started = self
+                    .last_cycle_started
+                    .lock()
+                    .ok()
+                    .and_then(|started| started.get(&repo.id).copied());
+                if let Some(wait) = own_interval_wait(
+                    repo.poll_interval_secs,
+                    self.poll_interval,
+                    last_started,
+                    inspection_started,
+                ) {
+                    debug!(
+                        repo_name = %repo.name,
+                        wait_secs = wait.as_secs(),
+                        interval_secs,
+                        "repo is waiting out its own poll interval"
+                    );
+                    continue;
+                }
+            }
+            // A stored last sync time the scheduler can read also holds a
+            // pair back on the timer. A webhook or manual wake does not wait.
+            if let (Inspection::Timer, Some(last_sync)) = (inspection, repo.last_sync_at.as_ref()) {
                 if let Ok(last) = chrono::DateTime::parse_from_rfc3339(last_sync) {
                     let elapsed = now.signed_duration_since(last);
                     if elapsed.num_seconds() < interval_secs && !manual_request {
@@ -1254,6 +1329,9 @@ impl Scheduler {
                 break;
             }
             let make_sync = || {
+                if let Ok(mut started) = self.last_cycle_started.lock() {
+                    started.insert(repo_id.clone(), inspection_started);
+                }
                 if manual_request {
                     if let Err(error) = self.db.start_requested_manual_sync(&repo_id) {
                         warn!(repo_id = %repo_id, %error, "could not record the start of the requested sync");
@@ -2312,6 +2390,10 @@ mod git_branch_guard_tests;
 #[cfg(test)]
 #[path = "scheduler/manual_sync_request_tests.rs"]
 mod manual_sync_request_tests;
+
+#[cfg(test)]
+#[path = "scheduler/own_poll_interval_tests.rs"]
+mod own_poll_interval_tests;
 
 #[cfg(test)]
 #[path = "scheduler/pair_engine_config_tests.rs"]

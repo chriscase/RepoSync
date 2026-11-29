@@ -48,15 +48,17 @@ async fn a_request_starts_one_cycle_before_the_pair_is_due() {
         "the request is used up when the cycle starts"
     );
 
-    // The request does not repeat: put the pair back inside its wait and
-    // the next inspection leaves it alone.
+    // The request does not repeat: the cycle it started is the pair's last
+    // start, so the next timer inspection leaves the pair to its interval.
     let mut repo = stored(&scheduler, id);
-    repo.last_sync_at = Some(Utc::now().to_rfc3339());
     repo.sync_status = "idle".into();
     repo.consecutive_errors = 0;
     scheduler.db.update_repository(&repo).unwrap();
     let log = tick(&scheduler).await;
-    assert!(logged(&log, "repo not due for sync yet", id), "{log}");
+    assert!(
+        logged(&log, "repo is waiting out its own poll interval", id),
+        "{log}"
+    );
     assert!(!logged(&log, "starting per-repo sync cycle", id), "{log}");
 }
 
