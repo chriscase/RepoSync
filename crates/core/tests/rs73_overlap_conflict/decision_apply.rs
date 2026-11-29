@@ -676,6 +676,45 @@ async fn rs73_the_decision_on_the_new_conflict_is_applied_and_the_old_one_stays_
     assert_eq!(apply_state(&fx, &first).0, ConflictApplyState::Superseded);
 }
 
+/// Two decisions wait on the same unchanged file: one made while the engine was not
+/// applying decisions, and a later one on the row the engine recorded in the meantime.
+/// Only the later one is written; the earlier one is closed and says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_of_two_waiting_decisions_on_one_file_only_the_newer_is_applied() {
+    let mut fx = Fixture::new().await;
+    diverge(&fx);
+    let first = hold(&fx).await;
+    assert!(decide(&fx, &first, "accept_svn", None, true));
+    // This engine does not apply decisions, so it records the conflict again.
+    let second = hold(&fx).await;
+    assert_ne!(second, first);
+    assert_eq!(apply_state(&fx, &first).0, ConflictApplyState::Requested);
+    assert!(decide(&fx, &second, "custom", Some(CUSTOM), true));
+    let waiting = fx.state();
+
+    reopen(&mut fx, true);
+    fx.engine
+        .run_sync_cycle()
+        .await
+        .expect("the applying cycle");
+    assert_eq!(svn_file(&fx, "shared.txt"), CUSTOM.trim_end());
+    assert_eq!(git_file(&fx, "shared.txt"), CUSTOM);
+    let (state, detail) = apply_state(&fx, &first);
+    assert_eq!(state, ConflictApplyState::Superseded);
+    assert_eq!(
+        detail.as_deref(),
+        Some("A newer decision was recorded for this file.")
+    );
+    assert_eq!(apply_state(&fx, &second).0, ConflictApplyState::Applying);
+    assert!(fx.state().svn_youngest > waiting.svn_youngest);
+
+    fx.engine.run_sync_cycle().await.expect("quiet cycle");
+    assert_eq!(apply_state(&fx, &second).0, ConflictApplyState::Applied);
+    assert_eq!(apply_state(&fx, &first).0, ConflictApplyState::Superseded);
+    assert_eq!(svn_file(&fx, "shared.txt"), CUSTOM.trim_end());
+    assert_eq!(git_file(&fx, "shared.txt"), CUSTOM);
+}
+
 // ---------------------------------------------------------------------------
 // An edit on one side against a delete on the other
 // ---------------------------------------------------------------------------
