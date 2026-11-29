@@ -6,6 +6,7 @@
 //!
 //! Also provides the `personal` subcommand group for Personal Branch Mode.
 
+mod conflict_decision;
 mod personal;
 mod status;
 mod svn_hook;
@@ -222,7 +223,9 @@ async fn run(cli: Cli) -> Result<()> {
 
             match cli.command {
                 Commands::Status => cmd_status(&db),
-                Commands::Conflicts { action } => cmd_conflicts(&db, action),
+                Commands::Conflicts { action } => {
+                    cmd_conflicts(&db, action, config.sync.apply_conflict_decisions)
+                }
                 Commands::Sync { action } => cmd_sync(db, &config, action).await,
                 Commands::Audit { limit } => cmd_audit(&db, limit),
                 _ => unreachable!(),
@@ -412,7 +415,7 @@ fn cmd_status(db: &Database) -> Result<()> {
     Ok(())
 }
 
-fn cmd_conflicts(db: &Database, action: ConflictsAction) -> Result<()> {
+fn cmd_conflicts(db: &Database, action: ConflictsAction, apply_decisions: bool) -> Result<()> {
     match action {
         ConflictsAction::List { status, limit } => {
             let conflicts = db
@@ -524,18 +527,10 @@ fn cmd_conflicts(db: &Database, action: ConflictsAction) -> Result<()> {
         }
 
         ConflictsAction::Resolve { id, accept } => {
-            let resolution = match accept.as_str() {
-                "svn" => "accept_svn",
-                "git" => "accept_git",
-                other => {
-                    anyhow::bail!("invalid resolution '{}': use 'svn' or 'git'", other);
-                }
-            };
-
-            db.resolve_conflict(&id, "resolved", resolution, "cli")
-                .context("failed to resolve conflict")?;
-
-            println!("Conflict {} resolved (accepted {})", id, accept);
+            println!(
+                "{}",
+                conflict_decision::record(db, &id, &accept, apply_decisions)?
+            );
             Ok(())
         }
     }

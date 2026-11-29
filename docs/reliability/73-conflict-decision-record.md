@@ -143,13 +143,21 @@ With the setting off, new decisions are only recorded and a `requested` one is n
 up. A request that is already `applying` is still finished: stopping half way would let
 the remaining direction sync the commit's own content over the decided content.
 
+### From the command line
+
+`reposync conflicts resolve <id> --accept svn|git` records a decision the same way the page
+does. It is refused when the conflict is already resolved or dismissed, and nothing is
+changed. With the setting on it asks the engine to write the chosen side, under the same
+rules as above. The decision is recorded as made by `cli`. The command cannot record a
+manual edit. It makes no version check: it decides the conflict as stored at that moment,
+which may be newer than what `conflicts show` printed. It needs the data directory's
+writer lock, so it runs while the service is stopped, and the request is picked up by the
+first cycle after the service starts again. `reposync personal conflicts resolve` records only.
+
 ### Not handled
 
 - Edit against delete, renames, property and binary conflicts: never handed to the engine.
 - Auto-merge. It does not merge anything today; every same-file change is held.
-- The command line. `reposync conflicts resolve` only records. It can also overwrite the
-  recorded resolution of a conflict whose request the engine already holds; the engine
-  keeps applying the request as it was made on the page.
 - A conflict detected for a path with an open request, where a different conflict on
   another path is undecided, waits until every held conflict has a matching decision.
 - Decisions recorded before the setting was turned on are not applied.

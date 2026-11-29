@@ -66,18 +66,8 @@ pub fn run_resolve(config: &PersonalConfig, id: &str, accept: &str) -> Result<()
     let db = Database::open_personal_writer(data_dir)
         .context("Personal conflict startup writer admission refused")?;
 
-    let resolution = match accept {
-        "svn" => "accept_svn",
-        "git" => "accept_git",
-        other => anyhow::bail!("invalid resolution '{}': use 'svn' or 'git'", other),
-    };
-
-    db.resolve_conflict(id, "resolved", resolution, "cli")
-        .context("failed to resolve conflict")?;
-
-    println!(
-        "{}",
-        style::success(&format!("Conflict {} resolved (accepted {})", id, accept))
-    );
+    // Personal decisions are never applied by the engine, so nothing is requested.
+    let line = crate::conflict_decision::record(&db, id, accept, false)?;
+    println!("{}", style::success(&line));
     Ok(())
 }

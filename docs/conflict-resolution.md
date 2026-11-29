@@ -59,6 +59,12 @@ reposync conflicts resolve abc-123-def --accept svn
 reposync conflicts resolve abc-123-def --accept git
 ```
 
+`resolve` records the decision the same way the Conflicts page does. A conflict that is
+already resolved or dismissed is refused and left unchanged; there is no command to change
+a recorded decision. Whether RepoSync also writes the chosen side to SVN and Git depends on
+`sync.apply_conflict_decisions`; see
+[the decision record](reliability/73-conflict-decision-record.md).
+
 ### Notifications
 
 When a conflict is detected, RepoSync sends alerts:

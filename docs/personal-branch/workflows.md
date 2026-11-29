@@ -159,7 +159,7 @@ reposync personal conflicts resolve abc12345 --accept svn
 reposync personal conflicts resolve abc12345 --accept git
 ```
 
-Once resolved, the daemon applies the chosen version on the next sync cycle and resumes normal operation.
+The command records the decision and prints that RepoSync did not write it: Personal mode does not apply the chosen version to SVN or Git. Make the change in the repositories yourself. A conflict that is already resolved cannot be resolved again.
 
 ### Conflict Types
 
