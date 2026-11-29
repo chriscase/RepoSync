@@ -21,6 +21,7 @@ import { readAllManagedRemovalReceipts, shouldDisplayManagedRemovalReceipt } fro
 import { GitBranch, Plus, Database, Clock, X, ArrowRight, CheckCircle2, XCircle } from 'lucide-react';
 import { getStoredUser } from '../utils/auth';
 import { useText } from '../layouts/vocabulary';
+import { pollIntervalNote } from './pollIntervalNote';
 
 /** Custom SVG icon: two circular sync arrows, one blue (SVN) and one purple (Git) */
 function SyncArrowsIcon({ className = 'w-8 h-8' }: { className?: string }) {
@@ -599,7 +600,9 @@ function RepositoriesEditor() {
                       value={form.poll_interval_secs}
                       onChange={(e) => setField('poll_interval_secs', Number(e.target.value))}
                       min={10} id={`${fieldId}-12`}
+                      aria-describedby={`${fieldId}-poll-note`}
                     />
+                    <p id={`${fieldId}-poll-note`} className="mt-1 text-xs text-gray-500">{pollIntervalNote(form.poll_interval_secs)}</p>
                   </div>
                   <div>
                     <label className="block text-sm text-gray-400 mb-1" htmlFor={`${fieldId}-13`}>{t('repos.add.lfsThreshold')}</label>
