@@ -143,9 +143,13 @@ enum ConflictsAction {
         /// Conflict ID.
         id: String,
 
-        /// Resolution: svn or git.
-        #[arg(long)]
-        accept: String,
+        /// Take one side as it is: svn or git.
+        #[arg(long, required_unless_present = "content_file")]
+        accept: Option<String>,
+
+        /// Record a manual edit: a UTF-8 text file holding the resolved content.
+        #[arg(long, value_name = "PATH", conflicts_with = "accept")]
+        content_file: Option<std::path::PathBuf>,
     },
 }
 
@@ -526,11 +530,22 @@ fn cmd_conflicts(db: &Database, action: ConflictsAction, apply_decisions: bool) 
             Ok(())
         }
 
-        ConflictsAction::Resolve { id, accept } => {
-            println!(
-                "{}",
-                conflict_decision::record(db, &id, &accept, apply_decisions)?
-            );
+        ConflictsAction::Resolve {
+            id,
+            accept,
+            content_file,
+        } => {
+            let line = match (accept, content_file) {
+                (Some(accept), None) => {
+                    conflict_decision::record(db, &id, &accept, apply_decisions)?
+                }
+                (None, Some(file)) => {
+                    conflict_decision::record_manual_edit(db, &id, &file, apply_decisions)?
+                }
+                // clap refuses both and neither before this point.
+                _ => anyhow::bail!("give exactly one of --accept and --content-file"),
+            };
+            println!("{line}");
             Ok(())
         }
     }
@@ -646,6 +661,44 @@ fn truncate(s: &str, max_len: usize) -> String {
         s.to_string()
     } else {
         format!("{}...", &s[..max_len.saturating_sub(3)])
+    }
+}
+
+#[cfg(test)]
+mod conflicts_resolve_args_tests {
+    use super::{Cli, Commands, ConflictsAction};
+    use clap::Parser;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(
+            ["reposync", "conflicts", "resolve", "c1"]
+                .iter()
+                .chain(args),
+        )
+    }
+
+    #[test]
+    fn resolve_takes_exactly_one_of_a_side_and_a_content_file() {
+        for args in [&["--accept", "git"][..], &["--content-file", "merged.txt"]] {
+            let cli = parse(args).unwrap_or_else(|error| panic!("{args:?}: {error}"));
+            let Commands::Conflicts {
+                action:
+                    ConflictsAction::Resolve {
+                        accept,
+                        content_file,
+                        ..
+                    },
+            } = cli.command
+            else {
+                panic!("{args:?} did not parse as conflicts resolve");
+            };
+            assert_ne!(accept.is_some(), content_file.is_some(), "{args:?}");
+        }
+        assert!(parse(&[]).is_err(), "neither option");
+        assert!(
+            parse(&["--accept", "git", "--content-file", "merged.txt"]).is_err(),
+            "both options"
+        );
     }
 }
 

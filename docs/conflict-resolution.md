@@ -57,6 +57,7 @@ reposync conflicts show abc-123-def
 # Resolve by accepting one side
 reposync conflicts resolve abc-123-def --accept svn
 reposync conflicts resolve abc-123-def --accept git
+reposync conflicts resolve abc-123-def --content-file merged.txt   # a manual edit
 ```
 
 `resolve` records the decision the same way the Conflicts page does. A conflict that is
