@@ -665,7 +665,8 @@ impl GitClient {
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 error!(exit_code = ?output.status.code(), "git lfs push failed before git push");
-                // No ref has moved: report it as the push that did not happen.
+                // Same class as a failed push. Callers that recorded a push
+                // intent hold it and upload again when they resume the push.
                 return Err(GitError::PushRejected {
                     branch: branch.to_string(),
                     detail: format!(

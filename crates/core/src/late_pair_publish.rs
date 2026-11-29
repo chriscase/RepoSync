@@ -658,6 +658,14 @@ pub mod reviewed {
                     == Some(plan.git_tip.as_str()),
                 "Git remote changed before publication intent"
             );
+            // Upload LFS objects before the push intent is recorded. A failed
+            // upload then leaves no producer to reconcile, and a retry starts
+            // from this point again.
+            if intended != plan.git_tip {
+                let token = db.resolve_credential_chain(&parent.id, "secret_git_token");
+                crate::lfs::upload_lfs_objects(workdir, "origin", intended, token.as_deref())
+                    .map_err(anyhow::Error::msg)?;
+            }
             let fingerprint =
                 git_push_target_fingerprint(child, &plan.git_remote_url, &plan.git_branch);
             let producer = db.begin_svn_to_git_push(GitPushIntent {
@@ -703,10 +711,6 @@ pub mod reviewed {
                     "--force-with-lease=refs/heads/{}:{}",
                     plan.git_branch, plan.git_tip
                 );
-                // Nothing has been published yet, so a failed upload is a plain
-                // error and leaves no reconciliation to hold.
-                crate::lfs::upload_lfs_objects(workdir, "origin", intended, token.as_deref())
-                    .map_err(anyhow::Error::msg)?;
                 let output = crate::git::subprocess_auth::git_cli_output(
                     workdir,
                     &["push", &lease, "origin", &refspec],

@@ -765,7 +765,13 @@ pub fn clone_uses_lfs(repo_root: &Path) -> bool {
     let Ok(repository) = git2::Repository::open(repo_root) else {
         return false;
     };
-    if repository.path().join("lfs/objects").is_dir() {
+    // A linked worktree keeps LFS objects in the common directory, which its
+    // own Git directory names in a `commondir` file.
+    let git_dir = repository.path();
+    let common = std::fs::read_to_string(git_dir.join("commondir"))
+        .map(|relative| git_dir.join(relative.trim()))
+        .unwrap_or_else(|_| git_dir.to_path_buf());
+    if common.join("lfs/objects").is_dir() {
         return true;
     }
     repository
