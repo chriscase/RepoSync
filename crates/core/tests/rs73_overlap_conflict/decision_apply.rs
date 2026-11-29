@@ -523,3 +523,32 @@ async fn rs73_a_file_with_svn_keywords_is_never_written_by_a_decision() {
         "neither repository nor any checkpoint moved"
     );
 }
+
+/// The file is edited again right after the decision was written. The next cycle can no
+/// longer tell from the heads whether the decision arrived, so it says "unverified" and
+/// never "failed", and the new edit syncs as usual.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_a_later_edit_before_verification_is_not_reported_as_a_failed_decision() {
+    let mut fx = Fixture::new().await;
+    reopen(&mut fx, true);
+    diverge(&fx);
+    let id = hold(&fx).await;
+    assert!(decide(&fx, &id, "custom", Some(CUSTOM), true));
+    fx.engine
+        .run_sync_cycle()
+        .await
+        .expect("the applying cycle");
+    assert_eq!(apply_state(&fx, &id).0, ConflictApplyState::Applying);
+
+    svn_update(&fx.wc);
+    let later = "alpha\nedited after the decision\nomega\n";
+    svn_commit_file(&fx.wc, "shared.txt", later, "A later SVN edit");
+    fx.engine
+        .run_sync_cycle()
+        .await
+        .expect("the later edit syncs");
+    let (state, detail) = apply_state(&fx, &id);
+    assert_eq!(state, ConflictApplyState::Unverified, "{detail:?}");
+    assert_eq!(svn_file(&fx, "shared.txt"), later.trim_end());
+    assert_eq!(git_file(&fx, "shared.txt"), later);
+}

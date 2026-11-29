@@ -2587,14 +2587,12 @@ impl SyncEngine {
 
         // #73: a decision is verified once nothing it covers is pending any more.
         {
-            let pending_svn: Vec<i64> = svn_changes.iter().map(|cs| cs.revision).collect();
-            let pending_git: Vec<&str> = git_fetch
+            let pending_git: Vec<&GitChangeSet> = git_fetch
                 .conflict_coverage
                 .iter()
                 .chain(git_fetch.replay_batch.iter())
-                .map(|cs| cs.sha.as_str())
                 .collect();
-            self.settle_conflict_decisions(&pending_svn, &pending_git)
+            self.settle_conflict_decisions(&svn_changes, &pending_git)
                 .await;
         }
 

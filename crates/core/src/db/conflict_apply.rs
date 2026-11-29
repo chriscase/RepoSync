@@ -35,6 +35,9 @@ pub enum ConflictApplyState {
     Applied,
     /// The engine finished its writes and a repository does not hold the chosen content.
     Failed,
+    /// The engine finished its writes, and the file was changed again before both
+    /// repositories could be read back.
+    Unverified,
     /// The conflict changed before the decision could be applied; it was not applied.
     Superseded,
 }
@@ -46,6 +49,7 @@ impl ConflictApplyState {
             Self::Applying => "applying",
             Self::Applied => "applied",
             Self::Failed => "failed",
+            Self::Unverified => "unverified",
             Self::Superseded => "superseded",
         }
     }

@@ -56,7 +56,7 @@ export interface Conflict {
   version?: string;
   /** Whether a decision recorded now would be handed to the sync engine to write to SVN and Git. */
   apply_available?: boolean;
-  /** Present once the engine was asked to write the decision: requested, applying, applied, failed, superseded. */
+  /** Present once the engine was asked to write the decision: requested, applying, applied, failed, unverified, superseded. */
   apply_state?: string;
   apply_detail?: string;
 }

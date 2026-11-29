@@ -67,7 +67,7 @@ struct ConflictDetail {
     /// Send back as `expected_version` so a decision is refused if the conflict changed.
     version: String,
     /// Present when the engine was asked to write the decision to the repositories:
-    /// `requested`, `applying`, `applied`, `failed` or `superseded`.
+    /// `requested`, `applying`, `applied`, `failed`, `unverified` or `superseded`.
     #[serde(skip_serializing_if = "Option::is_none")]
     apply_state: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]

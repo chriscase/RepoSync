@@ -49,7 +49,8 @@ impl SyncEngine {
     /// Match the conflicts a cycle is about to hold against recorded decisions.
     ///
     /// A path is decided when every conflict held for it is a content conflict and is
-    /// exactly the one the newest waiting decision for the path was made on. Returns the decided paths. Only when every held conflict is decided do the
+    /// exactly the one the newest waiting decision for the path was made on. Returns the
+    /// decided paths. Only when every held conflict is decided do the
     /// decisions move to `applying`, each listing the pending revisions and commits that
     /// touch its path; the caller then lets the cycle run. A waiting decision whose
     /// conflict changed is closed as superseded and the conflict is held as usual.
@@ -102,28 +103,36 @@ impl SyncEngine {
             // Keyword and line-ending properties make SVN's stored and read text differ
             // from what is written, so the result could not be verified.
             let unsupported = if same {
-                self.svn_text_properties_block_apply(path, svn_changes)
+                match self
+                    .svn_text_properties_block_apply(path, svn_changes)
                     .await
+                {
+                    Ok(unsupported) => unsupported,
+                    Err(error) => {
+                        // Not knowing is not a reason to close the decision: hold the
+                        // conflict this cycle and look again on the next one.
+                        warn!(path, %error, "could not read SVN properties for a decided conflict");
+                        continue;
+                    }
+                }
             } else {
                 None
             };
-            let (keep, close_detail) = match (same, unsupported) {
-                (true, None) => (true, String::new()),
-                (true, Some(reason)) => (false, reason),
-                (false, _) => (
-                    false,
-                    "The conflict changed before this decision could be applied. Nothing was \
-                     written for it; decide the new conflict."
-                        .to_string(),
-                ),
-            };
+            let keep = same && unsupported.is_none();
+            let close_detail = unsupported.clone().unwrap_or_else(|| {
+                "The conflict changed before this decision could be applied. Nothing was \
+                 written for it; decide the new conflict."
+                    .to_string()
+            });
             for (index, apply) in for_path.iter().enumerate() {
                 if keep && index == 0 {
                     matched.push((*apply).clone());
                     continue;
                 }
                 let mut closed = (*apply).clone();
-                closed.detail = Some(if apply.state == ConflictApplyState::Applying {
+                closed.detail = Some(if index == 0 && unsupported.is_some() {
+                    close_detail.clone()
+                } else if apply.state == ConflictApplyState::Applying {
                     "The conflict changed while this decision was being applied. Part of it \
                      may already be written; decide the new conflict."
                         .to_string()
@@ -171,29 +180,26 @@ impl SyncEngine {
         &self,
         path: &str,
         svn_changes: &[SvnChangeSet],
-    ) -> Option<String> {
-        let revision = svn_changes.iter().map(|change| change.revision).max()?;
+    ) -> Result<Option<String>, crate::errors::SvnError> {
+        let Some(revision) = svn_changes.iter().map(|change| change.revision).max() else {
+            return Ok(None);
+        };
         let svn = self
             .svn_client
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        match svn.file_properties_at_rev(path, revision).await {
-            Ok(props) => ["svn:keywords", "svn:eol-style"]
-                .iter()
-                .find(|name| props.contains(&format!("name=\"{name}\"")))
-                .map(|name| {
-                    format!(
-                        "This file has the SVN property {name}. RepoSync does not apply \
-                         decisions to such files; nothing was written. Make the change in \
-                         the repositories yourself."
-                    )
-                }),
-            Err(error) => Some(format!(
-                "The file's SVN properties could not be read ({error}); nothing was written. \
-                 Decide the conflict again."
-            )),
-        }
+        let props = svn.file_properties_at_rev(path, revision).await?;
+        Ok(["svn:keywords", "svn:eol-style"]
+            .iter()
+            .find(|name| props.contains(&format!("name=\"{name}\"")))
+            .map(|name| {
+                format!(
+                    "This file has the SVN property {name}. RepoSync does not apply decisions \
+                     to such files; nothing was written. Make the change in the repositories \
+                     yourself."
+                )
+            }))
     }
 
     /// The chosen content for each path an applying decision covers in this SVN revision.
@@ -294,9 +300,11 @@ impl SyncEngine {
     /// read is tried again on the next cycle.
     pub(super) async fn settle_conflict_decisions(
         &self,
-        pending_svn_revs: &[i64],
-        pending_git_shas: &[&str],
+        svn_changes: &[SvnChangeSet],
+        git_pending: &[&GitChangeSet],
     ) {
+        let pending_svn_revs: Vec<i64> = svn_changes.iter().map(|cs| cs.revision).collect();
+        let pending_git_shas: Vec<&str> = git_pending.iter().map(|cs| cs.sha.as_str()).collect();
         let applying = match self.applying_conflict_decisions() {
             Ok(applying) => applying,
             Err(error) => {
@@ -346,6 +354,24 @@ impl SyncEngine {
         };
         let short = &git_head[..git_head.len().min(12)];
         for mut apply in finished {
+            // A newer change to the file is already waiting. The heads will no longer say
+            // whether the decision arrived, so it is closed as written but not verified.
+            let edited_again = svn_changes
+                .iter()
+                .any(|cs| cs.changed_files.iter().any(|f| touches(f, &apply.path)))
+                || git_pending
+                    .iter()
+                    .any(|cs| cs.changed_files.iter().any(|f| touches(f, &apply.path)));
+            if edited_again {
+                apply.state = ConflictApplyState::Unverified;
+                apply.detail = Some(
+                    "Every covered revision and commit was handled, and the file was changed \
+                     again before both sides could be read back."
+                        .to_string(),
+                );
+                let _ = self.db.save_conflict_apply(&apply);
+                continue;
+            }
             let svn_text = self.svn_conflict_text(&apply.path, svn_head).await;
             let git_text = self.git_conflict_text(&git_head, &apply.path);
             let (Some(svn_text), Some(git_text)) = (svn_text, git_text) else {
@@ -373,8 +399,8 @@ impl SyncEngine {
                     _ => "Git does",
                 };
                 apply.detail = Some(format!(
-                    "Every covered revision and commit was synced and {side} not hold the \
-                     decided content (SVN r{svn_head}, Git {short})."
+                    "No covered revision or commit is pending any more and {side} not hold \
+                     the decided content (SVN r{svn_head}, Git {short})."
                 ));
                 warn!(path = %apply.path, conflict_id = %apply.conflict_id, svn_ok, git_ok,
                     "conflict decision did not reach both sides");
