@@ -1178,6 +1178,16 @@ impl GitClient {
         Ok(Some(size))
     }
 
+    /// Whether a commit's tree has no entry of any kind at `file_path`.
+    pub fn path_absent_at_commit(&self, sha: &str, file_path: &str) -> Result<bool, GitError> {
+        let commit = self.repo.find_commit(Oid::from_str(sha)?)?;
+        match commit.tree()?.get_path(std::path::Path::new(file_path)) {
+            Ok(_) => Ok(false),
+            Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(true),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Get the content of a file at a specific commit.
     ///
     /// Returns `None` if the file does not exist in that commit's tree.

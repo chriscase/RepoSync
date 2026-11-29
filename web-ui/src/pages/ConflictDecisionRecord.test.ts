@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { RecordedResolution } from './ConflictDetail';
-import { decisionRequest, isDecided } from './conflictDecision';
+import { decisionRequest, deletionNote, isDecided } from './conflictDecision';
 import { api } from '../api';
 
 afterEach(() => { vi.unstubAllGlobals(); });
@@ -62,5 +62,23 @@ describe('#73 a decision the engine was asked to write', () => {
       expect(render(state)).not.toContain('Written to SVN and Git');
     }
     expect(render()).toContain('This is a record only.');
+  });
+});
+
+describe('#73 a decision on an edit against a delete', () => {
+  const svnDeleted = { conflict_type: 'edit_delete', svn_content: null, git_content: 'kept\n', apply_available: true };
+  const gitDeleted = { conflict_type: 'edit_delete', svn_content: 'kept\n', git_content: null, apply_available: true };
+  it('says when the decision deletes the file on the other side', () => {
+    expect(deletionNote(svnDeleted, 'accept_svn')).toBe('SVN deleted this file. This decision deletes it from Git as well.');
+    expect(deletionNote(gitDeleted, 'accept_git')).toBe('Git deleted this file. This decision deletes it from SVN as well.');
+  });
+  it('says when the decision puts the file back', () => {
+    expect(deletionNote(svnDeleted, 'accept_git')).toBe('SVN deleted this file. This decision puts it back in SVN with the chosen content.');
+    expect(deletionNote(gitDeleted, 'custom')).toBe('Git deleted this file. This decision puts it back in Git with the chosen content.');
+  });
+  it('says nothing when RepoSync will not write the decision, or the conflict is another kind', () => {
+    expect(deletionNote({ ...svnDeleted, apply_available: false }, 'accept_svn')).toBeNull();
+    expect(deletionNote({ ...svnDeleted, conflict_type: 'content' }, 'accept_svn')).toBeNull();
+    expect(deletionNote({ ...svnDeleted, git_content: null }, 'accept_svn')).toBeNull();
   });
 });

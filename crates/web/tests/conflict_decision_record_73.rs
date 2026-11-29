@@ -574,3 +574,58 @@ async fn a_conflict_the_engine_cannot_apply_stays_a_record_even_with_applying_on
     assert!(state.db.conflict_apply("repo-a", &id).unwrap().is_none());
     server.abort();
 }
+
+/// An edit against a delete can be handed to the engine when exactly one side has text.
+/// Accepting the side without text is a decision to delete the file.
+#[tokio::test]
+async fn an_edit_against_a_delete_is_requested_as_a_deletion_or_as_content() {
+    let (addr, state, server, _tmp) = fixture_with(true).await;
+    let client = client();
+    let detect = |path: &str, svn: Option<&str>, git: Option<&str>| {
+        let mut conflict = Conflict::new(path.into());
+        conflict.conflict_type = "edit_delete".into();
+        conflict.svn_content = svn.map(str::to_string);
+        conflict.git_content = git.map(str::to_string);
+        conflict.svn_revision = Some(3);
+        conflict.git_hash = Some("c".repeat(40));
+        conflict.repo_id = Some("repo-a".into());
+        state.db.record_detected_conflict(&conflict).unwrap()
+    };
+
+    // Git deleted the file; accepting Git deletes it.
+    let id = detect("gone.txt", Some("svn kept editing\n"), None);
+    assert_eq!(read(&client, addr, &id).await["apply_available"], true);
+    let (status, reply) = resolve(&client, addr, &id, json!({"resolution":"accept_git"})).await;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["apply_requested"], true, "{reply}");
+    let apply = state.db.conflict_apply("repo-a", &id).unwrap().unwrap();
+    assert!(apply.delete && apply.git_absent && !apply.svn_absent);
+    assert_eq!(apply.content, "");
+    assert_eq!(apply.decided_content(), None);
+
+    // SVN deleted the file; accepting Git keeps Git's text.
+    let id = detect("kept.txt", None, Some("git kept editing\n"));
+    let (_, reply) = resolve(&client, addr, &id, json!({"resolution":"accept_git"})).await;
+    assert_eq!(reply["apply_requested"], true, "{reply}");
+    let apply = state.db.conflict_apply("repo-a", &id).unwrap().unwrap();
+    assert!(!apply.delete && apply.svn_absent && !apply.git_absent);
+    assert_eq!(apply.decided_content(), Some("git kept editing\n"));
+
+    // No text on either side, or on both: not something the engine can prove, so it
+    // stays a record.
+    for (path, svn, git) in [
+        ("neither.txt", None, None),
+        ("both.txt", Some("svn\n"), Some("git\n")),
+    ] {
+        let id = detect(path, svn, git);
+        assert_eq!(
+            read(&client, addr, &id).await["apply_available"],
+            false,
+            "{path}"
+        );
+        let (_, reply) = resolve(&client, addr, &id, json!({"resolution":"accept_svn"})).await;
+        assert_eq!(reply["apply_requested"], false, "{path}: {reply}");
+        assert!(state.db.conflict_apply("repo-a", &id).unwrap().is_none());
+    }
+    server.abort();
+}

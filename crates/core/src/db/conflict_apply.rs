@@ -67,13 +67,23 @@ pub struct ConflictApply {
     pub repo_id: String,
     pub path: String,
     pub resolution: String,
-    /// The content both repositories should hold at `path`.
+    /// The content both repositories should hold at `path`. Empty and unused when
+    /// `delete` is set.
     pub content: String,
+    /// The decision is that `path` exists on neither side. Only an edit against a delete
+    /// can be decided this way.
+    #[serde(default)]
+    pub delete: bool,
     /// The conflict as it was when decided. A detection must match all four to be applied.
     pub svn_rev: Option<i64>,
     pub git_sha: Option<String>,
     pub svn_content: String,
     pub git_content: String,
+    /// The side had deleted the file when the decision was made; its text above is empty.
+    #[serde(default)]
+    pub svn_absent: bool,
+    #[serde(default)]
+    pub git_absent: bool,
     pub state: ConflictApplyState,
     /// While applying: the pending SVN revisions and Git commits that touch `path`.
     #[serde(default)]
@@ -100,8 +110,21 @@ impl ConflictApply {
         self.path == path
             && self.svn_rev == svn_rev
             && self.git_sha.as_deref() == git_sha
-            && svn_content == Some(self.svn_content.as_str())
-            && git_content == Some(self.git_content.as_str())
+            && Self::side_matches(self.svn_absent, &self.svn_content, svn_content)
+            && Self::side_matches(self.git_absent, &self.git_content, git_content)
+    }
+
+    fn side_matches(absent: bool, decided_on: &str, detected: Option<&str>) -> bool {
+        if absent {
+            detected.is_none()
+        } else {
+            detected == Some(decided_on)
+        }
+    }
+
+    /// What `path` should hold on both sides: the decided text, or nothing.
+    pub fn decided_content(&self) -> Option<&str> {
+        (!self.delete).then_some(self.content.as_str())
     }
 }
 
