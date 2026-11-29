@@ -72,8 +72,10 @@ tests read `scripts/fixtures/docker-ui-qualify-*.toml`, and
 not find those files. `reliability-container.sh` now stages exactly those three
 files, `reliability-prep.py` enrolls each as read-only data (mode 0444, size and
 SHA-256 recorded in `runtime-inputs.json`), and the runtime refuses to start if
-`/src/scripts` holds anything else or if a file's bytes or mode differ. A source
-that does not have a file gets none. The list is `CHECKOUT_DATA` in both scripts.
+`/src/scripts` holds anything else, apart from the enrolled old-generator
+adapter, or if a file's bytes or mode differ. A source that does not have a file
+gets none. The list is `CHECKOUT_DATA` in both scripts and the staging loop in
+`reliability-container.sh`; the prep self-test checks that the three agree.
 
 `rs117_deployment_dry_run_and_failure_contracts` is not enrolled. Its nested
 suite seals a daemon under the temporary directory, and the deployment helper

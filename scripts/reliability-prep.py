@@ -670,6 +670,12 @@ def self_test():
             (root / relative).unlink()
             staged.chmod(0o644)
             staged.unlink()
+        # The image build stages the adapter after checkout data created scripts/.
+        stage_old_adapter(repo / "scripts/legacy_import_generator.rs", root / "with-data")
+        (root / "reliability-runtime-inputs/scripts/legacy_import_generator.rs").unlink()
+        import runpy
+        runtime_list = runpy.run_path(str(repo / "scripts/reliability-runtime.py"))["CHECKOUT_DATA"]
+        assert runtime_list == CHECKOUT_DATA, "prep and runtime checkout data lists differ"
         link = root / CHECKOUT_DATA[0]
         link.symlink_to(repo / "Cargo.toml")
         try:
