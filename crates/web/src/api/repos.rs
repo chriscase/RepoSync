@@ -1353,6 +1353,20 @@ async fn trigger_sync(
             "A branch pair is being published for this repository. Sync starts again when \
              that finishes or is reconciled",
         ))
+    } else if reposync_core::db::pair_refresh_operations::require_no_pair_refresh_hold(
+        &db.conn(),
+        Some(&id),
+    )
+    .is_err()
+    {
+        // The same read the status page uses. It refuses for a hold and also
+        // for a refresh record it cannot validate; the scheduler's writer
+        // window refuses the pair in both cases.
+        Some((
+            "refreshing",
+            "A pair refresh holds this repository, or its refresh record needs inspection. \
+             Sync starts again when that is finished or reconciled",
+        ))
     } else if let Some(not_ready) = sync_not_ready_after_import(db, &id) {
         Some(not_ready)
     } else {

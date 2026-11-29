@@ -2603,6 +2603,7 @@ function syncReplyLabel(reply: { queued?: boolean; not_queued_reason?: string | 
   if (reply.not_queued_reason === 'disabled') return 'Sync is off';
   if (reply.not_queued_reason === 'held') return 'Sync is held';
   if (reply.not_queued_reason === 'publishing') return 'Branch pair publishing';
+  if (reply.not_queued_reason === 'refreshing') return 'Pair refresh in progress';
   if (reply.not_queued_reason === 'not_imported') return 'Import first';
   if (reply.not_queued_reason === 'import_unfinished') return 'Import not finished';
   return reply.retry_after_secs ? `Sync just started, wait ${reply.retry_after_secs}s` : 'Not queued';
