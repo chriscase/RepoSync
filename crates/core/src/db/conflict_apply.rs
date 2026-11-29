@@ -156,6 +156,8 @@ impl Database {
             .iter()
             .map(|value| parse(value))
             .collect::<Result<Vec<_>, _>>()?;
+        // The key is a prefix match; the record itself says which pair it belongs to.
+        applies.retain(|apply| apply.repo_id == repo_id);
         applies.sort_by(|a, b| a.requested_at.cmp(&b.requested_at));
         Ok(applies)
     }

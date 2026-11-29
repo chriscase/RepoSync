@@ -1200,6 +1200,11 @@ impl Database {
             "custom" => content?.to_string(),
             _ => return None,
         };
+        // The engine verifies by reading text back with the same limits as conflict
+        // evidence; content it could never read back stays a record only.
+        if chosen.len() > crate::sync_engine::CONFLICT_EVIDENCE_MAX_BYTES || chosen.contains('\0') {
+            return None;
+        }
         Some(super::conflict_apply::ConflictApply {
             conflict_id: entry.id.clone(),
             repo_id: repo_id.to_string(),

@@ -2585,6 +2585,19 @@ impl SyncEngine {
         self.refuse_ambiguous_svn_publication(&admission, &svn_changes, &git_fetch)
             .await?;
 
+        // #73: a decision is verified once nothing it covers is pending any more.
+        {
+            let pending_svn: Vec<i64> = svn_changes.iter().map(|cs| cs.revision).collect();
+            let pending_git: Vec<&str> = git_fetch
+                .conflict_coverage
+                .iter()
+                .chain(git_fetch.replay_batch.iter())
+                .map(|cs| cs.sha.as_str())
+                .collect();
+            self.settle_conflict_decisions(&pending_svn, &pending_git)
+                .await;
+        }
+
         let batch_continuation =
             git_fetch
                 .continuation_to_persist
@@ -2633,11 +2646,9 @@ impl SyncEngine {
                 // #73: a conflict that is exactly the one a recorded decision was made
                 // on is not held again. When that is every conflict, the cycle runs and
                 // writes the decided content; otherwise the rest are held as usual.
-                let decided = self.authorize_conflict_decisions(
-                    &held,
-                    &svn_changes,
-                    &git_fetch.conflict_coverage,
-                )?;
+                let decided = self
+                    .authorize_conflict_decisions(&held, &svn_changes, &git_fetch.conflict_coverage)
+                    .await?;
                 held.retain(|conflict| !decided.contains(&conflict.file_path));
             }
             let unresolved = held.len();
@@ -2907,12 +2918,6 @@ impl SyncEngine {
             self.clear_git_replay_continuation()?;
         }
 
-        self.settle_conflict_decisions(
-            git_fetch.has_more,
-            svn_changes.is_empty() && git_fetch.pending_total == 0,
-        )
-        .await;
-
         info!(
             svn_to_git = stats.svn_to_git_count,
             git_to_svn = stats.git_to_svn_count,
@@ -3105,6 +3110,11 @@ impl SyncEngine {
             } else {
                 false
             };
+            let no_target_detail = if decided.is_empty() {
+                "No file-content delta under active SVN path"
+            } else {
+                "The decided conflict content leaves Git unchanged for this revision"
+            };
             let (diff_applied, no_target_content) = if diff_applied && !decided.is_empty() {
                 // With the decided content in place, a revision that only touched the
                 // decided path may leave Git exactly as it is.
@@ -3164,7 +3174,7 @@ impl SyncEngine {
                         svn_rev: Some(change.revision),
                         git_sha: None,
                         author: Some(&change.author),
-                        details: Some("No file-content delta under active SVN path"),
+                        details: Some(no_target_detail),
                         success: true,
                         repo_id: self.effective_repo_id(),
                     })

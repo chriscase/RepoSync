@@ -302,8 +302,8 @@ function ConflictEditor() {
 const RECORD_ONLY = 'This is a record only. RepoSync did not write the resolution to SVN or Git.';
 /** #73: what the engine has done with a decision it was asked to write, by the server's apply state. */
 const APPLY_TEXT: Record<string, string> = {
-  requested: 'Not written yet. RepoSync writes it to SVN and Git when the next sync cycle sees this same conflict.',
-  applying: 'RepoSync is writing this to SVN and Git. It is not confirmed on both yet.',
+  requested: 'Not written yet. RepoSync writes it to SVN and Git when a sync cycle sees this same conflict.',
+  applying: 'RepoSync is writing this to SVN and Git. It is confirmed on a later sync cycle, after both are read back.',
   applied: 'Written to SVN and Git, and read back from both.',
   failed: 'RepoSync did not get this onto both SVN and Git.',
   superseded: 'Not applied.',

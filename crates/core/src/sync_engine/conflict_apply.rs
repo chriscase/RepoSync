@@ -48,12 +48,12 @@ impl SyncEngine {
 
     /// Match the conflicts a cycle is about to hold against recorded decisions.
     ///
-    /// Returns the paths whose conflict is exactly the one a waiting decision was made on.
-    /// Only when that is every held conflict do the decisions move to `applying`, each
-    /// listing the pending revisions and commits that touch its path; the caller then
-    /// lets the cycle run. A waiting decision whose conflict changed is closed as
-    /// superseded and the conflict is held as usual.
-    pub(super) fn authorize_conflict_decisions(
+    /// A path is decided when every conflict held for it is a content conflict and is
+    /// exactly the one the newest waiting decision for the path was made on. Returns the decided paths. Only when every held conflict is decided do the
+    /// decisions move to `applying`, each listing the pending revisions and commits that
+    /// touch its path; the caller then lets the cycle run. A waiting decision whose
+    /// conflict changed is closed as superseded and the conflict is held as usual.
+    pub(super) async fn authorize_conflict_decisions(
         &self,
         held: &[Conflict],
         svn_changes: &[SvnChangeSet],
@@ -73,51 +73,75 @@ impl SyncEngine {
             return Ok(Vec::new());
         }
 
+        let mut paths: Vec<&str> = held.iter().map(|c| c.file_path.as_str()).collect();
+        paths.sort_unstable();
+        paths.dedup();
         let mut matched: Vec<ConflictApply> = Vec::new();
-        for conflict in held {
-            let mut newest_first = open
+        for path in &paths {
+            let for_path: Vec<&ConflictApply> = open
                 .iter()
                 .rev()
-                .filter(|apply| apply.path == conflict.file_path);
-            let Some(newest) = newest_first.next() else {
+                .filter(|apply| apply.path == *path)
+                .collect();
+            let Some(newest) = for_path.first() else {
                 continue;
             };
-            let same = conflict.conflict_type == ConflictType::Content
-                && newest.matches(
-                    &conflict.file_path,
-                    conflict.svn_rev,
-                    conflict.git_sha.as_deref(),
-                    conflict.svn_content.as_deref(),
-                    conflict.git_content.as_deref(),
-                );
-            let mut stale: Vec<&ConflictApply> = newest_first.collect();
-            if same {
-                matched.push(newest.clone());
+            let entries: Vec<&Conflict> = held.iter().filter(|c| c.file_path == *path).collect();
+            // Several pending revisions on one path each give an entry; every one of them
+            // must be the decided content conflict.
+            let same = entries.iter().all(|entry| {
+                entry.conflict_type == ConflictType::Content
+                    && newest.matches(
+                        path,
+                        entry.svn_rev,
+                        entry.git_sha.as_deref(),
+                        entry.svn_content.as_deref(),
+                        entry.git_content.as_deref(),
+                    )
+            });
+            // Keyword and line-ending properties make SVN's stored and read text differ
+            // from what is written, so the result could not be verified.
+            let unsupported = if same {
+                self.svn_text_properties_block_apply(path, svn_changes)
+                    .await
             } else {
-                stale.push(newest);
-            }
-            for apply in stale {
-                let mut closed = apply.clone();
-                closed.detail = Some(match apply.state {
-                    ConflictApplyState::Applying => {
-                        "The conflict changed while this decision was being applied. Part of \
-                         it may already be written; decide the new conflict."
-                            .to_string()
-                    }
-                    _ => "The conflict changed before this decision could be applied. Nothing \
-                          was written for it; decide the new conflict."
+                None
+            };
+            let (keep, close_detail) = match (same, unsupported) {
+                (true, None) => (true, String::new()),
+                (true, Some(reason)) => (false, reason),
+                (false, _) => (
+                    false,
+                    "The conflict changed before this decision could be applied. Nothing was \
+                     written for it; decide the new conflict."
                         .to_string(),
+                ),
+            };
+            for (index, apply) in for_path.iter().enumerate() {
+                if keep && index == 0 {
+                    matched.push((*apply).clone());
+                    continue;
+                }
+                let mut closed = (*apply).clone();
+                closed.detail = Some(if apply.state == ConflictApplyState::Applying {
+                    "The conflict changed while this decision was being applied. Part of it \
+                     may already be written; decide the new conflict."
+                        .to_string()
+                } else if index == 0 {
+                    close_detail.clone()
+                } else {
+                    "A newer decision was recorded for this file.".to_string()
                 });
                 closed.state = ConflictApplyState::Superseded;
                 warn!(path = %closed.path, conflict_id = %closed.conflict_id,
-                    "conflict decision superseded by a changed conflict");
+                    "conflict decision closed without being applied");
                 self.db
                     .save_conflict_apply(&closed)
                     .map_err(SyncError::DatabaseError)?;
             }
         }
 
-        if matched.len() == held.len() {
+        if matched.len() == paths.len() {
             for apply in &mut matched {
                 apply.state = ConflictApplyState::Applying;
                 apply.svn_revs = svn_changes
@@ -140,6 +164,36 @@ impl SyncEngine {
             }
         }
         Ok(matched.into_iter().map(|apply| apply.path).collect())
+    }
+
+    /// Why a file's SVN properties rule out applying a decision to it, if they do.
+    async fn svn_text_properties_block_apply(
+        &self,
+        path: &str,
+        svn_changes: &[SvnChangeSet],
+    ) -> Option<String> {
+        let revision = svn_changes.iter().map(|change| change.revision).max()?;
+        let svn = self
+            .svn_client
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        match svn.file_properties_at_rev(path, revision).await {
+            Ok(props) => ["svn:keywords", "svn:eol-style"]
+                .iter()
+                .find(|name| props.contains(&format!("name=\"{name}\"")))
+                .map(|name| {
+                    format!(
+                        "This file has the SVN property {name}. RepoSync does not apply \
+                         decisions to such files; nothing was written. Make the change in \
+                         the repositories yourself."
+                    )
+                }),
+            Err(error) => Some(format!(
+                "The file's SVN properties could not be read ({error}); nothing was written. \
+                 Decide the conflict again."
+            )),
+        }
     }
 
     /// The chosen content for each path an applying decision covers in this SVN revision.
@@ -231,11 +285,18 @@ impl SyncEngine {
         Ok(!status.stdout.is_empty())
     }
 
-    /// After a cycle that completed, read both repositories back for every applying
-    /// decision. Equal to the decided content on both sides is `applied`. A difference is
-    /// `failed` only once the cycle had nothing left to replay; until then the decision
-    /// stays `applying` so the remaining direction still receives the decided content.
-    pub(super) async fn settle_conflict_decisions(&self, work_remains: bool, quiet_cycle: bool) {
+    /// Close applying decisions whose listed revisions and commits are all behind the
+    /// pending frontier this cycle just fetched, by reading both repositories back.
+    ///
+    /// Equal to the decided content on both sides is `applied`; a readable difference is
+    /// `failed`. While any listed revision or commit is still pending the decision stays
+    /// `applying`, so that it keeps receiving the decided content. A side that cannot be
+    /// read is tried again on the next cycle.
+    pub(super) async fn settle_conflict_decisions(
+        &self,
+        pending_svn_revs: &[i64],
+        pending_git_shas: &[&str],
+    ) {
         let applying = match self.applying_conflict_decisions() {
             Ok(applying) => applying,
             Err(error) => {
@@ -243,7 +304,20 @@ impl SyncEngine {
                 return;
             }
         };
-        if applying.is_empty() {
+        let finished: Vec<ConflictApply> = applying
+            .into_iter()
+            .filter(|apply| {
+                !apply
+                    .svn_revs
+                    .iter()
+                    .any(|rev| pending_svn_revs.contains(rev))
+                    && !apply
+                        .git_shas
+                        .iter()
+                        .any(|sha| pending_git_shas.contains(&sha.as_str()))
+            })
+            .collect();
+        if finished.is_empty() {
             return;
         }
         let svn = self
@@ -270,20 +344,28 @@ impl SyncEngine {
                 return;
             }
         };
-        for mut apply in applying {
+        let short = &git_head[..git_head.len().min(12)];
+        for mut apply in finished {
             let svn_text = self.svn_conflict_text(&apply.path, svn_head).await;
             let git_text = self.git_conflict_text(&git_head, &apply.path);
-            let svn_ok = svn_text.as_deref() == Some(apply.content.as_str());
-            let git_ok = git_text.as_deref() == Some(apply.content.as_str());
+            let (Some(svn_text), Some(git_text)) = (svn_text, git_text) else {
+                let detail = Some(format!(
+                    "Written, but not yet read back from both sides (SVN r{svn_head}, Git {short})."
+                ));
+                if apply.detail != detail {
+                    apply.detail = detail;
+                    let _ = self.db.save_conflict_apply(&apply);
+                }
+                continue;
+            };
+            let svn_ok = svn_text == apply.content;
+            let git_ok = git_text == apply.content;
             if svn_ok && git_ok {
                 apply.state = ConflictApplyState::Applied;
-                apply.detail = Some(format!(
-                    "Read back from SVN r{svn_head} and Git {}.",
-                    &git_head[..git_head.len().min(12)]
-                ));
+                apply.detail = Some(format!("Read back from SVN r{svn_head} and Git {short}."));
                 info!(path = %apply.path, conflict_id = %apply.conflict_id,
                     "conflict decision applied and verified on both sides");
-            } else if !work_remains && quiet_cycle {
+            } else {
                 apply.state = ConflictApplyState::Failed;
                 let side = match (svn_ok, git_ok) {
                     (false, false) => "SVN and Git do",
@@ -291,14 +373,11 @@ impl SyncEngine {
                     _ => "Git does",
                 };
                 apply.detail = Some(format!(
-                    "Nothing is left to sync and {side} not hold the decided content \
-                     (SVN r{svn_head}, Git {}).",
-                    &git_head[..git_head.len().min(12)]
+                    "Every covered revision and commit was synced and {side} not hold the \
+                     decided content (SVN r{svn_head}, Git {short})."
                 ));
                 warn!(path = %apply.path, conflict_id = %apply.conflict_id, svn_ok, git_ok,
                     "conflict decision did not reach both sides");
-            } else {
-                continue;
             }
             if let Err(error) = self.db.save_conflict_apply(&apply) {
                 warn!(%error, "could not store the outcome of a conflict decision");

@@ -124,8 +124,9 @@ async fn applies(resolution: &str, content: Option<&str>, expected: &str) {
     let (svn, git) = both_sides(&fx);
     assert_eq!(svn, expected.trim_end(), "{resolution}: SVN content");
     assert_eq!(git, expected, "{resolution}: Git content");
-    let (state, detail) = apply_state(&fx, &id);
-    assert_eq!(state, ConflictApplyState::Applied, "{detail:?}");
+    // Written, and not called applied before the next cycle has seen that nothing the
+    // decision covers is pending and has read both sides back.
+    assert_eq!(apply_state(&fx, &id).0, ConflictApplyState::Applying);
 
     // Both original histories are kept: the SVN edit is still a revision, the Git edit
     // still an ancestor of the branch.
@@ -160,7 +161,9 @@ async fn applies(resolution: &str, content: Option<&str>, expected: &str) {
     let settled = fx.state();
     assert_eq!(settled.svn_youngest, after.svn_youngest);
     assert_eq!(settled.remote_sha, after.remote_sha);
-    assert_eq!(apply_state(&fx, &id).0, ConflictApplyState::Applied);
+    let (state, detail) = apply_state(&fx, &id);
+    assert_eq!(state, ConflictApplyState::Applied, "{detail:?}");
+    assert!(detail.unwrap().starts_with("Read back from SVN r"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -283,10 +286,10 @@ async fn rs73_a_decision_interrupted_between_git_and_svn_is_finished_after_resta
     );
     let (svn, git) = both_sides(&fx);
     assert_eq!((svn.as_str(), git.as_str()), (CUSTOM.trim_end(), CUSTOM));
-    let (state, detail) = apply_state(&fx, &id);
-    assert_eq!(state, ConflictApplyState::Applied, "{detail:?}");
     let quiet = fx.engine.run_sync_cycle().await.expect("quiet cycle");
     assert_eq!((quiet.svn_to_git_count, quiet.git_to_svn_count), (0, 0));
+    let (state, detail) = apply_state(&fx, &id);
+    assert_eq!(state, ConflictApplyState::Applied, "{detail:?}");
 }
 
 fn svn_file(fx: &Fixture, path: &str) -> String {
@@ -343,9 +346,9 @@ async fn rs73_other_files_in_the_conflicting_revision_and_commit_still_cross_ove
     assert_eq!(git_file(&fx, "shared.txt"), CUSTOM);
     assert_eq!(git_file(&fx, "from-svn.txt"), "added on SVN\n");
     assert_eq!(svn_file(&fx, "from-git.txt"), "added on Git");
-    assert_eq!(apply_state(&fx, &id).0, ConflictApplyState::Applied);
     let quiet = fx.engine.run_sync_cycle().await.expect("quiet cycle");
     assert_eq!((quiet.svn_to_git_count, quiet.git_to_svn_count), (0, 0));
+    assert_eq!(apply_state(&fx, &id).0, ConflictApplyState::Applied);
 }
 
 /// Two files conflict. With one decided the pair stays held and nothing is written; once
@@ -427,6 +430,7 @@ async fn rs73_nothing_is_written_until_every_held_conflict_has_its_decision() {
     assert_eq!(git_file(&fx, "shared.txt"), SVN_EDIT);
     assert_eq!(svn_file(&fx, "second.txt"), "one\nGit two\nthree");
     assert_eq!(git_file(&fx, "second.txt"), "one\nGit two\nthree\n");
+    fx.engine.run_sync_cycle().await.expect("quiet cycle");
     assert_eq!(apply_state(&fx, &shared.id).0, ConflictApplyState::Applied);
     assert_eq!(apply_state(&fx, &second.id).0, ConflictApplyState::Applied);
 }
@@ -434,4 +438,88 @@ async fn rs73_nothing_is_written_until_every_held_conflict_has_its_decision() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rs73_an_intentionally_empty_manual_edit_empties_the_file_on_both_sides() {
     applies("custom", Some(""), "").await;
+}
+
+/// Two SVN revisions and two Git commits all change the path. Every one of them is
+/// covered: none carries its own text across after the decision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_every_pending_revision_and_commit_on_the_path_gets_the_decided_content() {
+    let mut fx = Fixture::new().await;
+    reopen(&mut fx, true);
+    svn_update(&fx.wc);
+    svn_commit_file(&fx.wc, "shared.txt", SVN_EDIT, "SVN edits shared line");
+    let svn_second = "alpha\nSVN edited shared line twice\nomega\n";
+    let svn_tip = svn_commit_file(&fx.wc, "shared.txt", svn_second, "SVN edits it again");
+    std::fs::write(fx.developer.join("shared.txt"), GIT_EDIT).unwrap();
+    git_cli(&fx.developer, &["commit", "-am", "Git edits shared line"]);
+    let git_first = head_sha(&fx.developer);
+    let git_second = "alpha\nGit edited shared line twice\nomega\n";
+    std::fs::write(fx.developer.join("shared.txt"), git_second).unwrap();
+    git_cli(&fx.developer, &["commit", "-am", "Git edits it again"]);
+    let git_tip = head_sha(&fx.developer);
+    git_cli(&fx.developer, &["push", "origin", "main"]);
+
+    let id = hold(&fx).await;
+    assert!(decide(&fx, &id, "custom", Some(CUSTOM), true));
+    fx.engine
+        .run_sync_cycle()
+        .await
+        .expect("the applying cycle");
+    let apply = fx
+        .engine
+        .db()
+        .conflict_apply(REPO_ID, &id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(apply.svn_revs, vec![svn_tip - 1, svn_tip]);
+    assert_eq!(apply.git_shas, vec![git_first, git_tip]);
+    assert_eq!(svn_file(&fx, "shared.txt"), CUSTOM.trim_end());
+    assert_eq!(git_file(&fx, "shared.txt"), CUSTOM);
+    for _ in 0..2 {
+        fx.engine.run_sync_cycle().await.expect("quiet cycle");
+    }
+    assert_eq!(svn_file(&fx, "shared.txt"), CUSTOM.trim_end());
+    assert_eq!(git_file(&fx, "shared.txt"), CUSTOM);
+    assert_eq!(apply_state(&fx, &id).0, ConflictApplyState::Applied);
+}
+
+/// A file with `svn:keywords` reads back differently from what is written, so a decision
+/// on it is closed without writing anything and the conflict is held again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_a_file_with_svn_keywords_is_never_written_by_a_decision() {
+    let mut fx = Fixture::new().await;
+    reopen(&mut fx, true);
+    svn_update(&fx.wc);
+    run_ok(
+        Command::new("svn").current_dir(&fx.wc).args([
+            "propset",
+            "svn:keywords",
+            "Rev",
+            "shared.txt",
+        ]),
+        "svn propset",
+    );
+    svn_commit_file(
+        &fx.wc,
+        "shared.txt",
+        SVN_EDIT,
+        "SVN edits shared line, with keywords",
+    );
+    std::fs::write(fx.developer.join("shared.txt"), GIT_EDIT).unwrap();
+    git_cli(&fx.developer, &["commit", "-am", "Git edits shared line"]);
+    git_cli(&fx.developer, &["push", "origin", "main"]);
+
+    let id = hold(&fx).await;
+    let held = fx.state();
+    assert!(decide(&fx, &id, "accept_git", None, true));
+    let again = hold(&fx).await;
+    assert_ne!(again, id);
+    let (state, detail) = apply_state(&fx, &id);
+    assert_eq!(state, ConflictApplyState::Superseded);
+    assert!(detail.unwrap().contains("svn:keywords"));
+    assert_eq!(
+        fx.state(),
+        held,
+        "neither repository nor any checkpoint moved"
+    );
 }
