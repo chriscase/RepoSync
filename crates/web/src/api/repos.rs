@@ -1238,8 +1238,15 @@ fn session_username(db: &Database, headers: &axum::http::HeaderMap) -> Option<St
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))?;
     let session = db.get_session(token).ok().flatten()?;
-    let user = db.get_user(&session.user_id).ok().flatten()?;
-    Some(user.username)
+    // A session whose user can no longer be read is still named, by its user id, as the
+    // conflict decision record does.
+    Some(
+        db.get_user(&session.user_id)
+            .ok()
+            .flatten()
+            .map(|user| user.username)
+            .unwrap_or(session.user_id),
+    )
 }
 
 async fn trigger_sync(
