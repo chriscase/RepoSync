@@ -40,20 +40,38 @@ pub fn record_manual_edit(
     content_file: &Path,
     request_apply: bool,
 ) -> Result<String> {
+    use std::io::Read;
     let max = reposync_core::sync_engine::CONFLICT_EVIDENCE_MAX_BYTES as u64;
     let shown = content_file.display();
-    let size = std::fs::metadata(content_file)
-        .with_context(|| format!("cannot read the content file '{shown}'"))?
-        .len();
-    if size > max {
+    // Only a regular file: a pipe or device has no size to check and may never end, and
+    // this command holds the data directory's writer lock while it reads. Checked before
+    // opening, because opening a pipe already waits for a writer, and again on the open
+    // file in case the path was replaced in between.
+    let before = std::fs::metadata(content_file)
+        .with_context(|| format!("cannot open the content file '{shown}'; nothing was changed"))?;
+    if !before.is_file() {
+        bail!("the content file '{shown}' is not a regular file; nothing was changed");
+    }
+    let file = std::fs::File::open(content_file)
+        .with_context(|| format!("cannot open the content file '{shown}'; nothing was changed"))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("cannot read the content file '{shown}'; nothing was changed"))?;
+    if !metadata.is_file() {
+        bail!("the content file '{shown}' is not a regular file; nothing was changed");
+    }
+    if metadata.len() > max {
         bail!(
-            "the content file '{shown}' is {size} bytes; the limit is {max}; nothing was changed"
+            "the content file '{shown}' is {} bytes; the limit is {max}; nothing was changed",
+            metadata.len()
         );
     }
-    let bytes = std::fs::read(content_file)
-        .with_context(|| format!("cannot read the content file '{shown}'"))?;
+    let mut bytes = Vec::new();
+    file.take(max + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("cannot read the content file '{shown}'; nothing was changed"))?;
     if bytes.len() as u64 > max {
-        bail!("the content file '{shown}' is larger than {max} bytes; nothing was changed");
+        bail!("the content file '{shown}' is over the limit of {max} bytes; nothing was changed");
     }
     let Ok(content) = String::from_utf8(bytes) else {
         bail!("the content file '{shown}' is not UTF-8 text; nothing was changed");
@@ -263,6 +281,10 @@ mod tests {
         let line = record_manual_edit(&db, &id, &file, false).unwrap();
         assert!(line.contains("did not write"), "{line}");
         assert_eq!(db.get_conflict(&id).unwrap().unwrap().status, "resolved");
+        assert_eq!(
+            db.conflict_resolved_content(&id).unwrap().as_deref(),
+            Some("merged\n")
+        );
         assert!(db.conflict_apply("repo-a", &id).unwrap().is_none());
     }
 
@@ -297,9 +319,58 @@ mod tests {
 
         let (tmp, db, id) = db_with_conflict(Some("repo-a"));
         let missing = tmp.path().join("no-such-file.txt");
-        let error = record_manual_edit(&db, &id, &missing, true).unwrap_err();
-        assert!(error.to_string().contains("cannot read"), "{error}");
-        assert_eq!(db.get_conflict(&id).unwrap().unwrap().status, "detected");
+        for (path, reason) in [
+            (missing, "cannot open"),
+            (tmp.path().to_path_buf(), "not a regular file"),
+        ] {
+            let error = format!(
+                "{:#}",
+                record_manual_edit(&db, &id, &path, true).unwrap_err()
+            );
+            assert!(error.contains(reason), "{reason}: {error}");
+            assert!(error.contains("nothing was changed"), "{error}");
+            assert_eq!(db.get_conflict(&id).unwrap().unwrap().status, "detected");
+        }
+    }
+
+    /// A device or pipe has no size to check and may never end. It is refused before it
+    /// is opened: opening a pipe with no writer would already wait for ever.
+    #[cfg(unix)]
+    #[test]
+    fn a_content_file_that_is_a_device_or_pipe_is_refused_without_opening_it() {
+        let (tmp, db, id) = db_with_conflict(Some("repo-a"));
+        let pipe = tmp.path().join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        for path in [std::path::Path::new("/dev/zero"), pipe.as_path()] {
+            let error = record_manual_edit(&db, &id, path, true)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("not a regular file"), "{error}");
+            assert_eq!(db.get_conflict(&id).unwrap().unwrap().status, "detected");
+        }
+    }
+
+    /// On a conflict the engine cannot apply, a manual edit is recorded and nothing is
+    /// requested, as with `--accept`.
+    #[test]
+    fn a_manual_edit_on_a_conflict_without_both_texts_is_only_recorded() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = Database::new(tmp.path().join("reposync.db")).unwrap();
+        db.initialize().unwrap();
+        let mut conflict = Conflict::new("image.png".into());
+        conflict.svn_revision = Some(7);
+        conflict.git_hash = Some("a".repeat(40));
+        conflict.repo_id = Some("repo-a".into());
+        let id = db.record_detected_conflict(&conflict).unwrap();
+        let file = content_file(&tmp, b"text\n");
+        let line = record_manual_edit(&db, &id, &file, true).unwrap();
+        assert!(line.contains("did not write"), "{line}");
+        assert_eq!(db.get_conflict(&id).unwrap().unwrap().status, "resolved");
+        assert!(db.conflict_apply("repo-a", &id).unwrap().is_none());
     }
 
     #[test]

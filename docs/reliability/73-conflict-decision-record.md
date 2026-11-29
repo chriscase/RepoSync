@@ -180,8 +180,9 @@ first cycle after the service starts again. `reposync personal conflicts resolve
 
 `reposync conflicts resolve <id> --content-file <path>` records a manual edit: the file's
 text is the resolved content, stored exactly as the page's manual edit stores it. Give
-either `--accept` or `--content-file`, not both. The file must be UTF-8 text with no NUL
-byte and at most 1 MiB; otherwise the command stops and nothing is changed. An empty file
+either `--accept` or `--content-file`, not both. The file must be a regular file (not a pipe or device) holding UTF-8
+text with no NUL byte, at most 1 MiB; otherwise the command stops and nothing is changed.
+On a conflict the engine cannot apply, the edit is recorded only, as with `--accept`. An empty file
 decides that the file is empty, not that it is deleted. The Personal command has no
 `--content-file`.
 
