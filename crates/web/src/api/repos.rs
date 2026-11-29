@@ -1242,22 +1242,6 @@ async fn trigger_sync(
     let p = progress.read().await;
     let import_phase = format!("{:?}", p.phase).to_lowercase();
 
-    info!(repo_id = %id, "manual sync triggered for repository");
-
-    // Record who asked; the request itself is queued below.
-    let _ = db.insert_audit_log(
-        "sync_trigger",
-        Some("api"),
-        None,
-        None,
-        None,
-        Some(&format!(
-            "Manual sync triggered for repo '{}' ({})",
-            repo.name, id
-        )),
-        true,
-    );
-
     // Ask the scheduler to sync this pair without waiting out the poll
     // interval, then wake it. A pair with sync turned off is not queued: it
     // would run the moment sync is turned back on.
@@ -1308,6 +1292,26 @@ async fn trigger_sync(
         Some((reason, message)) => (Some(reason), message),
         None => (None, "Sync triggered"),
     };
+
+    // The audit entry says what happened to the request, not only that it was made.
+    info!(repo_id = %id, queued, ?reason, "manual sync requested for repository");
+    let details = if queued {
+        format!("Manual sync triggered for repo '{}' ({})", repo.name, id)
+    } else {
+        format!(
+            "Manual sync asked for repo '{}' ({}) but not queued: {}",
+            repo.name, id, message
+        )
+    };
+    let _ = db.insert_audit_log(
+        "sync_trigger",
+        Some("api"),
+        None,
+        None,
+        None,
+        Some(&details),
+        true,
+    );
 
     Ok(Json(serde_json::json!({
         "ok": true,
