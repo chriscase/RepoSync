@@ -170,6 +170,7 @@
 .rs-layout-shell[data-rs-bridge] .text-gray-700 { color: var(--rs-text-2); }
 .rs-layout-shell[data-rs-bridge] .text-gray-800 { color: var(--rs-text); }
 .rs-layout-shell[data-rs-bridge] .text-gray-900 { color: var(--rs-text); }
+.rs-layout-shell[data-rs-bridge] .text-green-100 { color: var(--rs-text); }
 .rs-layout-shell[data-rs-bridge] .text-green-300 { color: var(--rs-ok); }
 .rs-layout-shell[data-rs-bridge] .text-green-400 { color: var(--rs-ok); }
 .rs-layout-shell[data-rs-bridge] .text-green-800 { color: var(--rs-ok); }

@@ -50,6 +50,10 @@ export interface Conflict {
   created_at: string;
   resolved_at: string | null;
   repo_id?: string | null;
+  /** The text stored with a manual-edit decision. RepoSync has not written it to SVN or Git. */
+  resolved_content?: string | null;
+  /** Sent back with a decision so the server can refuse it if the conflict changed since this read. */
+  version?: string;
 }
 
 export interface AuditEntry {
@@ -356,10 +360,10 @@ export const api = {
 
   getConflict: (id: string) => fetchJson<Conflict>(`/conflicts/${id}`),
 
-  resolveConflict: (id: string, resolution: string, mergedContent?: string) =>
+  resolveConflict: (id: string, resolution: string, mergedContent?: string, expectedVersion?: string) =>
     fetchJson<{ ok: boolean }>(`/conflicts/${id}/resolve`, {
       method: 'POST',
-      body: JSON.stringify({ resolution, merged_content: mergedContent }),
+      body: JSON.stringify({ resolution, merged_content: mergedContent, expected_version: expectedVersion }),
     }),
 
   deferConflict: (id: string) =>

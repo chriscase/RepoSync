@@ -177,11 +177,11 @@ describe('#264 G06.4 resolution and defer', () => {
     expect(buttonTag(html, 'Record decision')).not.toContain('disabled=""');
   });
 
-  it('names both sides as not chosen for a manual edit and says the server keeps no content', () => {
+  it('names both sides as not chosen for a manual edit and says the edited text is stored, not applied', () => {
     const html = renderStatic(createElement(DecisionConfirmation, { isOpen: true, conflict: conflict(), choice: 'custom', busy: false, stale: false, onConfirm: () => {}, onCancel: () => {} }));
     expect(html).toContain('>Apply Manual Edit</dd>');
     expect(html).toContain(`>SVN version (r12) and Git version (${'a'.repeat(12)})</dd>`);
-    expect(html).toContain('At this version the server does not store or apply it.');
+    expect(html).toContain('The edited text is stored with the decision exactly as written. At this version RepoSync does not apply it.');
     expect(html).toContain('>A</dd>');
   });
 

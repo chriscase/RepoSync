@@ -7,9 +7,10 @@ import { api, ApiError, type Conflict, type Repository } from '../api';
 import DiffViewer from '../components/DiffViewer';
 import Dialog from '../components/Dialog';
 import { useText } from '../layouts/vocabulary';
+import { decisionRequest, type ConflictChoice } from './conflictDecision';
 
-/** The three resolutions the server accepts; the value is the request's `resolution`. */
-export type ConflictChoice = 'accept_svn' | 'accept_git' | 'custom';
+export type { ConflictChoice };
+
 
 const CHOICE_LABEL: Record<ConflictChoice, string> = {
   accept_svn: 'Accept SVN',
@@ -63,8 +64,8 @@ function ConflictEditor() {
   if (error && error !== lastReadError) setLastReadError(error);
 
   const resolveMutation = useMutation({
-    mutationFn: ({ resolution, content }: { resolution: string; content?: string }) =>
-      api.resolveConflict(id!, resolution, content),
+    mutationFn: ({ resolution, content, version }: { resolution: string; content?: string; version?: string }) =>
+      api.resolveConflict(id!, resolution, content, version),
     onMutate: () => { setActionError(''); },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['conflicts'] });
@@ -74,6 +75,11 @@ function ConflictEditor() {
     onError: (err: Error) => {
       setConfirming(false);
       setActionError(`Resolution failed: ${err.message}`);
+      // A refusal because the conflict changed or was already decided: show what is stored now.
+      if (err instanceof ApiError && err.status === 409) {
+        void queryClient.invalidateQueries({ queryKey: ['conflict', id] });
+        void queryClient.invalidateQueries({ queryKey: ['conflicts'] });
+      }
     },
   });
 
@@ -104,7 +110,7 @@ function ConflictEditor() {
     : undefined;
   const recordDecision = () => {
     if (!choice) return;
-    resolveMutation.mutate(choice === 'custom' ? { resolution: 'custom', content: mergedContent } : { resolution: choice });
+    resolveMutation.mutate(decisionRequest(choice, mergedContent, conflict.version));
   };
 
   return (
@@ -256,7 +262,23 @@ function ConflictEditor() {
               <> on {new Date(conflict.resolved_at).toLocaleString()}</>
             )}
           </p>
+          <RecordedResolution content={conflict.resolved_content} />
         </div>
+      )}
+    </div>
+  );
+}
+
+/** #73: what a resolved conflict's record holds, and that nothing was written to either repository. */
+export function RecordedResolution({ content }: { content?: string | null }) {
+  return (
+    <div className="mt-2 text-sm text-green-100 space-y-2">
+      <p>This is a record only. RepoSync did not write the resolution to SVN or Git.</p>
+      {content != null && (
+        <details>
+          <summary className="cursor-pointer">Recorded text{content === '' ? ' (empty file)' : ''}</summary>
+          <pre className="mt-2 max-h-96 overflow-auto rounded-md bg-gray-900 p-3 font-mono text-xs text-gray-200 whitespace-pre-wrap">{content}</pre>
+        </details>
       )}
     </div>
   );
@@ -431,7 +453,7 @@ export function DecisionConfirmation({ isOpen, conflict, choice, repoName, busy,
         <dd className="text-gray-200">{notChosen}</dd>
       </dl>
       {choice === 'custom' && (
-        <p className="text-sm text-gray-300 mb-4">The edited text is sent with the request. At this version the server does not store or apply it.</p>
+        <p className="text-sm text-gray-300 mb-4">The edited text is stored with the decision exactly as written. At this version RepoSync does not apply it.</p>
       )}
       {stale && <p className="text-sm text-amber-200 mb-4">{STALE_REASON}</p>}
       <div className="flex justify-end space-x-3">
