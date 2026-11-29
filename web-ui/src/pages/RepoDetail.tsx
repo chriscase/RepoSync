@@ -62,6 +62,7 @@ import {
 import { getStoredUser } from '../utils/auth';
 import { formatTimeAgo } from '../utils/time';
 import { useText } from '../layouts/vocabulary';
+import { pollIntervalNote } from './pollIntervalNote';
 
 type EditForm = {
   name: string;
@@ -1410,7 +1411,7 @@ function RepositoryDetailEditor() {
         </div>
         {editing && form ? (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-            <FieldNumber label={t('repo.field.pollInterval')} value={form.poll_interval_secs} onChange={(v) => setField('poll_interval_secs', v)} min={10} />
+            <FieldNumber label={t('repo.field.pollInterval')} value={form.poll_interval_secs} onChange={(v) => setField('poll_interval_secs', v)} min={10} note={pollIntervalNote(form.poll_interval_secs)} />
             <FieldNumber label={t('repo.field.lfsThreshold')} value={form.lfs_threshold_mb} onChange={(v) => setField('lfs_threshold_mb', v)} min={0} />
             <FieldToggle label={t('field.autoMerge')} checked={form.auto_merge} onChange={(v) => setField('auto_merge', v)} />
             <div className="col-span-full grid grid-cols-2 gap-4" {...region('policy', 'settings')}>
@@ -3027,11 +3028,14 @@ function FieldNumber({
   value,
   onChange,
   min,
+  note,
 }: {
   label: string;
   value: number;
   onChange: (v: number) => void;
   min?: number;
+  /** A sentence under the field saying what the value does. */
+  note?: string;
 }) {
   const fieldId = useId();
   return (
@@ -3043,7 +3047,9 @@ function FieldNumber({
         value={value}
         onChange={(e) => onChange(Number(e.target.value))}
         min={min} id={`${fieldId}-8`}
+        aria-describedby={note ? `${fieldId}-note` : undefined}
       />
+      {note && <p id={`${fieldId}-note`} className="mt-1 text-xs text-gray-500">{note}</p>}
     </div>
   );
 }
