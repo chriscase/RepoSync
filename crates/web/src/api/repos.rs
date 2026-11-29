@@ -477,6 +477,7 @@ async fn create_repo(
     require_valid_lfs_threshold(body.lfs_threshold_mb)?;
     require_usable_svn_address(&body.svn_url, &body.svn_branch)?;
     require_usable_git_api_url(&body.git_api_url)?;
+    require_usable_git_repo_name(&body.git_repo)?;
 
     let payload = serde_json::to_vec(&body).map_err(|e| AppError::Internal(e.to_string()))?;
     let request_id = body.save_request_id.clone();
@@ -583,6 +584,14 @@ fn require_usable_git_api_url(value: &str) -> Result<(), AppError> {
     }
 }
 
+/// Refuse a Git repository name with a space or control character in it.
+fn require_usable_git_repo_name(value: &str) -> Result<(), AppError> {
+    match crate::api::setup::git_repo_name_problem(value) {
+        None => Ok(()),
+        Some(problem) => Err(AppError::BadRequest(format!("git_repo {problem}"))),
+    }
+}
+
 /// Refuse a pair Git branch the engine could not fetch or push.
 fn require_valid_git_branch(name: &str) -> Result<(), AppError> {
     match reposync_core::git::git_branch_name_problem(name) {
@@ -651,12 +660,14 @@ async fn update_repo(
     writable?;
     // Only a changed branch is checked, so a pair saved before this check
     // with a name Git refuses can still have its other settings edited.
-    // The same holds for the LFS threshold and the two addresses.
+    // The same holds for the LFS threshold, the two addresses and the Git
+    // repository name.
     if body.git_branch().is_some()
         || body.lfs_threshold_mb().is_some()
         || body.svn_url().is_some()
         || body.svn_branch().is_some()
         || body.git_api_url().is_some()
+        || body.git_repo().is_some()
     {
         let stored = db
             .get_repository(&id)
@@ -680,6 +691,11 @@ async fn update_repo(
             if let Some(api) = body.git_api_url() {
                 if api != stored.git_api_url {
                     require_usable_git_api_url(api)?;
+                }
+            }
+            if let Some(name) = body.git_repo() {
+                if name != stored.git_repo {
+                    require_usable_git_repo_name(name)?;
                 }
             }
         }

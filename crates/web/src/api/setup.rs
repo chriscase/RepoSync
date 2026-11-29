@@ -669,6 +669,17 @@ fn git_api_url_problem(value: &str) -> Option<&'static str> {
     git_api_address_problem(value, false)
 }
 
+/// Why a Git repository name cannot be used, if it cannot. No Git host has a
+/// repository name with a space in it, so one here is a typing or pasting slip
+/// that would otherwise be stored and fail later as "repository not found".
+/// Empty is allowed, as before.
+pub(crate) fn git_repo_name_problem(value: &str) -> Option<&'static str> {
+    value
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+        .then_some("must not contain spaces or control characters")
+}
+
 /// The same check for the pair endpoints, which also take a `file://`
 /// address: the engine uses it as a local Git base.
 pub(crate) fn git_api_address_problem(value: &str, allow_file: bool) -> Option<&'static str> {
@@ -739,6 +750,11 @@ async fn apply_config(
     }
     if let Some(problem) = git_api_url_problem(&body.git_api_url) {
         return Err(AppError::BadRequest(format!("Git API URL {problem}")));
+    }
+    if let Some(problem) = git_repo_name_problem(&body.git_repo) {
+        return Err(AppError::BadRequest(format!(
+            "Git repository name {problem}"
+        )));
     }
     let mut warnings = Vec::new();
 

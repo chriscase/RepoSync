@@ -692,6 +692,9 @@ async fn pair_addresses_must_be_usable() {
             " https://git.example.test/api",
             "git_api_url",
         ),
+        ("git_repo", "org/repo ", "git_repo"),
+        ("git_repo", "org/my repo", "git_repo"),
+        ("git_repo", "org/repo\n", "git_repo"),
     ];
     for (field, value, names) in bad {
         let mut body = create_body(&uuid::Uuid::new_v4().to_string());
@@ -757,13 +760,14 @@ async fn pair_addresses_must_be_usable() {
     legacy.svn_url = "svn.example.test/repo".into();
     legacy.svn_branch = "a//b".into();
     legacy.git_api_url = "git.example.test/api".into();
+    legacy.git_repo = "org/my repo".into();
     legacy.updated_at = edited["updated_at"].as_str().unwrap().into();
     state.db.update_repository(&legacy).unwrap();
     let mut expected = edited["updated_at"].clone();
     for edit in [
         serde_json::json!({"name":"Renamed"}),
         serde_json::json!({"name":"Renamed again","svn_url":"svn.example.test/repo",
-            "svn_branch":"a//b","git_api_url":"git.example.test/api"}),
+            "svn_branch":"a//b","git_api_url":"git.example.test/api","git_repo":"org/my repo"}),
     ] {
         let mut edit = edit;
         edit["save_request_id"] = serde_json::json!(uuid::Uuid::new_v4().to_string());
@@ -783,6 +787,7 @@ async fn pair_addresses_must_be_usable() {
             serde_json::json!({"git_api_url":"git.example.test/other"}),
             400,
         ),
+        (serde_json::json!({"git_repo":"org/other repo"}), 400),
         (
             serde_json::json!({"svn_branch":"trunk","svn_url":"https://svn.example.test/repo"}),
             200,

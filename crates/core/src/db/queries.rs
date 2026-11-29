@@ -4064,6 +4064,11 @@ impl RepositorySettingsUpdate {
         self.git_api_url.as_deref()
     }
 
+    /// The Git repository name this edit sets, if it sets one.
+    pub fn git_repo(&self) -> Option<&str> {
+        self.git_repo.as_deref()
+    }
+
     /// The LFS threshold in MB this edit sets, if it sets one.
     pub fn lfs_threshold_mb(&self) -> Option<i64> {
         self.lfs_threshold_mb
