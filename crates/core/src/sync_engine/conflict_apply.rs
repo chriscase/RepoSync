@@ -19,6 +19,19 @@ fn touches(file: &ChangedFile, path: &str) -> bool {
     file.path == path || file.rename_from.as_deref() == Some(path)
 }
 
+/// SVN's own "nothing at that path" codes, read from the start of an error line so that a
+/// path or URL that happens to contain a code is not taken for one.
+fn svn_says_path_is_missing(stderr: &str) -> bool {
+    stderr.lines().any(|line| {
+        let line = line.trim_start();
+        let line = line.strip_prefix("svn: ").unwrap_or(line);
+        let line = line.strip_prefix("warning: ").unwrap_or(line);
+        ["E160013:", "E200009:", "W160013:", "E195012:"]
+            .iter()
+            .any(|code| line.starts_with(code))
+    })
+}
+
 impl SyncEngine {
     /// The pair whose waiting decisions this engine may start applying, when the service
     /// allows it.
@@ -90,8 +103,15 @@ impl SyncEngine {
             let entries: Vec<&Conflict> = held.iter().filter(|c| c.file_path == *path).collect();
             // Several pending revisions on one path each give an entry; every one of them
             // must be the decided content conflict.
+            // A decision made on an edit against a delete applies to that kind of conflict
+            // only, and a decision on two texts to a content conflict only.
+            let decided_type = if newest.svn_absent || newest.git_absent {
+                ConflictType::EditDelete
+            } else {
+                ConflictType::Content
+            };
             let same = entries.iter().all(|entry| {
-                entry.conflict_type == ConflictType::Content
+                entry.conflict_type == decided_type
                     && newest.matches(
                         path,
                         entry.svn_rev,
@@ -105,7 +125,10 @@ impl SyncEngine {
             // Not knowing is not a reason to close the decision or to record the conflict
             // again: a read error fails the cycle here, before anything is recorded, and
             // the next cycle asks again.
-            let unsupported = if same {
+            // "No text" on a side also means too large, binary or unreadable. A decision
+            // made on a deleted side is applied only when that side is provably absent.
+            let same = same && self.decided_absences_hold(newest).await?;
+            let unsupported = if same && !newest.svn_absent && !newest.delete {
                 self.svn_text_properties_block_apply(path, svn_changes)
                     .await
                     .map_err(SyncError::SvnError)?
@@ -113,10 +136,22 @@ impl SyncEngine {
                 None
             };
             let keep = same && unsupported.is_none();
+            // One side both edited and deleted the file in separate pending changes: the
+            // path is held as two kinds of conflict, and one decision cannot cover both.
+            let mixed = entries
+                .iter()
+                .any(|entry| entry.conflict_type != entries[0].conflict_type);
             let close_detail = unsupported.clone().unwrap_or_else(|| {
-                "The conflict changed before this decision could be applied. Nothing was \
-                 written for it; decide the new conflict."
-                    .to_string()
+                if mixed {
+                    "One side changed this file and then deleted it in separate changes. \
+                     RepoSync cannot apply a decision to that; nothing was written. Settle \
+                     the file by hand in both repositories."
+                        .to_string()
+                } else {
+                    "The conflict changed before this decision could be applied. Nothing was \
+                     written for it; decide the new conflict."
+                        .to_string()
+                }
             });
             for (index, apply) in for_path.iter().enumerate() {
                 if keep && index == 0 {
@@ -169,6 +204,55 @@ impl SyncEngine {
         Ok(matched.into_iter().map(|apply| apply.path).collect())
     }
 
+    /// Whether every side the decision recorded as deleted really has no file at the
+    /// conflict's revision and commit. A read error fails the cycle before anything is
+    /// recorded, so the next cycle asks again.
+    async fn decided_absences_hold(&self, apply: &ConflictApply) -> Result<bool, SyncError> {
+        if apply.svn_absent {
+            let Some(revision) = apply.svn_rev else {
+                return Ok(false);
+            };
+            if !self.svn_path_absent(&apply.path, revision).await? {
+                return Ok(false);
+            }
+        }
+        if apply.git_absent {
+            let Some(sha) = apply.git_sha.as_deref() else {
+                return Ok(false);
+            };
+            if !self.git_path_absent(sha, &apply.path)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether SVN has nothing at `path` in `revision`. A directory or special file there
+    /// is not "absent".
+    async fn svn_path_absent(&self, path: &str, revision: i64) -> Result<bool, SyncError> {
+        let svn = self
+            .svn_client
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        match svn.file_size_at_rev(path, revision).await {
+            Ok(_) => Ok(false),
+            Err(crate::errors::SvnError::CommandFailed { stderr, .. })
+                if svn_says_path_is_missing(&stderr) =>
+            {
+                Ok(true)
+            }
+            Err(error) => Err(SyncError::SvnError(error)),
+        }
+    }
+
+    /// Whether the Git tree of `sha` has no entry at `path`.
+    fn git_path_absent(&self, sha: &str, path: &str) -> Result<bool, SyncError> {
+        let git = self.git_client.lock().unwrap_or_else(|p| p.into_inner());
+        git.path_absent_at_commit(sha, path)
+            .map_err(SyncError::GitError)
+    }
+
     /// Why a file's SVN properties rule out applying a decision to it, if they do.
     async fn svn_text_properties_block_apply(
         &self,
@@ -200,12 +284,15 @@ impl SyncEngine {
     pub(super) fn conflict_overrides_for_svn_rev(
         &self,
         revision: i64,
-    ) -> Result<Vec<(String, String)>, SyncError> {
+    ) -> Result<Vec<(String, Option<String>)>, SyncError> {
         Ok(self
             .applying_conflict_decisions()?
             .into_iter()
             .filter(|apply| apply.svn_revs.contains(&revision))
-            .map(|apply| (apply.path, apply.content))
+            .map(|apply| {
+                let content = apply.decided_content().map(str::to_string);
+                (apply.path, content)
+            })
             .collect())
     }
 
@@ -223,10 +310,20 @@ impl SyncEngine {
                 if *path == apply.path {
                     info!(path = %path, sha, conflict_id = %apply.conflict_id,
                         "writing the decided content to SVN in place of this commit's");
-                    if action == "D" {
-                        *action = "M".to_string();
+                    match apply.decided_content() {
+                        Some(decided) => {
+                            if action == "D" {
+                                *action = "M".to_string();
+                            }
+                            *content = Some(decided.as_bytes().to_vec());
+                        }
+                        // Decided deleted: the writer skips a delete of a file SVN
+                        // does not have.
+                        None => {
+                            *action = "D".to_string();
+                            *content = None;
+                        }
                     }
-                    *content = Some(apply.content.clone().into_bytes());
                 }
             }
         }
@@ -238,7 +335,7 @@ impl SyncEngine {
     pub(super) fn write_conflict_overrides_to_git(
         &self,
         repo_path: &Path,
-        overrides: &[(String, String)],
+        overrides: &[(String, Option<String>)],
     ) -> Result<bool, SyncError> {
         let io =
             |error: std::io::Error| SyncError::GitError(crate::errors::GitError::IoError(error));
@@ -252,7 +349,11 @@ impl SyncEngine {
                 current.push(component);
                 let last = index + 1 == components.len();
                 match std::fs::symlink_metadata(&current) {
-                    Ok(meta) if last && meta.is_file() => {}
+                    Ok(meta) if last && meta.is_file() => {
+                        if content.is_none() {
+                            std::fs::remove_file(&current).map_err(io)?;
+                        }
+                    }
                     Ok(meta) if !last && meta.is_dir() => {}
                     Ok(_) => {
                         return Err(io(std::io::Error::other(format!(
@@ -262,6 +363,10 @@ impl SyncEngine {
                         ))));
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        // Nothing to delete below a directory that does not exist.
+                        if content.is_none() {
+                            break;
+                        }
                         if !last {
                             std::fs::create_dir(&current).map_err(io)?;
                         }
@@ -269,7 +374,9 @@ impl SyncEngine {
                     Err(error) => return Err(io(error)),
                 }
             }
-            std::fs::write(&current, content.as_bytes()).map_err(io)?;
+            if let Some(content) = content {
+                std::fs::write(&current, content.as_bytes()).map_err(io)?;
+            }
         }
         let status = std::process::Command::new("git")
             .current_dir(repo_path)
@@ -366,20 +473,33 @@ impl SyncEngine {
                 let _ = self.db.save_conflict_apply(&apply);
                 continue;
             }
-            let svn_text = self.svn_conflict_text(&apply.path, svn_head).await;
-            let git_text = self.git_conflict_text(&git_head, &apply.path);
-            let (Some(svn_text), Some(git_text)) = (svn_text, git_text) else {
+            let not_read_back = |apply: &mut ConflictApply| {
                 let detail = Some(format!(
                     "Written, but not yet read back from both sides (SVN r{svn_head}, Git {short})."
                 ));
                 if apply.detail != detail {
                     apply.detail = detail;
-                    let _ = self.db.save_conflict_apply(&apply);
+                    let _ = self.db.save_conflict_apply(apply);
                 }
-                continue;
             };
-            let svn_ok = svn_text == apply.content;
-            let git_ok = git_text == apply.content;
+            let (svn_ok, git_ok) = if apply.delete {
+                // Decided deleted: both sides must have nothing at the path.
+                let svn_absent = self.svn_path_absent(&apply.path, svn_head).await;
+                let git_absent = self.git_path_absent(&git_head, &apply.path);
+                let (Ok(svn_absent), Ok(git_absent)) = (svn_absent, git_absent) else {
+                    not_read_back(&mut apply);
+                    continue;
+                };
+                (svn_absent, git_absent)
+            } else {
+                let svn_text = self.svn_conflict_text(&apply.path, svn_head).await;
+                let git_text = self.git_conflict_text(&git_head, &apply.path);
+                let (Some(svn_text), Some(git_text)) = (svn_text, git_text) else {
+                    not_read_back(&mut apply);
+                    continue;
+                };
+                (svn_text == apply.content, git_text == apply.content)
+            };
             if svn_ok && git_ok {
                 apply.state = ConflictApplyState::Applied;
                 apply.detail = Some(format!("Read back from SVN r{svn_head} and Git {short}."));
@@ -394,7 +514,8 @@ impl SyncEngine {
                 };
                 apply.detail = Some(format!(
                     "No covered revision or commit is pending any more and {side} not hold \
-                     the decided content (SVN r{svn_head}, Git {short})."
+                     the decided {what} (SVN r{svn_head}, Git {short}).",
+                    what = if apply.delete { "deletion" } else { "content" }
                 ));
                 warn!(path = %apply.path, conflict_id = %apply.conflict_id, svn_ok, git_ok,
                     "conflict decision did not reach both sides");
@@ -403,5 +524,25 @@ impl SyncEngine {
                 warn!(%error, "could not store the outcome of a conflict decision");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::svn_says_path_is_missing;
+
+    #[test]
+    fn a_missing_path_is_read_from_the_error_code_not_from_the_path() {
+        assert!(svn_says_path_is_missing(
+            "svn: warning: W160013: Path '/trunk/x' not found\nsvn: E200009: Could not list all targets because some targets don't exist\n"
+        ));
+        assert!(svn_says_path_is_missing(
+            "svn: E160013: '/x' path not found"
+        ));
+        // A connection failure for a file named after a code is not absence.
+        assert!(!svn_says_path_is_missing(
+            "svn: E170013: Unable to connect to a repository at URL 'svn://host/E200009:.txt'\nsvn: E000111: Can't connect to host 'host': Connection refused"
+        ));
+        assert!(!svn_says_path_is_missing(""));
     }
 }

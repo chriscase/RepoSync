@@ -675,3 +675,143 @@ async fn rs73_the_decision_on_the_new_conflict_is_applied_and_the_old_one_stays_
     assert_eq!(apply_state(&fx, &second).0, ConflictApplyState::Applied);
     assert_eq!(apply_state(&fx, &first).0, ConflictApplyState::Superseded);
 }
+
+// ---------------------------------------------------------------------------
+// An edit on one side against a delete on the other
+// ---------------------------------------------------------------------------
+
+fn svn_has(fx: &Fixture, path: &str) -> bool {
+    Command::new("svn")
+        .args([
+            "info",
+            &format!("{}/{path}", fx.trunk_url),
+            "--non-interactive",
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+fn git_has(fx: &Fixture, path: &str) -> bool {
+    tracked_tree_at(&fx.bare, "refs/heads/main").contains_key(path)
+}
+
+/// One side edits `shared.txt`, the other deletes it.
+fn edit_against_delete(fx: &Fixture, git_deletes: bool) {
+    svn_update(&fx.wc);
+    // The Git commit also adds a bystander file, which must cross over whatever is decided.
+    std::fs::write(fx.developer.join("beside.txt"), "beside\n").unwrap();
+    git_cli(&fx.developer, &["add", "beside.txt"]);
+    if git_deletes {
+        svn_commit_file(&fx.wc, "shared.txt", SVN_EDIT, "SVN edits shared line");
+        git_cli(&fx.developer, &["rm", "-q", "--", "shared.txt"]);
+        git_cli(&fx.developer, &["commit", "-m", "Git deletes the file"]);
+    } else {
+        run_ok(
+            Command::new("svn").args(["rm", fx.wc.join("shared.txt").to_str().unwrap()]),
+            "svn rm",
+        );
+        run_ok(
+            Command::new("svn").args([
+                "commit",
+                "-m",
+                "SVN deletes the file",
+                fx.wc.to_str().unwrap(),
+                "--non-interactive",
+            ]),
+            "svn commit",
+        );
+        std::fs::write(fx.developer.join("shared.txt"), GIT_EDIT).unwrap();
+        git_cli(&fx.developer, &["commit", "-am", "Git edits shared line"]);
+    }
+    git_cli(&fx.developer, &["push", "origin", "main"]);
+}
+
+/// Decide a held edit-against-delete conflict and prove what both sides end up with:
+/// `expected` text, or no file at all when it is `None`.
+async fn edit_delete_applies(
+    git_deletes: bool,
+    resolution: &str,
+    content: Option<&str>,
+    expected: Option<&str>,
+) {
+    let case = format!("git_deletes={git_deletes} {resolution}");
+    let mut fx = Fixture::new().await;
+    reopen(&mut fx, true);
+    edit_against_delete(&fx, git_deletes);
+    let id = hold(&fx).await;
+    let row = fx.engine.db().get_conflict_entry(&id).unwrap();
+    assert_eq!(row.conflict_type, "edit_delete", "{case}");
+    assert!(decide(&fx, &id, resolution, content, true), "{case}");
+    let record = fx
+        .engine
+        .db()
+        .conflict_apply(REPO_ID, &id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.delete, expected.is_none(), "{case}");
+    assert_eq!(
+        (record.svn_absent, record.git_absent),
+        (!git_deletes, git_deletes),
+        "{case}"
+    );
+
+    fx.engine
+        .run_sync_cycle()
+        .await
+        .unwrap_or_else(|error| panic!("{case}: the applying cycle failed: {error:?}"));
+    for _ in 0..2 {
+        fx.engine
+            .run_sync_cycle()
+            .await
+            .unwrap_or_else(|error| panic!("{case}: a later cycle failed: {error:?}"));
+    }
+    match expected {
+        Some(text) => {
+            assert_eq!(svn_file(&fx, "shared.txt"), text.trim_end(), "{case}: SVN");
+            assert_eq!(git_file(&fx, "shared.txt"), text, "{case}: Git");
+        }
+        None => {
+            assert!(
+                !svn_has(&fx, "shared.txt"),
+                "{case}: SVN still has the file"
+            );
+            assert!(
+                !git_has(&fx, "shared.txt"),
+                "{case}: Git still has the file"
+            );
+        }
+    }
+    let (state, detail) = apply_state(&fx, &id);
+    assert_eq!(state, ConflictApplyState::Applied, "{case}: {detail:?}");
+    assert_eq!(
+        fx.engine
+            .db()
+            .count_conflicts_blocking_apply_for_repo(REPO_ID)
+            .unwrap(),
+        0,
+        "{case}"
+    );
+    // The other file in the Git commit crossed over and is on both sides.
+    assert_eq!(svn_file(&fx, "beside.txt"), "beside", "{case}");
+    assert_eq!(git_file(&fx, "beside.txt"), "beside\n", "{case}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_accepting_the_side_that_deleted_the_file_deletes_it_on_both_sides() {
+    edit_delete_applies(true, "accept_git", None, None).await;
+    edit_delete_applies(false, "accept_svn", None, None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_accepting_the_side_that_edited_the_file_restores_it_on_the_other() {
+    edit_delete_applies(true, "accept_svn", None, Some(SVN_EDIT)).await;
+    edit_delete_applies(false, "accept_git", None, Some(GIT_EDIT)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_a_manual_edit_decides_an_edit_against_a_delete() {
+    edit_delete_applies(true, "custom", Some(CUSTOM), Some(CUSTOM)).await;
+    edit_delete_applies(false, "custom", Some(CUSTOM), Some(CUSTOM)).await;
+}

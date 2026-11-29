@@ -1189,17 +1189,39 @@ impl Database {
         })?;
         // The engine excludes the path from a patch by pattern; a path with pattern
         // characters cannot be excluded exactly, so it stays a record only.
-        if entry.conflict_type != "content" || entry.file_path.contains(['*', '?', '[', '\\']) {
+        if entry.file_path.contains(['*', '?', '[', '\\']) {
             return None;
         }
-        let svn_content = entry.svn_content.clone()?;
-        let git_content = entry.git_content.clone()?;
+        // A content conflict needs both texts. An edit against a delete has exactly one:
+        // the side without text deleted the file, which the engine proves again before it
+        // writes anything.
+        let (svn_absent, git_absent) = match entry.conflict_type.as_str() {
+            "content" => (false, false),
+            "edit_delete" => (entry.svn_content.is_none(), entry.git_content.is_none()),
+            _ => return None,
+        };
+        if svn_absent == git_absent && entry.conflict_type != "content" {
+            return None;
+        }
+        let svn_content = match (svn_absent, &entry.svn_content) {
+            (true, _) => None,
+            (false, text) => Some(text.clone()?),
+        };
+        let git_content = match (git_absent, &entry.git_content) {
+            (true, _) => None,
+            (false, text) => Some(text.clone()?),
+        };
+        // Accepting the side that deleted the file decides that it stays deleted.
         let chosen = match resolution {
             "accept_svn" => svn_content.clone(),
             "accept_git" => git_content.clone(),
-            "custom" => content?.to_string(),
+            "custom" => Some(content?.to_string()),
             _ => return None,
         };
+        let delete = chosen.is_none();
+        let chosen = chosen.unwrap_or_default();
+        let svn_content = svn_content.unwrap_or_default();
+        let git_content = git_content.unwrap_or_default();
         // The engine verifies by reading text back with the same limits as conflict
         // evidence; content it could never read back stays a record only.
         if chosen.len() > crate::sync_engine::CONFLICT_EVIDENCE_MAX_BYTES || chosen.contains('\0') {
@@ -1211,10 +1233,13 @@ impl Database {
             path: entry.file_path.clone(),
             resolution: resolution.to_string(),
             content: chosen,
+            delete,
             svn_rev: entry.svn_rev,
             git_sha: entry.git_sha.clone(),
             svn_content,
             git_content,
+            svn_absent,
+            git_absent,
             state: super::conflict_apply::ConflictApplyState::Requested,
             svn_revs: Vec::new(),
             git_shas: Vec::new(),

@@ -7,7 +7,7 @@ import { api, ApiError, type Conflict, type Repository } from '../api';
 import DiffViewer from '../components/DiffViewer';
 import Dialog from '../components/Dialog';
 import { useText } from '../layouts/vocabulary';
-import { decisionRequest, isDecided, type ConflictChoice } from './conflictDecision';
+import { decisionRequest, isDecided, type ConflictChoice, deletionNote } from './conflictDecision';
 
 export type { ConflictChoice };
 
@@ -516,6 +516,9 @@ export function DecisionConfirmation({ isOpen, conflict, choice, repoName, busy,
             ? 'The edited text is stored with the decision exactly as written, and is what RepoSync writes to both sides.'
             : 'The edited text is stored with the decision exactly as written. At this version RepoSync does not apply it.'}
         </p>
+      )}
+      {deletionNote(conflict, choice) && (
+        <p className="text-sm text-amber-200 mb-4">{deletionNote(conflict, choice)}</p>
       )}
       {stale && <p className="text-sm text-amber-200 mb-4">{STALE_REASON}</p>}
       <div className="flex justify-end space-x-3">

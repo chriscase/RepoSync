@@ -1178,6 +1178,16 @@ impl GitClient {
         Ok(Some(size))
     }
 
+    /// Whether a commit's tree has no entry of any kind at `file_path`.
+    pub fn path_absent_at_commit(&self, sha: &str, file_path: &str) -> Result<bool, GitError> {
+        let commit = self.repo.find_commit(Oid::from_str(sha)?)?;
+        match commit.tree()?.get_path(std::path::Path::new(file_path)) {
+            Ok(_) => Ok(false),
+            Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(true),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Get the content of a file at a specific commit.
     ///
     /// Returns `None` if the file does not exist in that commit's tree.
@@ -1282,6 +1292,32 @@ mod tests {
             .unwrap();
         assert!(!oid.is_zero());
         assert_eq!(client.get_head_sha().unwrap(), oid.to_string());
+    }
+
+    /// #73: "absent" must mean the tree has nothing there. A commit that cannot be read
+    /// is an error, never proof of absence.
+    #[test]
+    fn path_absent_at_commit_tells_a_missing_path_from_an_unreadable_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        Repository::init(dir.path()).unwrap();
+        let client = GitClient::new(dir.path()).unwrap();
+        std::fs::create_dir_all(dir.path().join("dir")).unwrap();
+        std::fs::write(dir.path().join("dir/kept.txt"), "kept").unwrap();
+        let sha = client
+            .commit("init", "T", "t@t.com", "T", "t@t.com")
+            .unwrap()
+            .to_string();
+        assert!(!client.path_absent_at_commit(&sha, "dir/kept.txt").unwrap());
+        // A directory at the path is something, not nothing.
+        assert!(!client.path_absent_at_commit(&sha, "dir").unwrap());
+        assert!(client.path_absent_at_commit(&sha, "dir/gone.txt").unwrap());
+        assert!(client.path_absent_at_commit(&sha, "gone/gone.txt").unwrap());
+        assert!(client
+            .path_absent_at_commit(&"0".repeat(40), "dir/kept.txt")
+            .is_err());
+        assert!(client
+            .path_absent_at_commit("not a sha", "dir/kept.txt")
+            .is_err());
     }
 
     #[test]

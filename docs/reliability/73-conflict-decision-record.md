@@ -67,9 +67,11 @@ A decision is handed to the engine only when all of these hold. Otherwise it sta
 record, and the reply says `"apply_requested": false`.
 
 - The conflict belongs to a paired repository (not Personal mode).
-- It is a content conflict: both sides changed the same file.
-- RepoSync holds the text of both sides. Binary files, files over 1 MiB, files that are
-  not valid UTF-8, LFS pointers and SVN special files have no stored text.
+- It is a content conflict (both sides changed the same file) or an edit against a delete
+  (one side changed the file, the other deleted it).
+- RepoSync holds the text of every side that still has the file: both sides for a content
+  conflict, exactly one for an edit against a delete. Binary files, files over 1 MiB,
+  files that are not valid UTF-8, LFS pointers and SVN special files have no stored text.
 - The path has none of the characters `*`, `?`, `[` or `\`.
 - The content to write is at most 1 MiB and has no NUL byte.
 
@@ -111,10 +113,33 @@ closed as `unverified`: RepoSync finished its part and could not read the result
 
 A `failed` can be wrong when something outside RepoSync rewrites the file on the way in:
 Git attributes that normalise line endings, or the LFS threshold turning the file into a
-pointer. Check the two files before acting on it.
+pointer, or SVN auto-props that set `svn:eol-style` or `svn:keywords` on a file a decision
+puts back into SVN. Check the two files before acting on it.
 
 Both original histories are kept. The SVN revision and the Git commit that conflicted stay
 in their repositories; the decision adds a commit on the side that needed one.
+
+### An edit against a delete
+
+Accepting the side that deleted the file is a decision to delete it: the request stores
+no content, and the engine removes the file from the side that still has it. Accepting
+the side that kept the file, or a manual edit, puts that content on both sides, which
+brings the file back where it was deleted. The page says which of these a choice means
+before it is recorded.
+
+A stored conflict has no text for a deleted file, and also none for a file that is binary
+or too large. So before a cycle is allowed to run, the engine reads the side recorded as
+deleted at the conflict's own revision or commit and requires the path to be missing
+there. If it is present, the request is closed as `superseded` and nothing is written. If
+that read fails, the cycle fails before anything is written and the next cycle asks again.
+
+A delete decision is verified the same way as content: `applied` needs the path missing
+on both sides, and `failed` says which side still has it.
+
+Rolling back to a version from before this step while a delete decision is `applying` is
+not safe: the older version does not know the request means "delete" and would write an
+empty file to the remaining side. Let open requests finish, or turn the setting off and
+wait for `applied`, before rolling back.
 
 ### When the conflict changed
 
@@ -156,7 +181,16 @@ first cycle after the service starts again. `reposync personal conflicts resolve
 
 ### Not handled
 
-- Edit against delete, renames, property and binary conflicts: never handed to the engine.
+- Property and binary conflicts: never handed to the engine.
+- Renames as such. A rename away from a file the other side edited is held as an edit
+  against a delete, and can be decided as one: the old path is deleted or restored as
+  decided and the new path crosses over as usual. The page says "deleted" although the
+  file was renamed, and the other side's edit is not carried into the new path.
+- A file one side edited and then deleted in separate pending revisions. The page offers
+  the decision, the engine closes it as `superseded` with that reason, and nothing is
+  written. Settle the file by hand in both repositories.
+- An edit against a delete where the remaining file has no stored text (binary, too
+  large), or where both sides ended up without the file.
 - Auto-merge. It does not merge anything today; every same-file change is held.
 - A conflict detected for a path with an open request, where a different conflict on
   another path is undecided, waits until every held conflict has a matching decision.
