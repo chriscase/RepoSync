@@ -1063,3 +1063,105 @@ async fn rs73_an_edit_then_a_delete_on_one_side_is_closed_with_its_own_reason() 
         "the Git branch moved"
     );
 }
+
+/// Both sides replace the file with `svn` and `git`, for which no text is stored. With
+/// applying on, the decision is still only a record: no request exists, nothing is written,
+/// and the conflict is held again.
+async fn stays_a_record(svn: &str, git: &[u8]) {
+    let mut fx = Fixture::new().await;
+    reopen(&mut fx, true);
+    svn_update(&fx.wc);
+    svn_commit_file(&fx.wc, "shared.txt", svn, "SVN replaces the file");
+    std::fs::write(fx.developer.join("shared.txt"), git).unwrap();
+    git_cli(&fx.developer, &["commit", "-am", "Git replaces the file"]);
+    git_cli(&fx.developer, &["push", "origin", "main"]);
+
+    let id = hold(&fx).await;
+    let row = fx.engine.db().get_conflict_entry(&id).unwrap();
+    assert!(
+        row.svn_content.is_none() || row.git_content.is_none(),
+        "a side without stored text is what makes this a record only"
+    );
+    let svn_before = svn_youngest(&fx.svn_root);
+    let git_before = git_output(&fx.bare, &["rev-parse", "refs/heads/main"]);
+    assert!(
+        !decide(&fx, &id, "accept_git", None, true),
+        "the decision must not be handed to the engine"
+    );
+    assert!(fx
+        .engine
+        .db()
+        .conflict_apply(REPO_ID, &id)
+        .unwrap()
+        .is_none());
+    let again = hold(&fx).await;
+    assert_ne!(again, id, "the conflict is recorded again as a new row");
+    assert_eq!(svn_youngest(&fx.svn_root), svn_before);
+    assert_eq!(
+        git_output(&fx.bare, &["rev-parse", "refs/heads/main"]),
+        git_before,
+        "the Git branch moved"
+    );
+    assert_eq!(
+        tracked_tree_at(&fx.bare, "refs/heads/main")["shared.txt"],
+        git
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_a_decision_on_a_binary_file_stays_a_record() {
+    stays_a_record("\0SVN binary\0\n", b"\0Git binary\0\n").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_a_decision_on_a_file_that_is_binary_on_one_side_stays_a_record() {
+    stays_a_record(SVN_EDIT, b"\0Git binary\0\n").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_a_decision_on_a_file_over_the_stored_text_limit_stays_a_record() {
+    let big = "line of text\n".repeat(90_000);
+    assert!(big.len() > reposync_core::sync_engine::CONFLICT_EVIDENCE_MAX_BYTES);
+    stays_a_record(SVN_EDIT, big.as_bytes()).await;
+}
+
+/// SVN deletes the file and adds it again in a second pending revision while Git edits it.
+/// One decision cannot cover a delete and an edit of the same path: the request is closed,
+/// nothing is written, and the conflict stays held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_a_delete_then_a_re_add_on_one_side_is_closed_and_nothing_is_written() {
+    let mut fx = Fixture::new().await;
+    reopen(&mut fx, true);
+    svn_update(&fx.wc);
+    svn_rm(&fx, "shared.txt", "SVN deletes the file");
+    svn_commit_file(&fx.wc, "shared.txt", SVN_EDIT, "SVN adds the file again");
+    std::fs::write(fx.developer.join("shared.txt"), GIT_EDIT).unwrap();
+    git_cli(&fx.developer, &["commit", "-am", "Git edits shared line"]);
+    git_cli(&fx.developer, &["push", "origin", "main"]);
+    let svn_before = svn_youngest(&fx.svn_root);
+    let git_before = git_output(&fx.bare, &["rev-parse", "refs/heads/main"]);
+
+    let id = hold(&fx).await;
+    // The stored row shows the latest texts, so the page offers the decision.
+    let row = fx.engine.db().get_conflict_entry(&id).unwrap();
+    assert_eq!(row.conflict_type, "content");
+    assert!(decide(&fx, &id, "accept_git", None, true));
+    match fx.engine.run_sync_cycle().await {
+        Err(SyncError::UnresolvableConflict { file_path, .. }) => {
+            assert_eq!(file_path, "shared.txt")
+        }
+        other => panic!("expected the conflict to be held again, got {other:?}"),
+    }
+    let (state, detail) = apply_state(&fx, &id);
+    assert_eq!(state, ConflictApplyState::Superseded, "{detail:?}");
+    let detail = detail.unwrap_or_default();
+    assert!(detail.contains("deleted it and added it again"), "{detail}");
+    assert!(detail.contains("nothing was written"), "{detail}");
+    assert_eq!(svn_cat(&fx.trunk_url, "shared.txt", svn_before), SVN_EDIT);
+    assert_eq!(svn_youngest(&fx.svn_root), svn_before);
+    assert_eq!(
+        git_output(&fx.bare, &["rev-parse", "refs/heads/main"]),
+        git_before,
+        "the Git branch moved"
+    );
+}
