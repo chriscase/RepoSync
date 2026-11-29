@@ -19,6 +19,19 @@ fn touches(file: &ChangedFile, path: &str) -> bool {
     file.path == path || file.rename_from.as_deref() == Some(path)
 }
 
+/// SVN's own "nothing at that path" codes, read from the start of an error line so that a
+/// path or URL that happens to contain a code is not taken for one.
+fn svn_says_path_is_missing(stderr: &str) -> bool {
+    stderr.lines().any(|line| {
+        let line = line.trim_start();
+        let line = line.strip_prefix("svn: ").unwrap_or(line);
+        let line = line.strip_prefix("warning: ").unwrap_or(line);
+        ["E160013:", "E200009:", "W160013:", "E195012:"]
+            .iter()
+            .any(|code| line.starts_with(code))
+    })
+}
+
 impl SyncEngine {
     /// The pair whose waiting decisions this engine may start applying, when the service
     /// allows it.
@@ -123,10 +136,22 @@ impl SyncEngine {
                 None
             };
             let keep = same && unsupported.is_none();
+            // One side both edited and deleted the file in separate pending changes: the
+            // path is held as two kinds of conflict, and one decision cannot cover both.
+            let mixed = entries
+                .iter()
+                .any(|entry| entry.conflict_type != entries[0].conflict_type);
             let close_detail = unsupported.clone().unwrap_or_else(|| {
-                "The conflict changed before this decision could be applied. Nothing was \
-                 written for it; decide the new conflict."
-                    .to_string()
+                if mixed {
+                    "One side changed this file and then deleted it in separate changes. \
+                     RepoSync cannot apply a decision to that; nothing was written. Settle \
+                     the file by hand in both repositories."
+                        .to_string()
+                } else {
+                    "The conflict changed before this decision could be applied. Nothing was \
+                     written for it; decide the new conflict."
+                        .to_string()
+                }
             });
             for (index, apply) in for_path.iter().enumerate() {
                 if keep && index == 0 {
@@ -213,9 +238,7 @@ impl SyncEngine {
         match svn.file_size_at_rev(path, revision).await {
             Ok(_) => Ok(false),
             Err(crate::errors::SvnError::CommandFailed { stderr, .. })
-                if ["E160013", "E200009", "W160013", "E195012"]
-                    .iter()
-                    .any(|code| stderr.contains(code)) =>
+                if svn_says_path_is_missing(&stderr) =>
             {
                 Ok(true)
             }
@@ -501,5 +524,25 @@ impl SyncEngine {
                 warn!(%error, "could not store the outcome of a conflict decision");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::svn_says_path_is_missing;
+
+    #[test]
+    fn a_missing_path_is_read_from_the_error_code_not_from_the_path() {
+        assert!(svn_says_path_is_missing(
+            "svn: warning: W160013: Path '/trunk/x' not found\nsvn: E200009: Could not list all targets because some targets don't exist\n"
+        ));
+        assert!(svn_says_path_is_missing(
+            "svn: E160013: '/x' path not found"
+        ));
+        // A connection failure for a file named after a code is not absence.
+        assert!(!svn_says_path_is_missing(
+            "svn: E170013: Unable to connect to a repository at URL 'svn://host/E200009:.txt'\nsvn: E000111: Can't connect to host 'host': Connection refused"
+        ));
+        assert!(!svn_says_path_is_missing(""));
     }
 }

@@ -113,7 +113,8 @@ closed as `unverified`: RepoSync finished its part and could not read the result
 
 A `failed` can be wrong when something outside RepoSync rewrites the file on the way in:
 Git attributes that normalise line endings, or the LFS threshold turning the file into a
-pointer. Check the two files before acting on it.
+pointer, or SVN auto-props that set `svn:eol-style` or `svn:keywords` on a file a decision
+puts back into SVN. Check the two files before acting on it.
 
 Both original histories are kept. The SVN revision and the Git commit that conflicted stay
 in their repositories; the decision adds a commit on the side that needed one.
@@ -180,7 +181,14 @@ first cycle after the service starts again. `reposync personal conflicts resolve
 
 ### Not handled
 
-- Renames, property and binary conflicts: never handed to the engine.
+- Property and binary conflicts: never handed to the engine.
+- Renames as such. A rename away from a file the other side edited is held as an edit
+  against a delete, and can be decided as one: the old path is deleted or restored as
+  decided and the new path crosses over as usual. The page says "deleted" although the
+  file was renamed, and the other side's edit is not carried into the new path.
+- A file one side edited and then deleted in separate pending revisions. The page offers
+  the decision, the engine closes it as `superseded` with that reason, and nothing is
+  written. Settle the file by hand in both repositories.
 - An edit against a delete where the remaining file has no stored text (binary, too
   large), or where both sides ended up without the file.
 - Auto-merge. It does not merge anything today; every same-file change is held.

@@ -700,6 +700,9 @@ fn git_has(fx: &Fixture, path: &str) -> bool {
 /// One side edits `shared.txt`, the other deletes it.
 fn edit_against_delete(fx: &Fixture, git_deletes: bool) {
     svn_update(&fx.wc);
+    // The Git commit also adds a bystander file, which must cross over whatever is decided.
+    std::fs::write(fx.developer.join("beside.txt"), "beside\n").unwrap();
+    git_cli(&fx.developer, &["add", "beside.txt"]);
     if git_deletes {
         svn_commit_file(&fx.wc, "shared.txt", SVN_EDIT, "SVN edits shared line");
         git_cli(&fx.developer, &["rm", "-q", "--", "shared.txt"]);
@@ -790,11 +793,9 @@ async fn edit_delete_applies(
         0,
         "{case}"
     );
-    // The untouched file is still there on both sides.
-    assert!(
-        svn_has(&fx, "README.md") == git_has(&fx, "README.md"),
-        "{case}"
-    );
+    // The other file in the Git commit crossed over and is on both sides.
+    assert_eq!(svn_file(&fx, "beside.txt"), "beside", "{case}");
+    assert_eq!(git_file(&fx, "beside.txt"), "beside\n", "{case}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
