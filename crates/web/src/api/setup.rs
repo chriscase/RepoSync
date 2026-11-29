@@ -666,6 +666,12 @@ fn unapplied_settings_warning(
 /// allowed: the pair is then stored without one, as before. The address is
 /// never echoed, since it could carry a credential.
 fn git_api_url_problem(value: &str) -> Option<&'static str> {
+    git_api_address_problem(value, false)
+}
+
+/// The same check for the pair endpoints, which also take a `file://`
+/// address: the engine uses it as a local Git base.
+pub(crate) fn git_api_address_problem(value: &str, allow_file: bool) -> Option<&'static str> {
     if value.is_empty() {
         return None;
     }
@@ -675,8 +681,13 @@ fn git_api_url_problem(value: &str) -> Option<&'static str> {
     let Ok(url) = reqwest::Url::parse(value) else {
         return Some("is not a valid URL");
     };
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        return Some("must be an http or https address");
+    let local = allow_file && url.scheme() == "file";
+    if !local && (!matches!(url.scheme(), "http" | "https") || url.host_str().is_none()) {
+        return Some(if allow_file {
+            "must be an http, https or file address"
+        } else {
+            "must be an http or https address"
+        });
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Some("must not contain a user name or password");
@@ -717,17 +728,12 @@ async fn apply_config(
     // An address left empty is stored as before (the pair page reports it);
     // one that is given must be usable.
     if !body.svn_url.is_empty() {
-        if let Err(error) = reposync_core::svn::operand::configured_branch_url(
+        if let Some(problem) = reposync_core::models::svn_branch_address_problem(
             &body.svn_url,
             body.svn_trunk_path.as_deref().unwrap_or_default(),
         ) {
-            let detail = match &error {
-                reposync_core::errors::SvnError::WorkingCopyError { detail, .. } => detail.clone(),
-                other => other.to_string(),
-            };
             return Err(AppError::BadRequest(format!(
-                "SVN URL or trunk path is not usable: {}",
-                reposync_core::errors::redact_vcs_error_detail(&detail)
+                "SVN URL or trunk path is not usable: {problem}"
             )));
         }
     }

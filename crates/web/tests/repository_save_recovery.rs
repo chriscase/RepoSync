@@ -657,6 +657,146 @@ async fn pair_git_branch_must_be_a_branch_git_accepts() {
     server.abort();
 }
 
+/// Sync builds its SVN branch URL from the pair's address and branch, and its
+/// Git base from the API address. Values it could not use are refused when the
+/// pair is created or edited, nothing is stored, and the address is not echoed.
+#[tokio::test]
+async fn pair_addresses_must_be_usable() {
+    let (addr, state, server, _tmp) = save_fixture(&[]).await;
+    let client = authed_client();
+    let bad: &[(&str, &str, &str)] = &[
+        ("svn_url", "svn.example.test/repo", "svn_url"),
+        ("svn_url", "ftp://svn.example.test/repo", "svn_url"),
+        (
+            "svn_url",
+            "https://u:hunter2@svn.example.test/repo",
+            "svn_url",
+        ),
+        ("svn_url", "https://svn.example.test/a/../b", "svn_url"),
+        ("svn_branch", "trunk/../other", "svn_branch"),
+        ("svn_branch", "a//b", "svn_branch"),
+        ("git_api_url", "git.example.test/api", "git_api_url"),
+        ("git_api_url", "ssh://git.example.test/api", "git_api_url"),
+        (
+            "git_api_url",
+            "https://u:hunter2@git.example.test/api",
+            "git_api_url",
+        ),
+        (
+            "git_api_url",
+            "https://git.example.test/api?token=hunter2",
+            "git_api_url",
+        ),
+        (
+            "git_api_url",
+            " https://git.example.test/api",
+            "git_api_url",
+        ),
+    ];
+    for (field, value, names) in bad {
+        let mut body = create_body(&uuid::Uuid::new_v4().to_string());
+        body[*field] = serde_json::json!(value);
+        let response = client
+            .post(format!("http://{addr}/api/repos"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400, "{field} {value:?}");
+        let text = response.text().await.unwrap();
+        assert!(text.contains(names), "{field} {value:?}: {text}");
+        assert!(!text.contains("hunter2"), "{text}");
+    }
+    assert!(state.db.list_repositories().unwrap().is_empty());
+
+    // Forms the engine accepts are accepted, a local Git base included.
+    let mut body = create_body(&uuid::Uuid::new_v4().to_string());
+    body["svn_url"] = serde_json::json!("svn+ssh://deploy@svn.example.test/repo/");
+    body["svn_branch"] = serde_json::json!("/branches/release 2");
+    body["git_api_url"] = serde_json::json!("file:///srv/git");
+    let created = create(&client, addr, &body).await;
+    let id = created["id"].as_str().unwrap();
+    let endpoint = format!("http://{addr}/api/repos/{id}");
+    assert_eq!(
+        state
+            .db
+            .get_repository(id)
+            .unwrap()
+            .unwrap()
+            .sync_configuration_problem(),
+        None
+    );
+
+    for (field, value, _) in bad {
+        let mut edit = serde_json::json!({"save_request_id":uuid::Uuid::new_v4().to_string(),
+            "expected_updated_at":created["updated_at"]});
+        edit[*field] = serde_json::json!(value);
+        let response = client.put(&endpoint).json(&edit).send().await.unwrap();
+        assert_eq!(response.status(), 400, "{field} {value:?}");
+        let text = response.text().await.unwrap();
+        assert!(!text.contains("hunter2"), "{text}");
+    }
+    let stored = state.db.get_repository(id).unwrap().unwrap();
+    assert_eq!(stored.svn_url, "svn+ssh://deploy@svn.example.test/repo/");
+    assert_eq!(stored.svn_branch, "/branches/release 2");
+    assert_eq!(stored.git_api_url, "file:///srv/git");
+
+    let edit = serde_json::json!({"save_request_id":uuid::Uuid::new_v4().to_string(),
+        "expected_updated_at":created["updated_at"],
+        "svn_url":"https://svn.example.test/repo","svn_branch":"trunk",
+        "git_api_url":"http://10.0.0.5:3000/api/v1/"});
+    let response = client.put(&endpoint).json(&edit).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let edited: serde_json::Value = response.json().await.unwrap();
+
+    // A pair stored before this check with addresses sync refuses can still
+    // have its other settings saved, with or without the stored values in the
+    // request (the edit form always sends them). Changing one to another
+    // unusable value is still refused.
+    let mut legacy = state.db.get_repository(id).unwrap().unwrap();
+    legacy.svn_url = "svn.example.test/repo".into();
+    legacy.svn_branch = "a//b".into();
+    legacy.git_api_url = "git.example.test/api".into();
+    legacy.updated_at = edited["updated_at"].as_str().unwrap().into();
+    state.db.update_repository(&legacy).unwrap();
+    let mut expected = edited["updated_at"].clone();
+    for edit in [
+        serde_json::json!({"name":"Renamed"}),
+        serde_json::json!({"name":"Renamed again","svn_url":"svn.example.test/repo",
+            "svn_branch":"a//b","git_api_url":"git.example.test/api"}),
+    ] {
+        let mut edit = edit;
+        edit["save_request_id"] = serde_json::json!(uuid::Uuid::new_v4().to_string());
+        edit["expected_updated_at"] = expected.clone();
+        let response = client.put(&endpoint).json(&edit).send().await.unwrap();
+        assert_eq!(response.status(), 200, "{edit}");
+        let saved: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(saved["name"], edit["name"]);
+        assert_eq!(saved["svn_url"], "svn.example.test/repo");
+        expected = saved["updated_at"].clone();
+    }
+    // Fixing only the branch leaves the address unusable, so it is refused;
+    // fixing both saves.
+    for (edit, status) in [
+        (serde_json::json!({"svn_branch":"trunk"}), 400),
+        (
+            serde_json::json!({"git_api_url":"git.example.test/other"}),
+            400,
+        ),
+        (
+            serde_json::json!({"svn_branch":"trunk","svn_url":"https://svn.example.test/repo"}),
+            200,
+        ),
+    ] {
+        let mut edit = edit;
+        edit["save_request_id"] = serde_json::json!(uuid::Uuid::new_v4().to_string());
+        edit["expected_updated_at"] = expected.clone();
+        let response = client.put(&endpoint).json(&edit).send().await.unwrap();
+        assert_eq!(response.status(), status, "{edit}");
+    }
+    server.abort();
+}
+
 /// The LFS threshold must be 0 (disabled) up to the bound, so its byte value
 /// cannot overflow. A pair stored before the bound can still have its other
 /// settings saved.
