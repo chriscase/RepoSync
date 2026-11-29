@@ -73,8 +73,8 @@ record, and the reply says `"apply_requested": false`.
 - The path has none of the characters `*`, `?`, `[` or `\`.
 - The content to write is at most 1 MiB and has no NUL byte.
 
-If the file's SVN properties cannot be read, the conflict is held for that cycle and the
-request is looked at again on the next one.
+If the file's SVN properties cannot be read, the cycle fails before anything is written or
+recorded, and the next cycle asks again.
 
 A file with the SVN property `svn:keywords` or `svn:eol-style` passes these checks but is
 refused when the engine picks the request up: SVN returns such a file differently from how
@@ -107,7 +107,7 @@ with that reason, nothing is written, and the conflict is held again.
 
 If a newer change to the same file is already waiting when the request would be
 verified, the heads can no longer show whether the decision arrived. The request is then
-closed as `unverified`: written, not read back.
+closed as `unverified`: RepoSync finished its part and could not read the result back.
 
 A `failed` can be wrong when something outside RepoSync rewrites the file on the way in:
 Git attributes that normalise line endings, or the LFS threshold turning the file into a

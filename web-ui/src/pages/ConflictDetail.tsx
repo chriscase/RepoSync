@@ -306,7 +306,7 @@ const APPLY_TEXT: Record<string, string> = {
   applying: 'RepoSync is writing this to SVN and Git. It is confirmed on a later sync cycle, after both are read back.',
   applied: 'Written to SVN and Git, and read back from both.',
   failed: 'RepoSync did not get this onto both SVN and Git.',
-  unverified: 'Written by RepoSync, but not verified.',
+  unverified: 'RepoSync finished its part; not verified.',
   superseded: 'Not applied.',
 };
 

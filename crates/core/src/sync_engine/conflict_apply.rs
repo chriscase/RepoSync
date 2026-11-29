@@ -102,19 +102,13 @@ impl SyncEngine {
             });
             // Keyword and line-ending properties make SVN's stored and read text differ
             // from what is written, so the result could not be verified.
+            // Not knowing is not a reason to close the decision or to record the conflict
+            // again: a read error fails the cycle here, before anything is recorded, and
+            // the next cycle asks again.
             let unsupported = if same {
-                match self
-                    .svn_text_properties_block_apply(path, svn_changes)
+                self.svn_text_properties_block_apply(path, svn_changes)
                     .await
-                {
-                    Ok(unsupported) => unsupported,
-                    Err(error) => {
-                        // Not knowing is not a reason to close the decision: hold the
-                        // conflict this cycle and look again on the next one.
-                        warn!(path, %error, "could not read SVN properties for a decided conflict");
-                        continue;
-                    }
-                }
+                    .map_err(SyncError::SvnError)?
             } else {
                 None
             };
@@ -365,8 +359,8 @@ impl SyncEngine {
             if edited_again {
                 apply.state = ConflictApplyState::Unverified;
                 apply.detail = Some(
-                    "Every covered revision and commit was handled, and the file was changed \
-                     again before both sides could be read back."
+                    "No covered revision or commit is pending any more, and the file was \
+                     changed again before both sides could be read back."
                         .to_string(),
                 );
                 let _ = self.db.save_conflict_apply(&apply);

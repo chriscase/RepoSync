@@ -56,7 +56,7 @@ describe('#73 a decision the engine was asked to write', () => {
     expect(render('applied', 'Read back from SVN r9 and Git abc.')).toContain('Written to SVN and Git, and read back from both. Read back from SVN r9 and Git abc.');
     expect(render('failed', 'SVN does not hold the decided content.')).toMatch(/<p role="alert"[^>]*>RepoSync did not get this onto both SVN and Git\. SVN does not hold the decided content\.<\/p>/);
     expect(render('superseded', 'The conflict changed.')).toMatch(/<p role="alert"[^>]*>Not applied\. The conflict changed\.<\/p>/);
-    expect(render('unverified', 'The file was changed again.')).toContain('Written by RepoSync, but not verified. The file was changed again.');
+    expect(render('unverified', 'The file was changed again.')).toContain('RepoSync finished its part; not verified. The file was changed again.');
     expect(render('something-new')).toContain('Apply state: something-new.');
     for (const state of ['requested', 'applying', 'failed', 'unverified', 'superseded', 'something-new', undefined]) {
       expect(render(state)).not.toContain('Written to SVN and Git');
