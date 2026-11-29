@@ -99,7 +99,7 @@ reposync personal start --foreground
 reposync personal conflicts list
 ```
 
-If conflicts exist, resolve them (see [Handling Conflicts](workflows.md#handling-conflicts)) and the sync should resume.
+Personal mode records no conflicts, so this list is normally empty. If the log says `held for reconcile` or `reconciliation required`, see [Changes on both sides at once](#changes-on-both-sides-at-once).
 
 **Step 6**: Verify SVN and GitHub connectivity:
 
@@ -136,21 +136,23 @@ curl -H "Authorization: token $REPOSYNC_GITHUB_TOKEN" https://api.github.com/use
    reposync personal conflicts resolve abc12345 --accept mine
    ```
 
-3. **Conflict reappears after resolution**: Resolving records your decision; RepoSync does not write the chosen version in Personal mode. If the two sides still differ, or new changes arrive to the same file on both sides, a new conflict is created. This is expected behavior. Resolve the new conflict, and coordinate with your team to avoid concurrent edits to the same file.
+3. **Resolving changed nothing**: Resolving records your decision; RepoSync does not write the chosen version in Personal mode. Make the change in the repositories yourself.
 
-**Manual resolution steps** (if automated resolution is not working):
-
-1. Stop the daemon: `reposync personal stop`
-2. Identify the conflicting file from `reposync personal conflicts list`
-3. Manually inspect the SVN and Git versions of the file
-4. Decide which version to keep and resolve via CLI
-5. Restart the daemon: `reposync personal start`
+Personal mode does not create conflict records. When SVN and GitHub both changed, it holds the pair; see [Changes on both sides at once](#changes-on-both-sides-at-once).
 
 ## GitHub Push Rejected
 
 **Symptom**: Logs show "failed to push Git commit" or "rejected" errors.
 
 **Possible causes**:
+
+### Changes on both sides at once
+
+A pull request was merged on GitHub and SVN got a new revision before the daemon's next cycle. The daemon's push of the SVN revision is refused because GitHub's branch has moved. The log shows `failed to push Git commit for SVN r<N>; held for reconcile`, and later cycles fail with `reconciliation required`. Nothing is synced in either direction while the pair is held. Neither GitHub's branch nor SVN has been changed, and no conflict is recorded. It does not matter whether the two changes touch the same file.
+
+Personal mode has no command that clears this hold. Stop the daemon. Your changes are safe where they are: the merged pull request is on GitHub and the SVN revision is in SVN. Getting the two back in step is manual work, and this guide has no tested procedure for it. Do not edit the database to skip the held revision.
+
+To make this less likely, use a short `poll_interval_secs`, and avoid merging a pull request while SVN commits are arriving.
 
 ### Force-push detection / branch protection
 

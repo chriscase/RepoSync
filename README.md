@@ -294,9 +294,11 @@ reposync personal status                         # Show sync dashboard
 reposync personal log                            # Show sync history
 reposync personal pr-log                         # Show PR sync history
 reposync personal doctor                         # Run health checks
-reposync personal conflicts list                 # List conflicts
-reposync personal conflicts resolve ID --accept git  # Resolve a conflict
+reposync personal conflicts list                 # List conflict records (Personal mode writes none)
+reposync personal conflicts resolve ID --accept git  # Record a decision; nothing is written
 ```
+
+Personal mode does not merge or record conflicts. If SVN and GitHub both change between two cycles, it holds the pair: see [Handling Conflicts](docs/personal-branch/workflows.md#handling-conflicts).
 
 ## Development
 

@@ -152,7 +152,7 @@ Behavioral options that control how files and changes are synced.
 | `sync_executable_bit` | boolean | `true` | Implemented | Sync the executable permission bit (`svn:executable` property) between SVN and Git. |
 | `max_file_size` | integer | `0` | **Implemented** | Maximum file size in bytes. Files larger than this are skipped during sync with a warning and an audit log entry. `0` = no limit (default). Example: `52428800` for 50 MB. |
 | `ignore_patterns` | array of strings | `[]` | **Implemented** | Glob patterns for files to exclude from sync. Patterns are matched against paths relative to the repository root. Example: `["*.log", "build/**", ".idea/**"]`. Matching files are skipped with a warning and audit entry. |
-| `auto_merge` | boolean | `true` | Implemented | Automatically merge conflicts when a clean 3-way merge is possible. When disabled, all conflicts require manual resolution. |
+| `auto_merge` | boolean | `true` | **Not used** | Accepted in the file and ignored. Personal mode does not merge; see [Handling Conflicts](workflows.md#handling-conflicts). |
 | `sync_externals` | boolean | `false` | Not implemented | Reserved for future SVN externals support. |
 | `sync_direct_pushes` | boolean | `false` | **Not implemented** | Reserved. Setting to `true` will cause validation to fail with an explicit error. Only merged PRs are synced from Git to SVN. |
 | `lfs_threshold` | integer | `0` | **Implemented** | Files above this byte threshold are stored via Git LFS instead of as regular blobs. `0` = LFS disabled (default). Requires `git lfs` to be installed. Example: `5242880` for 5 MB. |
