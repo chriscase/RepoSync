@@ -75,7 +75,8 @@ SHA-256 recorded in `runtime-inputs.json`), and the runtime refuses to start if
 `/src/scripts` holds anything else, apart from the enrolled old-generator
 adapter, or if a file's bytes or mode differ. A source that does not have a file
 gets none. The list is `CHECKOUT_DATA` in both scripts and the staging loop in
-`reliability-container.sh`; the prep self-test checks that the three agree.
+`reliability-container.sh`; the prep self-test checks that the two lists are
+equal and that the loop names every entry.
 
 `rs117_deployment_dry_run_and_failure_contracts` is not enrolled. Its nested
 suite seals a daemon under the temporary directory, and the deployment helper

@@ -671,6 +671,7 @@ def self_test():
             staged.chmod(0o644)
             staged.unlink()
         # The image build stages the adapter after checkout data created scripts/.
+        (root / "reliability-runtime-inputs/scripts/legacy_import_generator.rs").unlink()
         stage_old_adapter(repo / "scripts/legacy_import_generator.rs", root / "with-data")
         (root / "reliability-runtime-inputs/scripts/legacy_import_generator.rs").unlink()
         import runpy
