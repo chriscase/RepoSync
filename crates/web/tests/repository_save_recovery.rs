@@ -1067,6 +1067,31 @@ async fn manual_sync_queues_a_request_only_for_a_pair_that_can_sync() {
     assert_ne!(body["message"], "Sync triggered");
     assert!(!state.db.manual_sync_requested(id));
 
+    // The audit log says which requests were queued and why the others were not.
+    let audit: Vec<String> = state
+        .db
+        .list_audit_log_by_action("sync_trigger", 20)
+        .unwrap()
+        .into_iter()
+        .filter_map(|entry| entry.details)
+        .collect();
+    let triggered = audit
+        .iter()
+        .filter(|d| d.starts_with("Manual sync triggered"))
+        .count();
+    assert_eq!(triggered, 2, "{audit:?}");
+    for why in ["started moments ago", "paused after an error", "turned off"] {
+        assert_eq!(
+            audit
+                .iter()
+                .filter(|d| d.contains("but not queued") && d.contains(why))
+                .count(),
+            1,
+            "{why}: {audit:?}"
+        );
+    }
+    assert_eq!(audit.len(), 5, "{audit:?}");
+
     // Unusable stored settings: refused, and nothing is queued.
     let mut broken = off.clone();
     broken.enabled = true;
