@@ -1327,7 +1327,15 @@ async fn manual_sync_is_not_queued_while_a_pair_refresh_holds_the_pair() {
     for id in [parent, child] {
         let body: serde_json::Value = ask(id).await.unwrap().json().await.unwrap();
         assert_eq!(body["queued"], true, "{body}");
+        state.db.clear_manual_sync_request(id).unwrap();
     }
+
+    // A hold record that cannot be read is not taken for "no hold".
+    state.db.set_state(hold_key, "not a hold record").unwrap();
+    let body: serde_json::Value = ask(parent).await.unwrap().json().await.unwrap();
+    assert_eq!(body["queued"], false, "{body}");
+    assert_eq!(body["not_queued_reason"], "refreshing", "{body}");
+    assert!(!state.db.manual_sync_requested(parent));
     server.abort();
 }
 
