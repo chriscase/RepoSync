@@ -217,7 +217,10 @@ pub struct Scheduler {
     memory_limit_bytes: u64,
     shutdown_gate: Arc<SchedulerShutdownGate>,
     /// When each pair's last cycle was started, by the inspection that
-    /// started it. Kept in memory: after a restart every pair is due.
+    /// started it, whether or not the cycle succeeded: a failed cycle on a
+    /// slow pair is retried after the pair's interval, or at once by a
+    /// webhook or manual request. Kept in memory: after a restart every
+    /// pair is due.
     last_cycle_started: std::sync::Mutex<std::collections::HashMap<String, time::Instant>>,
     #[cfg(test)]
     reconcile_barrier: std::sync::Mutex<Option<Arc<ReconcileBarrier>>>,
@@ -247,8 +250,9 @@ enum Inspection {
 /// A pair interval no longer than the service interval is due on every
 /// timer inspection, as is a pair with no cycle started since the daemon
 /// came up. Timer inspections are a whole number of service intervals
-/// apart, give or take scheduling jitter, so a short slack keeps a pair
-/// from slipping a whole extra inspection.
+/// apart, give or take the work done before each one, so the pair's
+/// interval is rounded to the nearest inspection: half a service interval
+/// of slack keeps a pair from slipping a whole extra inspection.
 fn own_interval_wait(
     pair_interval_secs: i64,
     service_interval: Duration,
@@ -260,7 +264,7 @@ fn own_interval_wait(
         return None;
     }
     let elapsed = now.checked_duration_since(last_started?)?;
-    let slack = Duration::from_secs(2).min(service_interval / 2);
+    let slack = service_interval / 2;
     let remaining = own.checked_sub(elapsed + slack)?;
     (!remaining.is_zero()).then_some(remaining)
 }
@@ -999,12 +1003,14 @@ impl Scheduler {
                         repo_name = %repo.name,
                         wait_secs = wait.as_secs(),
                         interval_secs,
-                        "repo not due for sync yet: its own poll interval has not passed"
+                        "repo is waiting out its own poll interval"
                     );
                     continue;
                 }
             }
-            if let Some(ref last_sync) = repo.last_sync_at {
+            // A stored last sync time the scheduler can read also holds a
+            // pair back on the timer. A webhook or manual wake does not wait.
+            if let (Inspection::Timer, Some(last_sync)) = (inspection, repo.last_sync_at.as_ref()) {
                 if let Ok(last) = chrono::DateTime::parse_from_rfc3339(last_sync) {
                     let elapsed = now.signed_duration_since(last);
                     if elapsed.num_seconds() < interval_secs && !manual_request {

@@ -5,7 +5,7 @@ use super::allowed_paths_tests::{capture, due_scheduler, logged, spawned, stored
 use super::*;
 
 const STARTED: &str = "starting per-repo sync cycle";
-const WAITING: &str = "its own poll interval has not passed";
+const WAITING: &str = "repo is waiting out its own poll interval";
 
 /// A pair whose own interval is far longer than the service interval and
 /// whose stored `last_sync_at` never holds it back, as in production.
@@ -46,14 +46,18 @@ fn a_pair_waits_only_for_an_interval_longer_than_the_service_interval() {
     // A longer interval waits until it has passed.
     assert_eq!(
         own_interval_wait(300, service, ago(120), now),
-        Some(Duration::from_secs(178))
+        Some(Duration::from_secs(150))
     );
     assert_eq!(own_interval_wait(300, service, ago(300), now), None);
     assert_eq!(own_interval_wait(300, service, ago(900), now), None);
     // The inspection that lands a moment early still counts, so the pair
     // does not slip a whole extra service interval.
-    assert_eq!(own_interval_wait(300, service, ago(299), now), None);
-    assert!(own_interval_wait(300, service, ago(297), now).is_some());
+    assert_eq!(own_interval_wait(300, service, ago(295), now), None);
+    assert_eq!(own_interval_wait(300, service, ago(271), now), None);
+    assert!(own_interval_wait(300, service, ago(240), now).is_some());
+    // The interval is rounded to the nearest inspection, never to none.
+    assert!(own_interval_wait(80, service, ago(1), now).is_some());
+    assert_eq!(own_interval_wait(80, service, ago(60), now), None);
     // A last start in the future (clock oddity) never locks the pair out.
     let later = Some(now + Duration::from_secs(50));
     assert_eq!(own_interval_wait(300, service, later, now), None);
@@ -150,4 +154,19 @@ async fn a_removed_pair_is_forgotten() {
     let started = scheduler.last_cycle_started.lock().unwrap();
     assert!(started.contains_key(id));
     assert!(!started.contains_key("no-such-pair"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_webhook_wake_does_not_wait_for_a_readable_last_sync_time() {
+    let id = "own-interval-last-sync";
+    let (_tmp, scheduler) = slow_pair(id);
+    let mut repo = stored(&scheduler, id);
+    repo.last_sync_at = Some(Utc::now().to_rfc3339());
+    scheduler.db.update_repository(&repo).unwrap();
+
+    let log = inspect(&scheduler, Inspection::Timer).await;
+    assert!(logged(&log, "repo not due for sync yet", id), "{log}");
+    assert!(!logged(&log, STARTED, id), "{log}");
+    let log = inspect(&scheduler, Inspection::Immediate).await;
+    assert!(logged(&log, STARTED, id), "{log}");
 }
