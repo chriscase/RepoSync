@@ -61,6 +61,15 @@ fn held_and_legacy_conflict_resolution_content_and_defer_preserve_every_field() 
             .is_err());
         assert!(f.db.store_resolved_content(&id, "merged").is_err());
         assert!(f.db.defer_conflict(&id).is_err());
+        // #73: the web resolve and defer path is held out the same way.
+        assert!(f
+            .db
+            .record_conflict_decision(&id, "resolved", "custom", "admin", Some("merged"), None)
+            .is_err());
+        assert!(f
+            .db
+            .record_conflict_decision(&id, "deferred", "deferred", "admin", None, None)
+            .is_err());
         assert!(ConflictResolver::accept_merged(&id, "merged", "admin", &f.db).is_err());
         let after = f.db.get_conflict_entry(&id).unwrap();
         assert_eq!(after.status, before.status);

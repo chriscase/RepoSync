@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { RecordedResolution } from './ConflictDetail';
-import { decisionRequest } from './conflictDecision';
+import { decisionRequest, isDecided } from './conflictDecision';
 import { api } from '../api';
 
 afterEach(() => { vi.unstubAllGlobals(); });
@@ -31,6 +31,11 @@ describe('#73 the decision request', () => {
 });
 
 describe('#73 a resolved conflict', () => {
+  it('treats resolved and dismissed as decided, and every other status as open', () => {
+    expect(['resolved', 'dismissed'].map(isDecided)).toEqual([true, true]);
+    expect(['detected', 'deferred', 'queued', 'resolving', ''].map(isDecided)).toEqual([false, false, false, false, false]);
+  });
+
   it('says the record changed neither repository, and shows the stored text when there is one', () => {
     const none = renderToStaticMarkup(createElement(RecordedResolution, { content: null }));
     expect(none).toContain('This is a record only. RepoSync did not write the resolution to SVN or Git.');

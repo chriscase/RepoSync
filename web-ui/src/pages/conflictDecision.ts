@@ -7,3 +7,8 @@ export function decisionRequest(choice: ConflictChoice, mergedContent: string, v
     ? { resolution: choice, content: mergedContent, version }
     : { resolution: choice, version };
 }
+
+/** A conflict in one of these statuses has its decision; the server refuses another. */
+export function isDecided(status: string) {
+  return status === 'resolved' || status === 'dismissed';
+}

@@ -1046,7 +1046,7 @@ impl Database {
     }
 
     /// The version of a conflict row a decision was made against: its revisions, the three
-    /// stored texts and its status. A detection that refreshes the row changes it.
+    /// stored texts, its status and its type. A detection that refreshes the row changes it.
     pub fn conflict_version(entry: &ConflictEntry) -> String {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
@@ -1065,6 +1065,7 @@ impl Database {
         field(entry.git_content.as_deref().map(str::as_bytes));
         field(entry.base_content.as_deref().map(str::as_bytes));
         field(Some(entry.status.as_bytes()));
+        field(Some(entry.conflict_type.as_bytes()));
         hex::encode(hasher.finalize())
     }
 

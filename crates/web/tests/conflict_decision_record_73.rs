@@ -370,6 +370,40 @@ async fn a_recorded_decision_is_not_overwritten_or_reopened() {
 
     let (status, _) = resolve(&client, addr, "missing", json!({"resolution":"accept_svn"})).await;
     assert_eq!(status, 404);
+
+    // A dismissed conflict has its decision too. `content` is another name for the text.
+    let other = detect(&state, 9, "git side\n");
+    assert_ne!(other, id);
+    state
+        .db
+        .conn()
+        .execute(
+            "UPDATE conflicts SET status='dismissed' WHERE id=?1",
+            [&other],
+        )
+        .unwrap();
+    let (status, reply) = resolve(
+        &client,
+        addr,
+        &other,
+        json!({"resolution":"custom","content":"late\n"}),
+    )
+    .await;
+    assert_eq!(status, 409, "{reply}");
+    assert_eq!(
+        stored(&state, &other),
+        ("dismissed".into(), None, None, None)
+    );
+    let third = detect(&state, 10, "git side\n");
+    let (status, reply) = resolve(
+        &client,
+        addr,
+        &third,
+        json!({"resolution":"custom","content":"by the other name\n"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(stored(&state, &third).3, Some("by the other name\n".into()));
     server.abort();
 }
 
