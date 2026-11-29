@@ -111,7 +111,9 @@ Two later changes, newer than that pin:
 - When the request is not queued, the reply says `"queued": false`, and
   `"not_queued_reason"` and `"message"` say why: `disabled` (sync is turned off),
   `paused` (sync is paused after an error; resume it first), `held` (an unconfirmed
-  commit or push must be reconciled first), `not_imported` (the pair has never been
+  commit or push must be reconciled first), `publishing` (a branch pair is being published
+  for this repository, as its parent or as the new pair, and has not finished or been
+  reconciled), `not_imported` (the pair has never been
   imported; run the import first), `import_unfinished` (an import is unfinished or needs
   reconciling), `not_checked` (the import state could not be read; ask again), `too_soon` (the 30-second gap) or `not_recorded` (the request could not
   be stored). The audit entry says the same.

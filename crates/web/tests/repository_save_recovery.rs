@@ -1194,6 +1194,87 @@ async fn manual_sync_is_not_queued_for_a_pair_held_for_reconciliation() {
     server.abort();
 }
 
+/// While a branch pair is being published, the scheduler skips the parent and
+/// the new pair. Sync Now says so for both and queues nothing; once the publish
+/// has ended, the request is queued again.
+#[tokio::test]
+async fn manual_sync_is_not_queued_while_a_branch_pair_is_being_published() {
+    use reposync_core::db::late_pair_publish_operations::LatePairPublishState;
+    let (addr, state, server, _tmp) = save_fixture(&[]).await;
+    let client = authed_client();
+    let mut ids = Vec::new();
+    for name in ["Parent", "Child", "Bystander"] {
+        let mut body = create_body(&uuid::Uuid::new_v4().to_string());
+        body["name"] = serde_json::json!(name);
+        body["git_repo"] = serde_json::json!(format!("test/{}", name.to_lowercase()));
+        let created = create(&client, addr, &body).await;
+        let id = created["id"].as_str().unwrap().to_string();
+        mark_imported(&state, &id);
+        ids.push(id);
+    }
+    let (parent, child, bystander) = (&ids[0], &ids[1], &ids[2]);
+    for id in [child, bystander] {
+        state
+            .db
+            .conn()
+            .execute(
+                "UPDATE repositories SET parent_id=?1 WHERE id=?2",
+                rusqlite::params![parent, id],
+            )
+            .unwrap();
+    }
+    let ask = |id: &str| {
+        client
+            .post(format!("http://{addr}/api/repos/{id}/sync"))
+            .send()
+    };
+
+    let mut operation = state
+        .db
+        .create_late_pair_publish_operation(
+            parent,
+            "fixture",
+            "publish-request",
+            "fingerprint",
+            "feature",
+            "branches/feature",
+            &"a".repeat(40),
+            &"b".repeat(40),
+            1,
+            1,
+            "v1",
+        )
+        .unwrap();
+    operation.state = LatePairPublishState::ChildRegistered;
+    operation.child_repo_id = Some(child.clone());
+    let mut operation = state
+        .db
+        .update_late_pair_publish_operation(operation)
+        .unwrap();
+
+    for id in [parent, child] {
+        let body: serde_json::Value = ask(id).await.unwrap().json().await.unwrap();
+        assert_eq!(body["ok"], true, "{body}");
+        assert_eq!(body["queued"], false, "{body}");
+        assert_eq!(body["not_queued_reason"], "publishing", "{body}");
+        assert!(!state.db.manual_sync_requested(id));
+    }
+    // Another child of the same parent is not the pair being published.
+    let body: serde_json::Value = ask(bystander).await.unwrap().json().await.unwrap();
+    assert_eq!(body["queued"], true, "{body}");
+
+    operation.state = LatePairPublishState::Failed;
+    state
+        .db
+        .update_late_pair_publish_operation(operation)
+        .unwrap();
+    for id in [parent, child] {
+        let body: serde_json::Value = ask(id).await.unwrap().json().await.unwrap();
+        assert_eq!(body["queued"], true, "{body}");
+    }
+    server.abort();
+}
+
 /// A manual sync request is queued for the scheduler only when the pair can
 /// act on it: sync is on and its stored settings are usable.
 #[tokio::test]
