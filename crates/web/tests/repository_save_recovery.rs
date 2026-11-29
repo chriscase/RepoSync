@@ -905,6 +905,86 @@ async fn resending_the_detail_on_save_keeps_the_stored_path_rules() {
     server.abort();
 }
 
+/// The audit entry for Sync Now names the signed-in user and the pair, whether or not the
+/// request was queued.
+#[tokio::test]
+async fn manual_sync_audit_entry_names_the_user_and_the_pair() {
+    let (addr, state, server, _tmp) = save_fixture(&[]).await;
+    let created = create(
+        &authed_client(),
+        addr,
+        &create_body(&uuid::Uuid::new_v4().to_string()),
+    )
+    .await;
+    let id = created["id"].as_str().unwrap();
+
+    // From here on sessions belong to users.
+    let now = chrono::Utc::now();
+    state
+        .db
+        .insert_user(&reposync_core::models::User {
+            id: "user-id-1".into(),
+            username: "dana".into(),
+            display_name: "Dana".into(),
+            email: "dana@example.invalid".into(),
+            password_hash: "unused".into(),
+            role: "admin".into(),
+            enabled: true,
+            created_at: now.to_rfc3339(),
+            updated_at: now.to_rfc3339(),
+        })
+        .unwrap();
+    state
+        .db
+        .insert_session(&reposync_core::models::Session {
+            token: "dana-token".into(),
+            user_id: "user-id-1".into(),
+            created_at: now.to_rfc3339(),
+            expires_at: (now + chrono::Duration::hours(1)).to_rfc3339(),
+        })
+        .unwrap();
+    let dana = reqwest::Client::new();
+    let ask = || {
+        dana.post(format!("http://{addr}/api/repos/{id}/sync"))
+            .bearer_auth("dana-token")
+            .send()
+    };
+
+    // Not queued while the pair has not been imported, queued once it has.
+    let refused: serde_json::Value = ask().await.unwrap().json().await.unwrap();
+    assert_eq!(refused["queued"], false, "{refused}");
+    mark_imported(&state, id);
+    let queued: serde_json::Value = ask().await.unwrap().json().await.unwrap();
+    assert_eq!(queued["queued"], true, "{queued}");
+
+    let entries = state
+        .db
+        .list_audit_log_by_action("sync_trigger", 20)
+        .unwrap();
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    for starts in ["Manual sync asked", "Manual sync triggered"] {
+        let entry = entries
+            .iter()
+            .find(|entry| {
+                entry
+                    .details
+                    .as_deref()
+                    .unwrap_or_default()
+                    .starts_with(starts)
+            })
+            .unwrap_or_else(|| panic!("no entry '{starts}': {entries:?}"));
+        assert_eq!(entry.author.as_deref(), Some("dana"), "{entry:?}");
+        assert_eq!(entry.repo_id.as_deref(), Some(id), "{entry:?}");
+    }
+    // The repository filter of the audit listing finds them.
+    let (rows, total) = state
+        .db
+        .list_audit_log_filtered(Some(id), None, Some("sync_trigger"), 20, 0)
+        .unwrap();
+    assert_eq!((rows.len(), total), (2, 2));
+    server.abort();
+}
+
 /// A pair held until a write is reconciled is skipped by the scheduler, so
 /// a manual sync request for it is not queued and the reply says why.
 #[tokio::test]
@@ -1141,6 +1221,15 @@ async fn manual_sync_queues_a_request_only_for_a_pair_that_can_sync() {
         );
     }
     assert_eq!(audit.len(), 6, "{audit:?}");
+    // Each entry is tagged with the pair. The single-password session names no user.
+    for entry in state
+        .db
+        .list_audit_log_by_action("sync_trigger", 20)
+        .unwrap()
+    {
+        assert_eq!(entry.repo_id.as_deref(), Some(id), "{entry:?}");
+        assert_eq!(entry.author, None, "{entry:?}");
+    }
 
     // Unusable stored settings: refused, and nothing is queued.
     let mut broken = off.clone();
