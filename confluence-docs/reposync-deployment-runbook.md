@@ -614,7 +614,7 @@ Use this checklist when deploying or auditing the RepoSync installation:
 reposync status                              # Show sync status
 reposync conflicts list                      # List active conflicts
 reposync conflicts resolve <id> --accept git # Resolve a conflict
-reposync sync now                            # Trigger immediate sync
+reposync sync now                            # One cycle, only before any pair is registered
 reposync identity list                       # Show author mappings
 reposync audit --limit 20                    # Recent sync history
 reposync validate --config /etc/reposync/config.toml  # Validate config

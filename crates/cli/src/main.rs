@@ -556,7 +556,7 @@ fn cmd_conflicts(db: &Database, action: ConflictsAction, apply_decisions: bool) 
 async fn cmd_sync(db: Database, config: &AppConfig, action: SyncAction) -> Result<()> {
     match action {
         SyncAction::Now => {
-            // Before anything is opened or written.
+            // Before the engine is built or a checkout is opened.
             if let Some(refusal) = sync_now_guard::refusal(&db)? {
                 anyhow::bail!(refusal);
             }
