@@ -8,9 +8,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
-use crate::api::auth::validate_session;
+use crate::api::auth::{validate_session, validate_session_with_role};
 use crate::api::status::AppError;
 use crate::AppState;
+use reposync_core::db::queries::ConflictDecisionOutcome;
 
 // ---------------------------------------------------------------------------
 // Request / response types
@@ -61,11 +62,64 @@ struct ConflictDetail {
     created_at: String,
     resolved_at: Option<String>,
     repo_id: Option<String>,
+    /// The text stored with a `custom` decision. RepoSync has not written it anywhere else.
+    resolved_content: Option<String>,
+    /// Send back as `expected_version` so a decision is refused if the conflict changed.
+    version: String,
 }
 
 #[derive(Deserialize)]
 pub struct ResolveConflictRequest {
     pub resolution: String,
+    /// The resolved text for `custom`, stored exactly as sent. An empty string is a
+    /// decision that the file is empty; leaving it out is refused.
+    #[serde(default, alias = "content")]
+    pub merged_content: Option<String>,
+    /// The `version` from the read this decision was made on.
+    #[serde(default)]
+    pub expected_version: Option<String>,
+}
+
+/// The signed-in user's name, for the decision record.
+async fn deciding_user(state: &Arc<AppState>, headers: &HeaderMap) -> Result<String, AppError> {
+    let (user_id, _role) = validate_session_with_role(
+        state,
+        headers.get("authorization").and_then(|v| v.to_str().ok()),
+    )
+    .await?;
+    Ok(state
+        .db
+        .get_user(&user_id)
+        .ok()
+        .flatten()
+        .map(|user| user.username)
+        .unwrap_or(user_id))
+}
+
+/// Turn a decision that was not recorded into the reply that says why.
+fn decision_recorded(id: &str, outcome: ConflictDecisionOutcome) -> Result<(), AppError> {
+    match outcome {
+        ConflictDecisionOutcome::Recorded => Ok(()),
+        ConflictDecisionOutcome::NotFound => {
+            Err(AppError::NotFound(format!("conflict '{id}' not found")))
+        }
+        ConflictDecisionOutcome::AlreadyDecided {
+            status,
+            resolution,
+            resolved_by,
+        } => Err(AppError::Conflict(format!(
+            "conflict '{id}' is already {status}{}{}; nothing was changed",
+            resolution
+                .map(|value| format!(" as {value}"))
+                .unwrap_or_default(),
+            resolved_by
+                .map(|value| format!(" by {value}"))
+                .unwrap_or_default(),
+        ))),
+        ConflictDecisionOutcome::Changed => Err(AppError::Conflict(format!(
+            "conflict '{id}' changed after it was read; read it again before deciding"
+        ))),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -152,8 +206,14 @@ async fn get_conflict(
         .get_conflict(&id)
         .map_err(|e| AppError::Internal(format!("database error: {}", e)))?
         .ok_or_else(|| AppError::NotFound(format!("conflict '{}' not found", id)))?;
+    let resolved_content = db
+        .conflict_resolved_content(&id)
+        .map_err(|e| AppError::Internal(format!("database error: {}", e)))?;
+    let version = reposync_core::db::Database::conflict_version(&conflict);
 
     Ok(Json(ConflictDetail {
+        resolved_content,
+        version,
         id: conflict.id,
         file_path: conflict.file_path,
         conflict_type: conflict.conflict_type,
@@ -177,11 +237,7 @@ async fn resolve_conflict(
     Path(id): Path<String>,
     Json(body): Json<ResolveConflictRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    validate_session(
-        &state,
-        headers.get("authorization").and_then(|v| v.to_str().ok()),
-    )
-    .await?;
+    let user = deciding_user(&state, &headers).await?;
 
     let resolution = match body.resolution.as_str() {
         "accept_svn" | "accept_git" | "custom" => body.resolution.as_str(),
@@ -192,10 +248,34 @@ async fn resolve_conflict(
             )));
         }
     };
+    let content = match (resolution, body.merged_content.as_deref()) {
+        ("custom", None) => {
+            return Err(AppError::BadRequest(
+                "a custom resolution needs merged_content; send an empty string for an empty file"
+                    .into(),
+            ));
+        }
+        ("custom", Some(content)) => Some(content),
+        (_, Some(_)) => {
+            return Err(AppError::BadRequest(
+                "merged_content is only accepted with a custom resolution".into(),
+            ));
+        }
+        (_, None) => None,
+    };
 
-    let db = &state.db;
-    db.resolve_conflict(&id, "resolved", resolution, "api")
+    let outcome = state
+        .db
+        .record_conflict_decision(
+            &id,
+            "resolved",
+            resolution,
+            &user,
+            content,
+            body.expected_version.as_deref(),
+        )
         .map_err(|e| AppError::Internal(format!("failed to resolve conflict: {}", e)))?;
+    decision_recorded(&id, outcome)?;
 
     // Broadcast update via WebSocket
     let update = serde_json::json!({
@@ -207,7 +287,13 @@ async fn resolve_conflict(
 
     Ok(Json(serde_json::json!({
         "ok": true,
-        "message": format!("conflict {} resolved", id),
+        "message": format!(
+            "conflict {} recorded as resolved; RepoSync did not write the resolution to SVN or Git",
+            id
+        ),
+        "applied": false,
+        "content_stored": content.is_some(),
+        "resolved_by": user,
     })))
 }
 
@@ -216,15 +302,13 @@ async fn defer_conflict(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    validate_session(
-        &state,
-        headers.get("authorization").and_then(|v| v.to_str().ok()),
-    )
-    .await?;
+    let user = deciding_user(&state, &headers).await?;
 
-    let db = &state.db;
-    db.resolve_conflict(&id, "deferred", "deferred", "api")
+    let outcome = state
+        .db
+        .record_conflict_decision(&id, "deferred", "deferred", &user, None, None)
         .map_err(|e| AppError::Internal(format!("failed to defer conflict: {}", e)))?;
+    decision_recorded(&id, outcome)?;
 
     Ok(Json(serde_json::json!({
         "ok": true,

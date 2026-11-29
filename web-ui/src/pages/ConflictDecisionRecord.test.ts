@@ -1,0 +1,48 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { RecordedResolution } from './ConflictDetail';
+import { decisionRequest, isDecided } from './conflictDecision';
+import { api } from '../api';
+
+afterEach(() => { vi.unstubAllGlobals(); });
+
+describe('#73 the decision request', () => {
+  it('sends the edited text only with a manual edit, and the version of the read with every decision', () => {
+    expect(decisionRequest('custom', '', 'v1')).toEqual({ resolution: 'custom', content: '', version: 'v1' });
+    expect(decisionRequest('custom', 'merged\n', 'v1')).toEqual({ resolution: 'custom', content: 'merged\n', version: 'v1' });
+    expect(decisionRequest('accept_svn', 'left in the editor', 'v1')).toEqual({ resolution: 'accept_svn', version: 'v1' });
+    expect(decisionRequest('accept_git', '', undefined)).toEqual({ resolution: 'accept_git', version: undefined });
+  });
+
+  it('posts an empty manual edit as an empty string, with the version it was decided on', async () => {
+    const entries = new Map([['session_token', 'fixture-token']]);
+    vi.stubGlobal('localStorage', { getItem: (key: string) => entries.get(key) ?? null, setItem: () => {}, removeItem: () => {} });
+    const sent: unknown[] = [];
+    vi.stubGlobal('fetch', async (...request: [string, RequestInit?]) => {
+      sent.push(JSON.parse(String(request[1]?.body)));
+      return new Response('{"ok":true}', { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+    await api.resolveConflict('c1', 'custom', '', 'v1');
+    await api.resolveConflict('c1', 'accept_svn', undefined, 'v1');
+    expect(sent[0]).toEqual({ resolution: 'custom', merged_content: '', expected_version: 'v1' });
+    expect(sent[1]).toEqual({ resolution: 'accept_svn', expected_version: 'v1' });
+  });
+});
+
+describe('#73 a resolved conflict', () => {
+  it('treats resolved and dismissed as decided, and every other status as open', () => {
+    expect(['resolved', 'dismissed'].map(isDecided)).toEqual([true, true]);
+    expect(['detected', 'deferred', 'queued', 'resolving', ''].map(isDecided)).toEqual([false, false, false, false, false]);
+  });
+
+  it('says the record changed neither repository, and shows the stored text when there is one', () => {
+    const none = renderToStaticMarkup(createElement(RecordedResolution, { content: null }));
+    expect(none).toContain('This is a record only. RepoSync did not write the resolution to SVN or Git.');
+    expect(none).not.toContain('Recorded text');
+    const text = renderToStaticMarkup(createElement(RecordedResolution, { content: 'a <b>\n' }));
+    expect(text).toContain('Recorded text</summary>');
+    expect(text).toContain('a &lt;b&gt;\n</pre>');
+    expect(renderToStaticMarkup(createElement(RecordedResolution, { content: '' }))).toContain('Recorded text (empty file)</summary>');
+  });
+});

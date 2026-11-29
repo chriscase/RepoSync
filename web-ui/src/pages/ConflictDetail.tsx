@@ -7,9 +7,10 @@ import { api, ApiError, type Conflict, type Repository } from '../api';
 import DiffViewer from '../components/DiffViewer';
 import Dialog from '../components/Dialog';
 import { useText } from '../layouts/vocabulary';
+import { decisionRequest, isDecided, type ConflictChoice } from './conflictDecision';
 
-/** The three resolutions the server accepts; the value is the request's `resolution`. */
-export type ConflictChoice = 'accept_svn' | 'accept_git' | 'custom';
+export type { ConflictChoice };
+
 
 const CHOICE_LABEL: Record<ConflictChoice, string> = {
   accept_svn: 'Accept SVN',
@@ -51,6 +52,16 @@ function ConflictEditor() {
   // #264 (G06.4, D19): nothing is preselected; a choice is confirmed once before it is sent.
   const [choice, setChoice] = useState<ConflictChoice | null>(null);
   const [confirming, setConfirming] = useState(false);
+  // #73: the version of the read the user started deciding on (first choice or first edit), not
+  // of whatever the latest poll brought in. The server refuses a decision made on an older read.
+  const [basis, setBasis] = useState<string | null>(null);
+  const startAgain = () => {
+    setBasis(null);
+    setChoice(null);
+    setConfirming(false);
+    setMergedContent('');
+    setActiveTab('diff');
+  };
 
   const { data: conflict, isError, error, refetch } = useQuery({
     queryKey: ['conflict', id],
@@ -63,8 +74,8 @@ function ConflictEditor() {
   if (error && error !== lastReadError) setLastReadError(error);
 
   const resolveMutation = useMutation({
-    mutationFn: ({ resolution, content }: { resolution: string; content?: string }) =>
-      api.resolveConflict(id!, resolution, content),
+    mutationFn: ({ resolution, content, version }: { resolution: string; content?: string; version?: string }) =>
+      api.resolveConflict(id!, resolution, content, version),
     onMutate: () => { setActionError(''); },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['conflicts'] });
@@ -74,13 +85,27 @@ function ConflictEditor() {
     onError: (err: Error) => {
       setConfirming(false);
       setActionError(`Resolution failed: ${err.message}`);
+      // A refusal because the conflict changed or was already decided: show what is stored now,
+      // and drop the choice and the edited text that were made on the earlier read.
+      if (err instanceof ApiError && err.status === 409) {
+        startAgain();
+        void queryClient.invalidateQueries({ queryKey: ['conflict', id] });
+        void queryClient.invalidateQueries({ queryKey: ['conflicts'] });
+      }
     },
   });
 
   const deferMutation = useMutation({
     mutationFn: () => api.deferConflict(id!),
     onMutate: () => { setActionError(''); },
-    onError: (err: Error) => { setActionError(`Deferral failed: ${err.message}`); },
+    onError: (err: Error) => {
+      setActionError(`Deferral failed: ${err.message}`);
+      if (err instanceof ApiError && err.status === 409) {
+        startAgain();
+        void queryClient.invalidateQueries({ queryKey: ['conflict', id] });
+        void queryClient.invalidateQueries({ queryKey: ['conflicts'] });
+      }
+    },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['conflicts'] });
       navigate('/conflicts');
@@ -94,7 +119,9 @@ function ConflictEditor() {
     return <div role="status" className="text-center py-8 text-gray-400">Loading...</div>;
   }
 
-  const isResolved = conflict.status === 'resolved';
+  const isResolved = isDecided(conflict.status);
+  const changedSinceBasis = basis !== null && conflict.version !== undefined && conflict.version !== basis;
+  const begin = () => { if (basis === null && conflict.version !== undefined) setBasis(conflict.version); };
   // Earlier data stays on screen after a failed refresh, marked as such; actions wait for a fresh read.
   const stale = isError;
   const busy = resolveMutation.isPending || deferMutation.isPending;
@@ -104,7 +131,7 @@ function ConflictEditor() {
     : undefined;
   const recordDecision = () => {
     if (!choice) return;
-    resolveMutation.mutate(choice === 'custom' ? { resolution: 'custom', content: mergedContent } : { resolution: choice });
+    resolveMutation.mutate(decisionRequest(choice, mergedContent, basis ?? conflict.version));
   };
 
   return (
@@ -174,6 +201,7 @@ function ConflictEditor() {
             <button
               aria-pressed={activeTab === 'edit'}
               onClick={() => {
+                begin();
                 setActiveTab('edit');
                 if (!mergedContent) {
                   setMergedContent(conflict.git_content ?? conflict.svn_content ?? '');
@@ -191,8 +219,15 @@ function ConflictEditor() {
         </div>
       )}
 
+      {changedSinceBasis && !isResolved && (
+        <div role="alert" className="rs-bn rs-bn--warn bg-amber-900/30 border border-amber-700 rounded-lg p-3 text-amber-100 text-sm flex flex-wrap items-center gap-3">
+          <span>This conflict changed after you started. A decision made on the earlier version will be refused.</span>
+          <button type="button" onClick={startAgain} className="rs-btn px-3 py-1 rounded-md bg-gray-700 text-gray-200 hover:bg-gray-600">Start again</button>
+        </div>
+      )}
+
       {/* Content */}
-      {activeTab === 'diff' ? (
+      {activeTab === 'diff' || isResolved ? (
         <div className="rs-sec bg-gray-800 shadow rounded-lg overflow-hidden border border-gray-700">
           <DiffViewer
             oldValue={conflict.svn_content ?? ''}
@@ -229,7 +264,7 @@ function ConflictEditor() {
             busy={busy}
             stale={stale}
             pendingText={resolveMutation.isPending ? 'Recording decision…' : deferMutation.isPending ? 'Recording deferral…' : ''}
-            onChoose={setChoice}
+            onChoose={(value) => { begin(); setChoice(value); }}
             onRecord={() => setConfirming(true)}
             onDefer={() => deferMutation.mutate()}
           />
@@ -250,13 +285,29 @@ function ConflictEditor() {
       {isResolved && (
         <div className="rs-bn rs-bn--ok bg-green-900/30 border border-green-700 rounded-lg p-4">
           <p className="text-green-300">
-            Resolved as <strong>{conflict.resolution}</strong>
+            {conflict.status === 'resolved' ? 'Resolved' : conflict.status} as <strong>{conflict.resolution}</strong>
             {conflict.resolved_by && <> by {conflict.resolved_by}</>}
             {conflict.resolved_at && (
               <> on {new Date(conflict.resolved_at).toLocaleString()}</>
             )}
           </p>
+          <RecordedResolution content={conflict.resolved_content} />
         </div>
+      )}
+    </div>
+  );
+}
+
+/** #73: what a resolved conflict's record holds, and that nothing was written to either repository. */
+export function RecordedResolution({ content }: { content?: string | null }) {
+  return (
+    <div className="mt-2 text-sm text-green-100 space-y-2">
+      <p>This is a record only. RepoSync did not write the resolution to SVN or Git.</p>
+      {content != null && (
+        <details>
+          <summary className="cursor-pointer">Recorded text{content === '' ? ' (empty file)' : ''}</summary>
+          <pre className="mt-2 max-h-96 overflow-auto rounded-md bg-gray-900 p-3 font-mono text-xs text-gray-200 whitespace-pre-wrap">{content}</pre>
+        </details>
       )}
     </div>
   );
@@ -431,7 +482,7 @@ export function DecisionConfirmation({ isOpen, conflict, choice, repoName, busy,
         <dd className="text-gray-200">{notChosen}</dd>
       </dl>
       {choice === 'custom' && (
-        <p className="text-sm text-gray-300 mb-4">The edited text is sent with the request. At this version the server does not store or apply it.</p>
+        <p className="text-sm text-gray-300 mb-4">The edited text is stored with the decision exactly as written. At this version RepoSync does not apply it.</p>
       )}
       {stale && <p className="text-sm text-amber-200 mb-4">{STALE_REASON}</p>}
       <div className="flex justify-end space-x-3">

@@ -144,6 +144,21 @@ pub struct ConflictEntry {
     pub repo_id: Option<String>,
 }
 
+/// What [`Database::record_conflict_decision`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConflictDecisionOutcome {
+    Recorded,
+    NotFound,
+    /// The conflict was already resolved or dismissed; nothing was changed.
+    AlreadyDecided {
+        status: String,
+        resolution: Option<String>,
+        resolved_by: Option<String>,
+    },
+    /// The row is not the version the decision was made against; nothing was changed.
+    Changed,
+}
+
 /// A row from the `watermarks` table.
 #[derive(Debug, Clone)]
 pub struct WatermarkEntry {
@@ -1028,6 +1043,110 @@ impl Database {
             resolved_by,
             content,
         )
+    }
+
+    /// The version of a conflict row a decision was made against: its revisions, the three
+    /// stored texts, its status and its type. A detection that refreshes the row changes it.
+    pub fn conflict_version(entry: &ConflictEntry) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        let mut field = |value: Option<&[u8]>| match value {
+            Some(bytes) => {
+                hasher.update([1u8]);
+                hasher.update((bytes.len() as u64).to_be_bytes());
+                hasher.update(bytes);
+            }
+            None => hasher.update([0u8]),
+        };
+        let svn_rev = entry.svn_rev.map(i64::to_be_bytes);
+        field(svn_rev.as_ref().map(|bytes| bytes.as_slice()));
+        field(entry.git_sha.as_deref().map(str::as_bytes));
+        field(entry.svn_content.as_deref().map(str::as_bytes));
+        field(entry.git_content.as_deref().map(str::as_bytes));
+        field(entry.base_content.as_deref().map(str::as_bytes));
+        field(Some(entry.status.as_bytes()));
+        field(Some(entry.conflict_type.as_bytes()));
+        hex::encode(hasher.finalize())
+    }
+
+    /// Record a decision (`resolved` or `deferred`) on a conflict that is still open.
+    ///
+    /// The check and the write are one transaction: a row that is already resolved or
+    /// dismissed is left as it is, and so is a row whose version is not `expected_version`
+    /// when one is given. `content` replaces the stored resolved text, exactly as given.
+    /// Nothing here writes to SVN or Git.
+    pub fn record_conflict_decision(
+        &self,
+        id: &str,
+        status: &str,
+        resolution: &str,
+        resolved_by: &str,
+        content: Option<&str>,
+        expected_version: Option<&str>,
+    ) -> Result<ConflictDecisionOutcome, DatabaseError> {
+        let now = Utc::now().to_rfc3339();
+        self.immediate_transaction(|conn| {
+            let entry = conn
+                .query_row(
+                    "SELECT id, file_path, conflict_type, svn_content, git_content, base_content,
+                     svn_rev, git_sha, status, resolution, resolved_by, created_at, resolved_at, repo_id
+                     FROM conflicts WHERE id = ?1",
+                    params![id],
+                    |row| {
+                        Ok(ConflictEntry {
+                            id: row.get(0)?,
+                            file_path: row.get(1)?,
+                            conflict_type: row.get(2)?,
+                            svn_content: row.get(3)?,
+                            git_content: row.get(4)?,
+                            base_content: row.get(5)?,
+                            svn_rev: row.get(6)?,
+                            git_sha: row.get(7)?,
+                            status: row.get(8)?,
+                            resolution: row.get(9)?,
+                            resolved_by: row.get(10)?,
+                            created_at: row.get(11)?,
+                            resolved_at: row.get(12)?,
+                            repo_id: row.get(13)?,
+                        })
+                    },
+                )
+                .optional()?;
+            let Some(entry) = entry else {
+                return Ok(ConflictDecisionOutcome::NotFound);
+            };
+            if matches!(entry.status.as_str(), "resolved" | "dismissed") {
+                return Ok(ConflictDecisionOutcome::AlreadyDecided {
+                    status: entry.status,
+                    resolution: entry.resolution,
+                    resolved_by: entry.resolved_by,
+                });
+            }
+            if expected_version.is_some_and(|expected| expected != Self::conflict_version(&entry)) {
+                return Ok(ConflictDecisionOutcome::Changed);
+            }
+            Self::require_conflict_refresh_quiet(conn, id)?;
+            conn.execute(
+                "UPDATE conflicts SET status = ?1, resolution = ?2, resolved_by = ?3,
+                 resolved_at = ?4, resolved_content = ?5 WHERE id = ?6",
+                params![status, resolution, resolved_by, now, content, id],
+            )?;
+            debug!(id, status, resolution, "recorded conflict decision");
+            Ok(ConflictDecisionOutcome::Recorded)
+        })
+    }
+
+    /// The resolved text stored with a conflict's decision, if any.
+    pub fn conflict_resolved_content(&self, id: &str) -> Result<Option<String>, DatabaseError> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT resolved_content FROM conflicts WHERE id = ?1",
+                params![id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
     }
 
     fn require_conflict_refresh_quiet(
