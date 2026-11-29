@@ -3,6 +3,7 @@
 //! Provides a [`Database`] handle with WAL-mode journaling, automatic schema
 //! migrations, and query helpers for every table used by the sync engine.
 
+pub mod conflict_apply;
 pub mod conflict_repo_attribution;
 pub mod credential_seeding;
 pub mod git_push_operations;

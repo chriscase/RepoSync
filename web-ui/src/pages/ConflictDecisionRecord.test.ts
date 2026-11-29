@@ -46,3 +46,20 @@ describe('#73 a resolved conflict', () => {
     expect(renderToStaticMarkup(createElement(RecordedResolution, { content: '' }))).toContain('Recorded text (empty file)</summary>');
   });
 });
+
+describe('#73 a decision the engine was asked to write', () => {
+  it('says what happened to it by the server state, never more', () => {
+    const render = (applyState?: string, applyDetail?: string) =>
+      renderToStaticMarkup(createElement(RecordedResolution, { content: null, applyState, applyDetail }));
+    expect(render('requested')).toContain('Not written yet. RepoSync writes it to SVN and Git when the next sync cycle sees this same conflict.');
+    expect(render('applying')).toContain('It is not confirmed on both yet.');
+    expect(render('applied', 'Read back from SVN r9 and Git abc.')).toContain('Written to SVN and Git, and read back from both. Read back from SVN r9 and Git abc.');
+    expect(render('failed', 'SVN does not hold the decided content.')).toMatch(/<p role="alert"[^>]*>RepoSync did not get this onto both SVN and Git\. SVN does not hold the decided content\.<\/p>/);
+    expect(render('superseded', 'The conflict changed.')).toMatch(/<p role="alert"[^>]*>Not applied\. The conflict changed\.<\/p>/);
+    expect(render('something-new')).toContain('Apply state: something-new.');
+    for (const state of ['requested', 'applying', 'failed', 'superseded', 'something-new', undefined]) {
+      expect(render(state)).not.toContain('Written to SVN and Git');
+    }
+    expect(render()).toContain('This is a record only.');
+  });
+});

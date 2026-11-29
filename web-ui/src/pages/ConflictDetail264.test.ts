@@ -247,3 +247,25 @@ describe('#264 G06.7 loading, not found and read failure', () => {
     expect(html).toContain('Unavailable until the conflict is read again.');
   });
 });
+
+describe('#73 when the server will hand a decision to the sync engine', () => {
+  const base = { headingId: 'h', status: 'detected', deferredAt: null, choice: null, manualOffered: false, busy: false, stale: false, pendingText: '', onChoose: () => {}, onRecord: () => {}, onDefer: () => {} };
+  it('says the decision will be written, and what happens if the file changes first', () => {
+    const html = renderToStaticMarkup(createElement(ResolutionActions, { ...base, applyAvailable: true }));
+    expect(html).toContain('writes the chosen content to SVN and Git on the next sync cycle that sees this same conflict.');
+    expect(html).toContain('If either side changes this file first, nothing is written');
+    expect(html).not.toContain('It does not write the chosen content');
+    const off = renderToStaticMarkup(createElement(ResolutionActions, base));
+    expect(off).toContain('It does not write the chosen content to SVN or Git.');
+    expect(off).not.toContain('on the next sync cycle');
+  });
+  it('confirms with the same promise, and only then', () => {
+    const props = { isOpen: true, choice: 'custom' as const, busy: false, stale: false, onConfirm: () => {}, onCancel: () => {} };
+    const on = renderStatic(createElement(DecisionConfirmation, { ...props, conflict: conflict({ apply_available: true }) }));
+    expect(on).toContain('The next sync cycle that sees this same conflict writes the decision to SVN and Git.');
+    expect(on).toContain('is what RepoSync writes to both sides.');
+    const off = renderStatic(createElement(DecisionConfirmation, { ...props, conflict: conflict() }));
+    expect(off).toContain('It does not change either repository.');
+    expect(off).not.toContain('writes the decision');
+  });
+});

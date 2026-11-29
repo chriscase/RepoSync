@@ -144,10 +144,29 @@ pub struct ConflictEntry {
     pub repo_id: Option<String>,
 }
 
+/// A decision to record with [`Database::record_conflict_decision`].
+#[derive(Debug, Clone, Copy)]
+pub struct ConflictDecision<'a> {
+    /// `resolved` or `deferred`.
+    pub status: &'a str,
+    pub resolution: &'a str,
+    pub resolved_by: &'a str,
+    /// The resolved text of a manual edit, stored exactly as given.
+    pub content: Option<&'a str>,
+    /// The version of the read the decision was made on; a different row is left alone.
+    pub expected_version: Option<&'a str>,
+    /// Also ask the sync engine to write the decision to the repositories, when it can.
+    pub request_apply: bool,
+}
+
 /// What [`Database::record_conflict_decision`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConflictDecisionOutcome {
-    Recorded,
+    /// The decision is stored. `apply_requested` says whether the engine was also asked
+    /// to write it to the repositories.
+    Recorded {
+        apply_requested: bool,
+    },
     NotFound,
     /// The conflict was already resolved or dismissed; nothing was changed.
     AlreadyDecided {
@@ -1078,12 +1097,16 @@ impl Database {
     pub fn record_conflict_decision(
         &self,
         id: &str,
-        status: &str,
-        resolution: &str,
-        resolved_by: &str,
-        content: Option<&str>,
-        expected_version: Option<&str>,
+        decision: ConflictDecision<'_>,
     ) -> Result<ConflictDecisionOutcome, DatabaseError> {
+        let ConflictDecision {
+            status,
+            resolution,
+            resolved_by,
+            content,
+            expected_version,
+            request_apply,
+        } = decision;
         let now = Utc::now().to_rfc3339();
         self.immediate_transaction(|conn| {
             let entry = conn
@@ -1132,7 +1155,68 @@ impl Database {
                 params![status, resolution, resolved_by, now, content, id],
             )?;
             debug!(id, status, resolution, "recorded conflict decision");
-            Ok(ConflictDecisionOutcome::Recorded)
+            let apply = (request_apply && status == "resolved")
+                .then(|| Self::conflict_apply_request(&entry, resolution, resolved_by, content, &now))
+                .flatten();
+            if let Some(apply) = &apply {
+                super::conflict_apply::put(conn, apply)?;
+            }
+            Ok(ConflictDecisionOutcome::Recorded {
+                apply_requested: apply.is_some(),
+            })
+        })
+    }
+
+    /// Whether the engine could apply a decision on this conflict, were it asked to.
+    pub fn conflict_decision_can_be_applied(entry: &ConflictEntry) -> bool {
+        Self::conflict_apply_request(entry, "accept_svn", "", None, "").is_some()
+    }
+
+    /// The apply request for a decision, when the engine can apply this kind of conflict:
+    /// a content conflict of a paired repository with both sides' text on record.
+    /// Anything else stays a record only.
+    fn conflict_apply_request(
+        entry: &ConflictEntry,
+        resolution: &str,
+        requested_by: &str,
+        content: Option<&str>,
+        now: &str,
+    ) -> Option<super::conflict_apply::ConflictApply> {
+        let repo_id = entry.repo_id.as_deref().filter(|id| {
+            !id.is_empty()
+                && *id != super::personal_scope::PERSONAL_SCOPE_KEY
+                && *id != super::personal_scope::LEGACY_PERSONAL_REPO_ID
+        })?;
+        // The engine excludes the path from a patch by pattern; a path with pattern
+        // characters cannot be excluded exactly, so it stays a record only.
+        if entry.conflict_type != "content" || entry.file_path.contains(['*', '?', '[', '\\']) {
+            return None;
+        }
+        let svn_content = entry.svn_content.clone()?;
+        let git_content = entry.git_content.clone()?;
+        let chosen = match resolution {
+            "accept_svn" => svn_content.clone(),
+            "accept_git" => git_content.clone(),
+            "custom" => content?.to_string(),
+            _ => return None,
+        };
+        Some(super::conflict_apply::ConflictApply {
+            conflict_id: entry.id.clone(),
+            repo_id: repo_id.to_string(),
+            path: entry.file_path.clone(),
+            resolution: resolution.to_string(),
+            content: chosen,
+            svn_rev: entry.svn_rev,
+            git_sha: entry.git_sha.clone(),
+            svn_content,
+            git_content,
+            state: super::conflict_apply::ConflictApplyState::Requested,
+            svn_revs: Vec::new(),
+            git_shas: Vec::new(),
+            detail: None,
+            requested_by: requested_by.to_string(),
+            requested_at: now.to_string(),
+            updated_at: now.to_string(),
         })
     }
 

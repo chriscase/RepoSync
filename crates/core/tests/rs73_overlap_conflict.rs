@@ -331,7 +331,20 @@ fn open_engine(
     trunk_url: &str,
     data_dir: &Path,
 ) -> SyncEngine {
+    open_engine_with(db, git, svn_root, trunk_url, data_dir, false)
+}
+
+/// `apply_decisions` turns on `sync.apply_conflict_decisions`, which is off by default.
+fn open_engine_with(
+    db: Database,
+    git: GitClient,
+    svn_root: &str,
+    trunk_url: &str,
+    data_dir: &Path,
+    apply_decisions: bool,
+) -> SyncEngine {
     let mut config = make_app_config(svn_root, data_dir);
+    config.sync.apply_conflict_decisions = apply_decisions;
     config.svn.layout = SvnLayout::Standard;
     config.svn.trunk_path = "trunk".into();
     config.sync.auto_merge = false;
@@ -954,3 +967,6 @@ async fn assert_blocked_cycle(
     );
     assert_bridge_intact(fx, git_edit_sha);
 }
+
+#[path = "rs73_overlap_conflict/decision_apply.rs"]
+mod decision_apply;

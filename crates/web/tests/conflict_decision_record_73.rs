@@ -28,6 +28,18 @@ async fn fixture() -> (
     tokio::task::JoinHandle<()>,
     TempDir,
 ) {
+    fixture_with(false).await
+}
+
+/// `apply_decisions` is the service setting `sync.apply_conflict_decisions`.
+async fn fixture_with(
+    apply_decisions: bool,
+) -> (
+    SocketAddr,
+    Arc<AppState>,
+    tokio::task::JoinHandle<()>,
+    TempDir,
+) {
     let tmp = TempDir::new().unwrap();
     let toml = format!(
         r#"
@@ -47,6 +59,7 @@ token_env = ""
     );
     let mut config: AppConfig = toml::from_str(&toml).unwrap();
     config.web.admin_password = Some("test-admin-pass".into());
+    config.sync.apply_conflict_decisions = apply_decisions;
 
     let db_path = tmp.path().join("reposync.db");
     let db = Database::new(&db_path).unwrap();
@@ -443,5 +456,121 @@ async fn deferring_records_who_deferred_and_leaves_the_conflict_open_for_a_decis
             .unwrap(),
         0
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn with_applying_off_a_decision_is_a_record_only_and_the_reply_says_so() {
+    let (addr, state, server, _tmp) = fixture().await;
+    let client = client();
+    let id = detect(&state, 7, "git side\n");
+    assert_eq!(read(&client, addr, &id).await["apply_available"], false);
+    let (status, reply) = resolve(&client, addr, &id, json!({"resolution":"accept_svn"})).await;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["apply_requested"], false, "{reply}");
+    assert!(state.db.conflict_apply("repo-a", &id).unwrap().is_none());
+    let after = read(&client, addr, &id).await;
+    assert!(after.get("apply_state").is_none(), "{after}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn with_applying_on_a_decision_is_handed_to_the_engine_with_the_exact_conflict() {
+    use reposync_core::db::conflict_apply::ConflictApplyState;
+    let (addr, state, server, _tmp) = fixture_with(true).await;
+    let client = client();
+    let id = detect(&state, 7, "git side\n");
+    let before = read(&client, addr, &id).await;
+    assert_eq!(before["apply_available"], true, "{before}");
+    assert!(before.get("apply_state").is_none(), "{before}");
+
+    let (status, reply) = resolve(
+        &client,
+        addr,
+        &id,
+        json!({"resolution":"custom","merged_content":"merged\n","expected_version":before["version"]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["applied"], false, "{reply}");
+    assert_eq!(reply["apply_requested"], true, "{reply}");
+    assert!(
+        reply["message"]
+            .as_str()
+            .unwrap()
+            .contains("will write the resolution to SVN and Git when the next sync cycle sees the same conflict"),
+        "{reply}"
+    );
+
+    let apply = state.db.conflict_apply("repo-a", &id).unwrap().unwrap();
+    assert_eq!(apply.state, ConflictApplyState::Requested);
+    assert_eq!(
+        (
+            apply.path.as_str(),
+            apply.resolution.as_str(),
+            apply.content.as_str()
+        ),
+        ("shared.txt", "custom", "merged\n")
+    );
+    assert_eq!(
+        (apply.svn_rev, apply.git_sha.as_deref()),
+        (Some(7), Some("a".repeat(40).as_str()))
+    );
+    assert_eq!(
+        (
+            apply.svn_content.as_str(),
+            apply.git_content.as_str(),
+            apply.requested_by.as_str()
+        ),
+        ("svn side\n", "git side\n", "dana")
+    );
+    assert_eq!(read(&client, addr, &id).await["apply_state"], "requested");
+
+    // A side decision carries that side's text as the content to write.
+    let other = detect(&state, 8, "git side two\n");
+    let (status, _) = resolve(&client, addr, &other, json!({"resolution":"accept_git"})).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        state
+            .db
+            .conflict_apply("repo-a", &other)
+            .unwrap()
+            .unwrap()
+            .content,
+        "git side two\n"
+    );
+
+    // A deferral asks for nothing.
+    let third = detect(&state, 9, "git side three\n");
+    let defer = client
+        .post(format!("http://{addr}/api/conflicts/{third}/defer"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(defer.status(), 200);
+    assert!(state.db.conflict_apply("repo-a", &third).unwrap().is_none());
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_conflict_the_engine_cannot_apply_stays_a_record_even_with_applying_on() {
+    let (addr, state, server, _tmp) = fixture_with(true).await;
+    let client = client();
+    // No text on the Git side (for example a binary or oversized file).
+    let mut conflict = Conflict::new("blob.bin".into());
+    conflict.svn_content = Some("svn\n".into());
+    conflict.svn_revision = Some(3);
+    conflict.git_hash = Some("b".repeat(40));
+    conflict.repo_id = Some("repo-a".into());
+    let id = state.db.record_detected_conflict(&conflict).unwrap();
+    assert_eq!(read(&client, addr, &id).await["apply_available"], false);
+    let (status, reply) = resolve(&client, addr, &id, json!({"resolution":"accept_svn"})).await;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["apply_requested"], false, "{reply}");
+    assert!(
+        reply["message"].as_str().unwrap().contains("did not write"),
+        "{reply}"
+    );
+    assert!(state.db.conflict_apply("repo-a", &id).unwrap().is_none());
     server.abort();
 }
