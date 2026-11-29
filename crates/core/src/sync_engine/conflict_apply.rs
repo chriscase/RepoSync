@@ -143,9 +143,9 @@ impl SyncEngine {
                 .any(|entry| entry.conflict_type != entries[0].conflict_type);
             let close_detail = unsupported.clone().unwrap_or_else(|| {
                 if mixed {
-                    "One side changed this file and then deleted it in separate changes. \
-                     RepoSync cannot apply a decision to that; nothing was written. Settle \
-                     the file by hand in both repositories."
+                    "One side edited and deleted this file in separate changes (or deleted \
+                     it and added it again). RepoSync cannot apply a decision to that; \
+                     nothing was written. Settle the file by hand in both repositories."
                         .to_string()
                 } else {
                     "The conflict changed before this decision could be applied. Nothing was \
