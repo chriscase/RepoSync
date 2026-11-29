@@ -520,6 +520,26 @@ async fn an_unusable_svn_or_git_api_address_is_refused_before_anything_is_writte
     assert_eq!(repos[0].svn_branch, "/branches/release 2");
     assert_eq!(repos[0].git_api_url, good_api);
     assert_eq!(repos[0].sync_configuration_problem(), None);
+
+    // Other address forms the engine accepts are still accepted.
+    for (svn, api) in [
+        (
+            "svn+ssh://deploy@svn.example.test/repo/",
+            "http://10.0.0.5:3000/api/v1/",
+        ),
+        ("file:///srv/svn/repo", "https://api.github.com"),
+        ("svn://svn.example.test/repo", ""),
+    ] {
+        let mut body = apply_body(None, json!([]));
+        body["svn_url"] = json!(svn);
+        body["git_api_url"] = json!(api);
+        let (status, json) = apply(&f, body).await;
+        assert_eq!(status, 200, "{svn:?} {api:?}: {json}");
+        let repos = f.state.db.list_repositories().unwrap();
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0].svn_url, svn);
+        assert_eq!(repos[0].git_api_url, api);
+    }
 }
 
 async fn setup_config(f: &Fixture) -> Value {
