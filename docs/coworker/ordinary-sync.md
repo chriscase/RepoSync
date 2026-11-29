@@ -43,11 +43,11 @@ in [Status and reconciliation](status-and-reconciliation.md#why-a-pair-gets-held
 A pair can have its own poll interval. On the timer, a pair whose interval is
 longer than the service interval is inspected once that interval has passed since
 its last cycle started, rounded to the nearest timer wake. A cycle that failed
-counts too, so a failing slow pair is retried after its interval. An interval that
-is not longer than the service interval changes nothing, because the timer cannot
-wake more often than the service interval. A pair added from the Repositories page
-gets 300 seconds unless you change it, so without a webhook an SVN commit can take
-up to five minutes to reach Git.
+counts too, so a failing slow pair is retried after its interval. An interval
+shorter than one and a half service intervals behaves as the service interval,
+because the timer cannot wake more often than that. A pair added from the
+Repositories page gets 300 seconds unless you change it, so without a webhook an
+SVN commit can take about five minutes to reach Git.
 
 A webhook or a manual sync request inspects every pair at once and does not wait
 for any pair's interval, and the cycles it starts count as each pair's last start.

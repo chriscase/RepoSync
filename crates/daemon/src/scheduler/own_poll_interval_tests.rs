@@ -58,6 +58,11 @@ fn a_pair_waits_only_for_an_interval_longer_than_the_service_interval() {
     // The interval is rounded to the nearest inspection, never to none.
     assert!(own_interval_wait(80, service, ago(1), now).is_some());
     assert_eq!(own_interval_wait(80, service, ago(60), now), None);
+    assert_eq!(own_interval_wait(89, service, ago(60), now), None);
+    assert_eq!(
+        own_interval_wait(91, service, ago(60), now),
+        Some(Duration::from_secs(1))
+    );
     // A last start in the future (clock oddity) never locks the pair out.
     let later = Some(now + Duration::from_secs(50));
     assert_eq!(own_interval_wait(300, service, later, now), None);

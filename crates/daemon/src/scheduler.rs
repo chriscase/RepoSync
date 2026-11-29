@@ -248,7 +248,8 @@ enum Inspection {
 /// How much longer a pair must wait on the timer, or `None` when it is due.
 ///
 /// A pair interval no longer than the service interval is due on every
-/// timer inspection, as is a pair with no cycle started since the daemon
+/// timer inspection (after rounding, so is one shorter than one and a half
+/// service intervals), as is a pair with no cycle started since the daemon
 /// came up. Timer inspections are a whole number of service intervals
 /// apart, give or take the work done before each one, so the pair's
 /// interval is rounded to the nearest inspection: half a service interval
