@@ -32,6 +32,68 @@ fn svn_says_path_is_missing(stderr: &str) -> bool {
     })
 }
 
+/// Write each decided content (or deletion) into the Git checkout at `repo_path`.
+/// Returns whether the checkout now differs from its commit.
+///
+/// Stops at the first path it will not write; paths before it are already written.
+fn write_decided_content(
+    repo_path: &Path,
+    overrides: &[(String, Option<String>)],
+) -> Result<bool, SyncError> {
+    let io = |error: std::io::Error| SyncError::GitError(crate::errors::GitError::IoError(error));
+    for (path, content) in overrides {
+        crate::svn::operand::validate_relative_path(path).map_err(SyncError::SvnError)?;
+        // Never write through a link: every existing component must be a real
+        // directory, and the file itself a regular file or absent.
+        let mut current = repo_path.to_path_buf();
+        let components: Vec<&str> = path.split('/').collect();
+        for (index, component) in components.iter().enumerate() {
+            current.push(component);
+            let last = index + 1 == components.len();
+            match std::fs::symlink_metadata(&current) {
+                Ok(meta) if last && meta.is_file() => {
+                    if content.is_none() {
+                        std::fs::remove_file(&current).map_err(io)?;
+                    }
+                }
+                Ok(meta) if !last && meta.is_dir() => {}
+                Ok(_) => {
+                    return Err(io(std::io::Error::other(format!(
+                        "decided content for '{path}' cannot be written: '{}' is not a regular {}",
+                        current.display(),
+                        if last { "file" } else { "directory" }
+                    ))));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    // Nothing to delete below a directory that does not exist.
+                    if content.is_none() {
+                        break;
+                    }
+                    if !last {
+                        std::fs::create_dir(&current).map_err(io)?;
+                    }
+                }
+                Err(error) => return Err(io(error)),
+            }
+        }
+        if let Some(content) = content {
+            std::fs::write(&current, content.as_bytes()).map_err(io)?;
+        }
+    }
+    let status = std::process::Command::new("git")
+        .current_dir(repo_path)
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .output()
+        .map_err(io)?;
+    if !status.status.success() {
+        return Err(io(std::io::Error::other(format!(
+            "git status failed after writing decided content: {}",
+            String::from_utf8_lossy(&status.stderr)
+        ))));
+    }
+    Ok(!status.stdout.is_empty())
+}
+
 impl SyncEngine {
     /// The pair whose waiting decisions this engine may start applying, when the service
     /// allows it.
@@ -337,59 +399,7 @@ impl SyncEngine {
         repo_path: &Path,
         overrides: &[(String, Option<String>)],
     ) -> Result<bool, SyncError> {
-        let io =
-            |error: std::io::Error| SyncError::GitError(crate::errors::GitError::IoError(error));
-        for (path, content) in overrides {
-            crate::svn::operand::validate_relative_path(path).map_err(SyncError::SvnError)?;
-            // Never write through a link: every existing component must be a real
-            // directory, and the file itself a regular file or absent.
-            let mut current = repo_path.to_path_buf();
-            let components: Vec<&str> = path.split('/').collect();
-            for (index, component) in components.iter().enumerate() {
-                current.push(component);
-                let last = index + 1 == components.len();
-                match std::fs::symlink_metadata(&current) {
-                    Ok(meta) if last && meta.is_file() => {
-                        if content.is_none() {
-                            std::fs::remove_file(&current).map_err(io)?;
-                        }
-                    }
-                    Ok(meta) if !last && meta.is_dir() => {}
-                    Ok(_) => {
-                        return Err(io(std::io::Error::other(format!(
-                            "decided content for '{path}' cannot be written: '{}' is not a regular {}",
-                            current.display(),
-                            if last { "file" } else { "directory" }
-                        ))));
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        // Nothing to delete below a directory that does not exist.
-                        if content.is_none() {
-                            break;
-                        }
-                        if !last {
-                            std::fs::create_dir(&current).map_err(io)?;
-                        }
-                    }
-                    Err(error) => return Err(io(error)),
-                }
-            }
-            if let Some(content) = content {
-                std::fs::write(&current, content.as_bytes()).map_err(io)?;
-            }
-        }
-        let status = std::process::Command::new("git")
-            .current_dir(repo_path)
-            .args(["status", "--porcelain", "--untracked-files=all"])
-            .output()
-            .map_err(io)?;
-        if !status.status.success() {
-            return Err(io(std::io::Error::other(format!(
-                "git status failed after writing decided content: {}",
-                String::from_utf8_lossy(&status.stderr)
-            ))));
-        }
-        Ok(!status.stdout.is_empty())
+        write_decided_content(repo_path, overrides)
     }
 
     /// Close applying decisions whose listed revisions and commits are all behind the
@@ -529,7 +539,136 @@ impl SyncEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::svn_says_path_is_missing;
+    use super::{svn_says_path_is_missing, write_decided_content};
+    use std::path::Path;
+
+    /// A Git checkout with `kept.txt` and `docs/guide.txt` committed.
+    fn checkout() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("docs")).unwrap();
+        std::fs::write(dir.path().join("kept.txt"), "kept\n").unwrap();
+        std::fs::write(dir.path().join("docs/guide.txt"), "guide\n").unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["add", "-A"],
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "base",
+            ],
+        ] {
+            let out = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        }
+        dir
+    }
+
+    fn decided(path: &str, content: Option<&str>) -> Vec<(String, Option<String>)> {
+        vec![(path.to_string(), content.map(str::to_string))]
+    }
+
+    fn read(root: &Path, path: &str) -> String {
+        std::fs::read_to_string(root.join(path)).unwrap()
+    }
+
+    #[test]
+    fn decided_content_is_written_and_reported_only_when_the_checkout_changes() {
+        let dir = checkout();
+        let root = dir.path();
+        assert!(!write_decided_content(root, &decided("kept.txt", Some("kept\n"))).unwrap());
+        assert!(write_decided_content(root, &decided("kept.txt", Some("decided\n"))).unwrap());
+        assert_eq!(read(root, "kept.txt"), "decided\n");
+        // A file below directories the checkout does not have yet.
+        assert!(write_decided_content(root, &decided("new/deep/file.txt", Some("x\n"))).unwrap());
+        assert_eq!(read(root, "new/deep/file.txt"), "x\n");
+    }
+
+    #[test]
+    fn a_decided_deletion_removes_the_file_and_tolerates_one_already_gone() {
+        let dir = checkout();
+        let root = dir.path();
+        assert!(write_decided_content(root, &decided("docs/guide.txt", None)).unwrap());
+        assert!(!root.join("docs/guide.txt").exists());
+        // Already gone, and below a directory that does not exist: nothing to do,
+        // and no directory is created for it.
+        write_decided_content(root, &decided("docs/guide.txt", None)).unwrap();
+        write_decided_content(root, &decided("absent/dir/file.txt", None)).unwrap();
+        assert!(!root.join("absent").exists());
+        assert_eq!(read(root, "kept.txt"), "kept\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn decided_content_is_never_written_or_deleted_through_a_link() {
+        let dir = checkout();
+        let root = dir.path();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("target.txt"), "outside\n").unwrap();
+        std::fs::write(outside.path().join("guide.txt"), "outside guide\n").unwrap();
+        // The file itself is a link, to a file outside the checkout and to one inside.
+        std::os::unix::fs::symlink(outside.path().join("target.txt"), root.join("out.txt"))
+            .unwrap();
+        std::os::unix::fs::symlink("kept.txt", root.join("in.txt")).unwrap();
+        // A directory on the way is a link.
+        std::os::unix::fs::symlink(outside.path(), root.join("linked")).unwrap();
+
+        for path in ["out.txt", "in.txt", "linked/target.txt", "linked/new.txt"] {
+            for content in [Some("decided\n"), None] {
+                let error = write_decided_content(root, &decided(path, content))
+                    .expect_err(&format!("{path} {content:?} goes through a link"))
+                    .to_string();
+                assert!(error.contains("is not a regular"), "{path}: {error}");
+            }
+        }
+        assert_eq!(read(outside.path(), "target.txt"), "outside\n");
+        assert_eq!(read(outside.path(), "guide.txt"), "outside guide\n");
+        assert!(!outside.path().join("new.txt").exists());
+        assert_eq!(read(root, "kept.txt"), "kept\n");
+        assert!(root.join("out.txt").is_symlink() && root.join("in.txt").is_symlink());
+    }
+
+    #[test]
+    fn a_directory_in_the_files_place_and_a_file_in_a_directorys_place_are_refused() {
+        let dir = checkout();
+        let root = dir.path();
+        for (path, content) in [
+            ("docs", Some("decided\n")),
+            ("docs", None),
+            ("kept.txt/below.txt", Some("decided\n")),
+            ("kept.txt/below.txt", None),
+        ] {
+            let error = write_decided_content(root, &decided(path, content))
+                .expect_err(path)
+                .to_string();
+            assert!(error.contains("is not a regular"), "{path}: {error}");
+        }
+        assert_eq!(read(root, "docs/guide.txt"), "guide\n");
+        assert_eq!(read(root, "kept.txt"), "kept\n");
+    }
+
+    #[test]
+    fn a_path_that_leaves_the_checkout_is_refused_before_anything_is_written() {
+        let dir = checkout();
+        let root = dir.path().join("inner");
+        std::fs::create_dir(&root).unwrap();
+        for path in ["../escaped.txt", "/escaped.txt", "a/../../escaped.txt", ""] {
+            assert!(
+                write_decided_content(&root, &decided(path, Some("x\n"))).is_err(),
+                "{path:?} must be refused"
+            );
+        }
+        assert!(!dir.path().join("escaped.txt").exists());
+        assert!(!Path::new("/escaped.txt").exists());
+    }
 
     #[test]
     fn a_missing_path_is_read_from_the_error_code_not_from_the_path() {
