@@ -280,7 +280,7 @@ impl SvnClient {
 
     /// A complete bounded verbose observation for checkpoint proof. Unlike
     /// ordinary display/replay parsing, any malformed entry or path refuses.
-    pub(crate) async fn strict_log_range(
+    pub async fn strict_log_range(
         &self,
         start_rev: i64,
         end_rev: i64,

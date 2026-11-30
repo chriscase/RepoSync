@@ -132,6 +132,10 @@ pub fn run_doctor(config: &PersonalConfig) -> Result<()> {
     // 7. Watermark consistency
     let db_path = data_dir.join("personal.db");
     if let Ok(db) = Database::open_existing_read_only(&db_path) {
+        if reposync_personal::reconcile::held(&db)? {
+            println!("  {}", style::warn(reposync_personal::reconcile::HELD));
+            issues.push(reposync_personal::reconcile::HELD.to_string());
+        }
         let svn_wm = db.get_watermark("svn_rev");
         let git_wm = db.get_watermark("git_sha");
 

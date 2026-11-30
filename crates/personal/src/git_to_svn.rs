@@ -257,6 +257,7 @@ impl GitToSvnSync {
                 });
             } else if (truncated || !newest_first.is_empty())
                 && !self.db.is_personal_pr_synced(&cursor.id().to_string())?
+                && !crate::reconcile::reconciled_merge(&self.db, &cursor.id().to_string())?
             {
                 // A direct, confirmed SVN-origin push also accounts for one step.
                 // An unknown commit could be an omitted earlier PR.
@@ -375,7 +376,9 @@ impl GitToSvnSync {
                 .merge_commit_sha
                 .as_deref()
                 .context("merged PR lacks a merge SHA")?;
-            if self.db.is_personal_pr_synced(sha)? {
+            if self.db.is_personal_pr_synced(sha)?
+                || crate::reconcile::reconciled_merge(&self.db, sha)?
+            {
                 result.prs_skipped += 1;
             } else {
                 candidates.push(pr);

@@ -78,11 +78,11 @@ The personal sync engine runs as a linear pipeline on each polling cycle. Every 
                                          └───────┘
 
     SVN revision and merged PR in the same interval:
-    the SVN revision's push is refused and the pair is
-    held for reconciliation (no merge, no conflict record)
+    inspect the remote ancestry and both path sets
+    disjoint → rebuild, push, replay PR; overlap → ConflictDetected
 ```
 
-The cycle always runs both phases (SVN-to-Git and Git-to-SVN) in sequence. If SVN-to-Git fails, the engine logs the error and continues to the Git-to-SVN phase rather than aborting the entire cycle.
+Ordinary cycles run SVN-to-Git followed by Git-to-SVN. A simultaneous-change hold gates both phases. If SVN-to-Git fails, the engine logs the error and continues to the Git-to-SVN phase rather than aborting the entire cycle.
 
 ## Crate Structure
 
@@ -191,7 +191,7 @@ Indexed on `created_at` and `action`.
 ### Other tables
 
 - `sync_state` -- state machine snapshots for crash recovery
-- `conflicts` -- conflict records; Personal mode does not write any
+- `conflicts` -- path evidence for a held simultaneous change
 - `sync_records` -- individual sync operation records
 - `kv_state` -- general-purpose key/value store
 
@@ -263,26 +263,13 @@ The watermark design provides automatic crash recovery:
 
 ## Changes on Both Sides
 
-Personal mode has no conflict detection, no 3-way merge and no conflict records. The engine's `ConflictDetected` state is never entered, and the `auto_merge` option in `[options]` is not read by Personal mode.
+A simultaneous-change hold belongs to one Personal push operation. The engine verifies the local commit against its recorded parent and tree, fetches the Git branch and checks ancestry from the handled SHA. It inspects intermediate Git deltas and each pending SVN revision, including its path actions and properties. It holds uncertain changes and stores conflict evidence in the existing Personal-scoped conflict rows. Text evidence is limited to 1 MiB per side.
 
-Each SVN revision is written to the local clone as a commit on top of the clone's branch and pushed without force. If GitHub's branch has moved since the clone last matched it (a pull request was merged), the push is refused. The engine records the push as `reconciliation_required` and stops:
+For disjoint files the engine builds one commit per SVN revision on the new Git tip, publishes the chain with an ordinary push, and lets the existing PR reader apply the Git work. Until that replay is accounted for, further SVN snapshots wait. For overlapping regular files the operator can choose the SVN bytes, the Git bytes, or supply one file. A fresh pinned SVN working copy receives any changes owed to SVN. The refused local commit remains reachable on a local branch.
 
-```
-SVN revision r<N> and a merged PR in the same interval
-         │
-         ▼
-  Commit r<N> on the local clone, push to GitHub
-         │
-      refused (GitHub's branch moved)
-         │
-         ▼
-  Push operation held: reconciliation_required
-  Later cycles stop at history inspection:
-  "team history reconciliation required"
-  GitHub's branch and SVN are left unchanged
-```
+A `personal_reconcile_v1:active` document in `kv_state` binds the refused push, Git tip, SVN repository and youngest revision, paths and decision. It records the exact Git object IDs and intended SVN tree before publication. Recovery checks the Git ref and the SVN revision, author, operation message and tree before issuing an outstanding write. A final SQLite transaction records the mappings, closes the push and conflicts, and retains a receipt. The schema version is unchanged. Finish an active reconciliation and its pending PR replay before downgrading to an older binary.
 
-This applies whether or not the two changes touch the same file. Personal mode has no command that clears the hold; see [Troubleshooting](troubleshooting.md#changes-on-both-sides-at-once).
+See the operator procedure and unsupported path types in [troubleshooting](troubleshooting.md#changes-on-both-sides-at-once).
 
 ## PR Merge Strategy Detection
 
@@ -406,5 +393,6 @@ All personal commands live under `reposync personal`:
 | `status`    | Show daemon and sync status                      |
 | `log`       | Show recent sync activity from audit_log         |
 | `pr-log`    | Show PR sync history from pr_sync_log            |
-| `conflicts` | List conflict records (Personal mode writes none)|
+| `conflicts list` | Show held paths, SVN revision and Git commit |
+| `reconcile` | Preview a hold or apply `--accept svn\|git` or `--content-file FILE` |
 | `doctor`    | Run health checks on the entire setup            |
