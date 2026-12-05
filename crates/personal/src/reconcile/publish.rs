@@ -111,9 +111,11 @@ impl Reconciler<'_> {
     }
 
     async fn prepare(&self, plan: &Plan, choice: Option<Choice<String>>) -> Result<Decision> {
-        if choice.is_some() {
-            self.verify_merged_prs(plan).await?;
-        }
+        let prs = if choice.is_some() {
+            self.verify_merged_prs(plan).await?
+        } else {
+            Vec::new()
+        };
         let repo = self.git.repo();
         let mut parent = repo.find_commit(plan.tip.parse()?)?;
         let refused = self.operation()?;
@@ -159,6 +161,7 @@ impl Reconciler<'_> {
             commits,
             svn_writes: Paths::new(),
             svn_tree: None,
+            prs,
         };
         if intent.choice.is_some() {
             let wc = tempfile::tempdir()?;
@@ -197,7 +200,7 @@ impl Reconciler<'_> {
 
     /// An explicit overlap decision incorporates the Git interval into one
     /// SVN result. Preserve Personal's merged-PR-only admission for that write.
-    async fn verify_merged_prs(&self, plan: &Plan) -> Result<()> {
+    async fn verify_merged_prs(&self, plan: &Plan) -> Result<Vec<ReconciledPr>> {
         use reposync_core::git::github::GitHubClient;
         let config = &self.config.github;
         let client = GitHubClient::new(
@@ -209,6 +212,7 @@ impl Reconciler<'_> {
             .scan_merged_pull_requests(&config.repo, &plan.branch, None)
             .await?;
         let mut owed: BTreeSet<_> = plan.landed.iter().map(String::as_str).collect();
+        let mut prs = Vec::new();
         for pr in scan.prs {
             let Some(sha) = pr.merge_commit_sha.as_deref() else {
                 continue;
@@ -216,6 +220,12 @@ impl Reconciler<'_> {
             if !owed.remove(sha) {
                 continue;
             }
+            prs.push(ReconciledPr {
+                number: pr.number,
+                title: pr.title,
+                branch: pr.head.ref_name,
+                merge_sha: sha.into(),
+            });
             // A rebase PR can account for several first-parent steps. Squash
             // and merge PRs account for just their published merge commit.
             let repo = self.git.repo();
@@ -240,7 +250,7 @@ impl Reconciler<'_> {
             owed.is_empty(),
             "merged PR discovery does not account for all pending Git commits: {owed:?}"
         );
-        Ok(())
+        Ok(prs)
     }
 
     async fn stage_svn(&self, wc: &Path, writes: &Paths) -> Result<()> {
@@ -387,6 +397,29 @@ impl Reconciler<'_> {
         let receipt = serde_json::to_string(plan)?;
         self.db.transaction(|tx| {
             if decision.choice.is_some() {
+                // Older Personal workers and pr-log read the ordinary PR receipt.
+                // Write it atomically with the publication and conflict receipts.
+                let svn_rev = if youngest > plan.youngest { youngest } else { 0 };
+                for pr in &decision.prs {
+                    let updated = tx.execute(
+                        "UPDATE pr_sync_log SET status='completed', error_message=NULL,
+                         svn_rev_start=COALESCE(svn_rev_start, ?1),
+                         svn_rev_end=MAX(COALESCE(svn_rev_end, ?1), ?1),
+                         completed_at=CURRENT_TIMESTAMP
+                         WHERE pr_number=?2 AND merge_sha=?3 AND status='pending'",
+                        (svn_rev, pr.number, &pr.merge_sha),
+                    )?;
+                    if updated == 0 {
+                        tx.execute(
+                            "INSERT INTO pr_sync_log(pr_number,pr_title,pr_branch,merge_sha,
+                             svn_rev_start,svn_rev_end,status,detected_at,completed_at)
+                             SELECT ?1,?2,?3,?4,?5,?5,'completed',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP
+                             WHERE NOT EXISTS(SELECT 1 FROM pr_sync_log
+                                              WHERE merge_sha=?4 AND status='completed')",
+                            (pr.number, &pr.title, &pr.branch, &pr.merge_sha, svn_rev),
+                        )?;
+                    }
+                }
                 for sha in &plan.landed {
                     tx.execute("INSERT INTO kv_state(key,value,updated_at) VALUES(?1,?2,CURRENT_TIMESTAMP)",
                         [format!("personal_reconcile_v1:landed:{sha}"),plan.operation.clone()])?;

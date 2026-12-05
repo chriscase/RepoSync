@@ -68,6 +68,16 @@ struct Decision {
     commits: Vec<String>,
     svn_writes: Paths,
     svn_tree: Option<String>,
+    #[serde(default)]
+    prs: Vec<ReconciledPr>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ReconciledPr {
+    number: u64,
+    title: String,
+    branch: String,
+    merge_sha: String,
 }
 
 pub struct Reconciler<'a> {

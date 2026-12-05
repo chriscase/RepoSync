@@ -249,9 +249,15 @@ fn make_config(
     }
 }
 
+#[derive(Clone)]
+struct PublishedPr {
+    merge: String,
+    member: String,
+}
+
 struct Provider {
     addr: std::net::SocketAddr,
-    pr: Arc<std::sync::Mutex<Option<String>>>,
+    pr: Arc<std::sync::Mutex<Option<PublishedPr>>>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -259,7 +265,7 @@ impl Provider {
     fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let pr = Arc::new(std::sync::Mutex::new(None::<String>));
+        let pr = Arc::new(std::sync::Mutex::new(None::<PublishedPr>));
         let published = pr.clone();
         let worker = std::thread::spawn(move || {
             use std::io::BufRead;
@@ -280,18 +286,18 @@ impl Provider {
                     .split('?')
                     .next()
                     .unwrap();
-                let sha = published.lock().unwrap().clone();
+                let pr = published.lock().unwrap().clone();
                 let json = if path.ends_with("/pulls") {
-                    let prs:Vec<_> = sha.into_iter().map(|sha| serde_json::json!({
+                    let prs:Vec<_> = pr.into_iter().map(|PublishedPr { merge, member }| serde_json::json!({
                         "number":9,"title":"Merged PR","html_url":"local","state":"closed","merged":true,
-                        "merge_commit_sha":sha,"head":{"ref":"feature","sha":sha},"base":{"ref":"main","sha":sha}
+                        "merge_commit_sha":merge,"head":{"ref":"feature","sha":member},"base":{"ref":"main","sha":merge}
                     })).collect();
                     serde_json::json!(prs)
                 } else if path.ends_with("/pulls/9/commits") {
-                    serde_json::json!([github_commit(sha.unwrap(), "Merged pull request")])
+                    serde_json::json!([github_commit(pr.unwrap().member, "Merged pull request")])
                 } else if path.contains("/commits/") {
                     let mut commit =
-                        serde_json::json!(github_commit(sha.unwrap(), "Merged pull request"));
+                        serde_json::json!(github_commit(pr.unwrap().merge, "Merged pull request"));
                     commit["parents"] = serde_json::json!([]);
                     commit
                 } else {
@@ -622,6 +628,14 @@ use reposync_personal::reconcile::{run_offline, Choice, Reconciler};
 
 impl PersonalFixture {
     async fn simultaneous(svn_path: &str, git_path: &str) -> (Self, String, i64) {
+        Self::simultaneous_with_pr(svn_path, git_path, false).await
+    }
+
+    async fn simultaneous_with_pr(
+        svn_path: &str,
+        git_path: &str,
+        merge_commit: bool,
+    ) -> (Self, String, i64) {
         if let Some(tool) = toolchain_available() {
             emit_evidence(
                 CASE_PERSONAL_BOTH_SIDES,
@@ -644,12 +658,26 @@ impl PersonalFixture {
                 other.to_str().unwrap(),
             ],
         );
+        if merge_commit {
+            git_in(&other, &["switch", "-qc", "feature"]);
+        }
         std::fs::write(other.join(git_path), "changed in Git\n").unwrap();
         git_in(&other, &["add", "-A"]);
         git_in(&other, &["commit", "-qm", "Merged pull request"]);
+        let member = git_in(&other, &["rev-parse", "HEAD"]);
+        if merge_commit {
+            git_in(&other, &["switch", "-q", "main"]);
+            git_in(
+                &other,
+                &["merge", "-q", "--no-ff", "feature", "-m", "Merge PR"],
+            );
+        }
         git_in(&other, &["push", "-q", "origin", "main"]);
         let merged = git_in(&other, &["rev-parse", "HEAD"]);
-        *fx.provider.pr.lock().unwrap() = Some(merged.clone());
+        *fx.provider.pr.lock().unwrap() = Some(PublishedPr {
+            merge: merged.clone(),
+            member,
+        });
         let rev = svn_commit_file(
             &fx.wc,
             svn_path,
@@ -877,6 +905,36 @@ async fn personal_accept_svn() {
 #[tokio::test]
 async fn personal_accept_git() {
     resolution(Choice::Git, "changed in Git\n", Publication::Complete).await;
+}
+
+#[tokio::test]
+async fn personal_resolved_merge_is_visible_to_ordinary_pr_replay() {
+    let (fx, merged, rev) =
+        PersonalFixture::simultaneous_with_pr("seed.txt", "seed.txt", true).await;
+    fx.engine.run_cycle().await.unwrap_err();
+    {
+        let _writer = OFFLINE_WRITER.lock().await;
+        run_offline(&fx.config, Some(Choice::Svn)).await.unwrap();
+    }
+    let db = fx.db();
+    let member = git_in(&fx.bare, &["rev-parse", "main^^2"]);
+    assert_ne!(merged, member);
+    assert!(db.is_personal_pr_synced(&merged).unwrap());
+    let receipts = db.list_pr_syncs(10).unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].merge_sha, merged);
+    assert_eq!(receipts[0].pr_number, 9);
+
+    // Simulate the receipt visibility of an earlier binary.
+    db.delete_kv_state(&format!("personal_reconcile_v1:landed:{merged}"))
+        .unwrap();
+    fx.quiet().await;
+    assert_eq!(fx.youngest(), rev);
+    assert_eq!(fx.svnlook("cat", &["seed.txt"]), "changed in SVN\n");
+    assert_eq!(
+        git_show_blob(&fx.bare, "main", "seed.txt"),
+        "changed in SVN\n"
+    );
 }
 #[tokio::test]
 async fn personal_manual_content() {
