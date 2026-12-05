@@ -128,25 +128,7 @@ The SVN commit's author is set to your configured `developer.svn_username`.
 
 ## Handling Conflicts
 
-Personal mode does not detect conflicts file by file, does not merge, and does not record conflicts. The `auto_merge` option has no effect in Personal mode.
-
-What it does instead: each cycle first pushes new SVN revisions to GitHub, then replays merged pull requests into SVN. If a pull request was merged on GitHub and SVN also got a new revision since the last cycle, the push of that SVN revision is refused, because GitHub's branch no longer ends where the daemon's clone does. The daemon then:
-
-- leaves GitHub's branch and SVN exactly as they are, so neither change is overwritten;
-- holds the pair for reconciliation and syncs nothing further in either direction;
-- logs `failed to push Git commit for SVN r<N>; held for reconcile`, and on later cycles `team history reconciliation required`.
-
-This happens whether or not the two changes touch the same file. See [Changes on both sides at once](troubleshooting.md#changes-on-both-sides-at-once) for what to do.
-
-### The `conflicts` commands
-
-```bash
-reposync personal conflicts list
-reposync personal conflicts resolve <id> --accept svn
-reposync personal conflicts resolve <id> --accept git
-```
-
-Because Personal mode records no conflicts, the list is normally empty. `resolve` only records a decision on an existing record and prints that RepoSync did not write it: Personal mode does not apply the chosen version to SVN or Git. A conflict that is already resolved cannot be resolved again.
+If a merged PR and SVN change different regular files, the daemon rebuilds and pushes the SVN revisions above the merged Git tip, then replays the PR into SVN. For a file changed on both sides, inspect `reposync personal conflicts list`, stop the daemon, and run `reposync personal reconcile`. The preview identifies the revisions and paths for `--accept svn`, `--accept git`, or a single `--content-file`. [Recovery procedure and limitations](troubleshooting.md#changes-on-both-sides-at-once)
 
 ## Checking Sync Status
 
