@@ -25,6 +25,10 @@ pub struct SvnRevisionEntry {
     pub path: String,
     pub is_dir: bool,
     pub deleted: bool,
+    /// The node is new at this path in this revision.
+    pub added: bool,
+    /// The revision changed the node's properties.
+    pub props_modified: bool,
 }
 
 fn percent_decode_segment(segment: &str) -> Option<String> {
@@ -89,6 +93,8 @@ pub(crate) fn parse_revision_entries(
             path: relative,
             is_dir: kind == "dir",
             deleted: node.attribute("item") == Some("deleted"),
+            added: node.attribute("item") == Some("added"),
+            props_modified: node.attribute("props") == Some("modified"),
         });
     }
     Ok(entries)
@@ -1406,19 +1412,21 @@ mod tests {
 </paths>
 </diff>"#;
         let entries = parse_revision_entries("file:///srv/repo one/trunk", xml).unwrap();
-        let entry = |path: &str, is_dir, deleted| SvnRevisionEntry {
+        let entry = |path: &str, is_dir, deleted, added, props_modified| SvnRevisionEntry {
             path: path.into(),
             is_dir,
             deleted,
+            added,
+            props_modified,
         };
         assert_eq!(
             entries,
             vec![
-                entry("100% done.txt", false, false),
-                entry("dir/at@sign.bin", false, false),
-                entry("gone/a.txt", false, true),
-                entry("gone", true, true),
-                entry("props-only.txt", false, false),
+                entry("100% done.txt", false, false, true, false),
+                entry("dir/at@sign.bin", false, false, false, false),
+                entry("gone/a.txt", false, true, false, false),
+                entry("gone", true, true, false, false),
+                entry("props-only.txt", false, false, false, true),
             ]
         );
     }

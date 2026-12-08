@@ -79,6 +79,24 @@ reposync audit --limit 10
 - Webhook not configured (relying on polling) → check poll interval
 - Echo suppression false positive → check commit mapping table
 
+### A pair stops with "could not be applied" or "unsupported_git_semantics"
+
+In Team mode a pair stops at one change, and keeps everything after it pending,
+when carrying that change would leave SVN and Git different. The message names
+the path and the SVN revision or Git commit.
+
+- **"Git would not hold SVN's content"**: a Git attribute or `core.autocrlf`
+  rewrites the file when it is committed, usually a `text` or `eol` rule on a
+  file with CRLF line endings. Remove the rule for that path in Git (or change
+  the file in SVN), then let the next cycle retry. Nothing was pushed.
+- **"is a link, a submodule or changes type"**: a Git commit adds a symbolic
+  link or a submodule, or turns a file into one. Only regular files cross to
+  SVN. Revert that part of the commit in Git, or skip the commit.
+
+What crosses for a regular file: its exact bytes, and the executable bit
+(`100755` in Git is `svn:executable` in SVN), in both directions, including a
+change of only the bit.
+
 ### Webhook not received
 
 **Symptom**: Changes sync only on poll interval, not immediately

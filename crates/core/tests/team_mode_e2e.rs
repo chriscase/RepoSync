@@ -10554,44 +10554,40 @@ async fn candidate_r01_nonempty_already_represented_delta_is_verified() {
         "Queued successor",
     );
     git_cli(&pair.developer, &["push", "origin", "main"]);
-    let before = pair.snapshot().await;
-    assert!(matches!(pair.engine.run_sync_cycle().await,
-        Err(SyncError::HistoryBlocked { ref reason, .. }) if reason == "unsupported_git_semantics"));
-    let after = pair.snapshot().await;
-    assert_eq!(
-        SvnClient::new(&pair.svn_url, "", "")
-            .info()
-            .await
-            .unwrap()
-            .latest_rev,
-        rev
+    // A change of only the executable bit is a real change for SVN: it becomes
+    // a revision that sets svn:executable, and the queued successor follows.
+    let stats = pair.engine.run_sync_cycle().await.unwrap();
+    assert_eq!((stats.svn_to_git_count, stats.git_to_svn_count), (0, 2));
+    let svn = SvnClient::new(&pair.svn_url, "", "");
+    assert_eq!(svn.info().await.unwrap().latest_rev, rev + 2);
+    let properties = svn
+        .file_properties_at_rev("origin.txt", rev + 1)
+        .await
+        .unwrap();
+    assert!(
+        properties.contains("name=\"svn:executable\""),
+        "{properties}"
     );
-    assert_eq!(after.svn_origin, before.svn_origin);
-    assert_eq!(after.watermark, before.watermark);
-    assert_eq!(after.kv_cursor, before.kv_cursor);
-    assert_eq!(after.mapping_count, before.mapping_count);
-    assert_eq!(after.remote_sha, before.remote_sha);
+    assert_eq!(
+        svn.cat("origin.txt", rev + 1).await.unwrap(),
+        "SVN origin\n"
+    );
     for sha in [&mode_sha, &successor] {
-        assert_eq!(
-            pair.engine
-                .db()
-                .get_state(&format!("handled_git_no_target_pair_{sha}"))
-                .unwrap(),
-            None
-        );
         let count: i64 = pair.engine.db().conn().query_row(
             "SELECT COUNT(*) FROM sync_records WHERE repo_id = 'pair' AND git_sha = ?1 AND direction = 'git_to_svn' AND status = 'applied'",
             [sha], |row| row.get(0)).unwrap();
-        assert_eq!(count, 0);
+        assert_eq!(count, 1);
     }
+    let repeat = pair.engine.run_sync_cycle().await.unwrap();
+    assert_eq!((repeat.svn_to_git_count, repeat.git_to_svn_count), (0, 0));
     eprintln!(
         "RELIABILITY_EVIDENCE {}",
         serde_json::json!({
             "case":"R01_VERIFIED_NO_DELTA", "source_commit":mode_sha,
-            "queued_successor":successor, "old_oracle":"v2_byte_only_receipt_success",
-            "new_oracle":"unsupported_git_semantics_before_write",
-            "pinned_svn_revision":rev, "checkpoint_unchanged":true,
-            "target_byte_tree":tree_hashes(&svn_tree(&pair, rev).await),
+            "queued_successor":successor, "old_oracle":"unsupported_git_semantics_before_write",
+            "new_oracle":"mode_only_commit_sets_svn_executable",
+            "pinned_svn_revision":rev, "mode_revision":rev + 1,
+            "target_byte_tree":tree_hashes(&svn_tree(&pair, rev + 2).await),
             "source_git_entry":git_output(&pair.developer, &["ls-tree", &mode_sha, "origin.txt"])
         })
     );

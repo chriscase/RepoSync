@@ -5,8 +5,8 @@
 //! what `svn export --ignore-keywords` yields at the SVN head must equal, path for path
 //! and byte for byte, the tree at the tip of the Git remote branch.
 //!
-//! File type and the executable bit are out of scope here: Git holds every file as a
-//! regular file.
+//! The executable bit is compared too. File type is out of scope here: Git holds every
+//! file as a regular file.
 
 use super::*;
 
@@ -30,7 +30,15 @@ fn svn(pair: &QualifiedPair, args: &[&str]) {
 
 /// The files SVN holds at `revision`, read without following links.
 fn svn_content_at(pair: &QualifiedPair, revision: i64) -> BTreeMap<String, Vec<u8>> {
-    fn visit(root: &Path, dir: &Path, files: &mut BTreeMap<String, Vec<u8>>) {
+    svn_tree_at(pair, revision)
+        .into_iter()
+        .map(|(name, (bytes, _))| (name, bytes))
+        .collect()
+}
+
+/// The files SVN holds at `revision` with whether each is executable.
+fn svn_tree_at(pair: &QualifiedPair, revision: i64) -> BTreeMap<String, (Vec<u8>, bool)> {
+    fn visit(root: &Path, dir: &Path, files: &mut BTreeMap<String, (Vec<u8>, bool)>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let entry = entry.unwrap();
             let path = entry.path();
@@ -58,7 +66,10 @@ fn svn_content_at(pair: &QualifiedPair, revision: i64) -> BTreeMap<String, Vec<u
             } else {
                 std::fs::read(&path).unwrap()
             };
-            files.insert(name, bytes);
+            use std::os::unix::fs::PermissionsExt;
+            let executable = !kind.is_symlink()
+                && std::fs::metadata(&path).unwrap().permissions().mode() & 0o111 != 0;
+            files.insert(name, (bytes, executable));
         }
     }
     let destination = pair
@@ -123,12 +134,28 @@ fn assert_sides_equal(pair: &QualifiedPair, step: &str) {
         "after {step}, SVN r{head} and the Git remote differ:\n{}",
         different.join("\n")
     );
-    let modes = git_output(&pair.bare, &["ls-tree", "-r", "refs/heads/main"]);
-    for line in modes.lines() {
-        assert!(
-            line.starts_with("100644 blob "),
-            "after {step}, Git holds a non-regular entry: {line}"
-        );
+    // Git holds each file as a regular file, executable exactly where SVN says so.
+    let svn_modes: BTreeMap<String, &str> = svn_tree_at(pair, head)
+        .into_iter()
+        .map(|(name, (_, executable))| (name, if executable { "100755" } else { "100644" }))
+        .collect();
+    let listing = git_output(&pair.bare, &["ls-tree", "-r", "refs/heads/main"]);
+    let git_modes: BTreeMap<String, &str> = listing
+        .lines()
+        .map(|line| {
+            let (meta, name) = line.split_once('\t').unwrap();
+            (name.to_string(), meta.split(' ').next().unwrap())
+        })
+        .collect();
+    if git_modes.keys().all(|name| !name.starts_with('"')) {
+        assert_eq!(svn_modes, git_modes, "after {step}, file modes differ");
+    } else {
+        // Git quotes names outside ASCII in this listing; compare the modes alone.
+        let mut svn_side: Vec<&str> = svn_modes.values().copied().collect();
+        let mut git_side: Vec<&str> = git_modes.values().copied().collect();
+        svn_side.sort_unstable();
+        git_side.sort_unstable();
+        assert_eq!(svn_side, git_side, "after {step}, file modes differ");
     }
     assert_eq!(
         git_output(&pair.bridge, &["status", "--porcelain"]),
@@ -783,4 +810,363 @@ async fn git_changes_still_reach_svn_between_content_revisions() {
     put(&pair, "from-git.txt", b"edited in SVN\r\n");
     commit(&pair, "SVN edits both");
     sync_to_git(&pair, 1, "SVN edit after Git change").await;
+}
+
+/// One cycle that carries `commits` Git commits to SVN and leaves both sides equal.
+async fn sync_to_svn(pair: &QualifiedPair, commits: usize, step: &str) {
+    let stats = pair
+        .engine
+        .run_sync_cycle()
+        .await
+        .unwrap_or_else(|error| panic!("{step}: cycle failed: {error}"));
+    assert_eq!(
+        (stats.svn_to_git_count, stats.git_to_svn_count),
+        (0, commits),
+        "{step}: unexpected cycle counts"
+    );
+    assert_sides_equal(pair, step);
+}
+
+/// A cycle with nothing pending does nothing: no echo of the last change.
+async fn assert_quiet(pair: &QualifiedPair, step: &str) {
+    let revision = svn_youngest(&pair.svn_repo_root);
+    let tip = git_output(&pair.bare, &["rev-parse", "refs/heads/main"]);
+    let stats = pair.engine.run_sync_cycle().await.unwrap();
+    assert_eq!(
+        (stats.svn_to_git_count, stats.git_to_svn_count),
+        (0, 0),
+        "{step}: a repeat cycle did work"
+    );
+    assert_eq!(
+        svn_youngest(&pair.svn_repo_root),
+        revision,
+        "{step}: echo in SVN"
+    );
+    assert_eq!(
+        git_output(&pair.bare, &["rev-parse", "refs/heads/main"]),
+        tip,
+        "{step}: echo in Git"
+    );
+}
+
+fn developer_pull(pair: &QualifiedPair) {
+    git_cli(
+        &pair.developer,
+        &["pull", "--quiet", "--ff-only", "origin", "main"],
+    );
+}
+
+fn developer_push(pair: &QualifiedPair) {
+    git_cli(&pair.developer, &["push", "--quiet", "origin", "main"]);
+}
+
+fn svn_has_executable(pair: &QualifiedPair, path: &str) -> bool {
+    svn_tree_at(pair, svn_youngest(&pair.svn_repo_root))[path].1
+}
+
+fn git_mode(pair: &QualifiedPair, path: &str) -> String {
+    git_output(&pair.bare, &["ls-tree", "refs/heads/main", "--", path])
+        .split(' ')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_executable_bit_crosses_from_svn_to_git() {
+    let pair = pair("mode-svn-to-git").await;
+    // Added executable, with content.
+    put(&pair, "bin/run.sh", b"#!/bin/sh\necho one\n");
+    put(&pair, "plain.txt", b"plain\n");
+    svn(&pair, &["add", "--quiet", "bin", "plain.txt"]);
+    svn(
+        &pair,
+        &["propset", "--quiet", "svn:executable", "*", "bin/run.sh"],
+    );
+    commit(&pair, "add an executable file");
+    sync_to_git(&pair, 1, "executable add").await;
+    assert_eq!(git_mode(&pair, "bin/run.sh"), "100755");
+    assert_quiet(&pair, "executable add").await;
+
+    // Only the bit changes: set on one file, cleared on another. This is a Git
+    // commit, not a revision with nothing for Git.
+    svn(
+        &pair,
+        &["propset", "--quiet", "svn:executable", "*", "plain.txt"],
+    );
+    svn(
+        &pair,
+        &["propdel", "--quiet", "svn:executable", "bin/run.sh"],
+    );
+    commit(&pair, "swap the executable bit");
+    sync_to_git(&pair, 1, "mode-only revision").await;
+    assert_eq!(git_mode(&pair, "bin/run.sh"), "100644");
+    assert_eq!(git_mode(&pair, "plain.txt"), "100755");
+    assert_quiet(&pair, "mode-only revision").await;
+
+    // An edit keeps the bit; an edit together with clearing it drops it.
+    put(&pair, "plain.txt", b"plain, edited\n");
+    commit(&pair, "edit an executable file");
+    sync_to_git(&pair, 1, "edit of an executable file").await;
+    assert_eq!(git_mode(&pair, "plain.txt"), "100755");
+    put(&pair, "plain.txt", b"plain, edited again\n");
+    svn(
+        &pair,
+        &["propdel", "--quiet", "svn:executable", "plain.txt"],
+    );
+    commit(&pair, "edit and clear the bit");
+    sync_to_git(&pair, 1, "edit with the bit cleared").await;
+    assert_eq!(git_mode(&pair, "plain.txt"), "100644");
+    assert_quiet(&pair, "edit with the bit cleared").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_executable_bit_crosses_from_git_to_svn() {
+    let pair = pair("mode-git-to-svn").await;
+    // Added executable, with content.
+    pair.developer_commit("tool.sh", "#!/bin/sh\necho one\n", "add a script");
+    git_cli(&pair.developer, &["update-index", "--chmod=+x", "tool.sh"]);
+    git_cli(
+        &pair.developer,
+        &["commit", "--quiet", "-m", "make it executable"],
+    );
+    // A new file that is executable from its first commit, next to one that is not.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(pair.developer.join("bin")).unwrap();
+        let script = pair.developer.join("bin/new.sh");
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(pair.developer.join("notes.txt"), "notes\n").unwrap();
+        git_cli(&pair.developer, &["add", "bin/new.sh", "notes.txt"]);
+        git_cli(
+            &pair.developer,
+            &["commit", "--quiet", "-m", "add more files"],
+        );
+        assert!(
+            git_output(&pair.developer, &["ls-tree", "HEAD", "bin/new.sh"]).starts_with("100755 ")
+        );
+    }
+    developer_push(&pair);
+    sync_to_svn(&pair, 3, "Git executable add and mode-only commit").await;
+    assert!(svn_has_executable(&pair, "tool.sh"));
+    assert!(svn_has_executable(&pair, "bin/new.sh"));
+    assert!(!svn_has_executable(&pair, "notes.txt"));
+    assert_quiet(&pair, "Git executable add").await;
+
+    // Clear the bit alone, then edit an executable file.
+    git_cli(&pair.developer, &["update-index", "--chmod=-x", "tool.sh"]);
+    git_cli(
+        &pair.developer,
+        &["commit", "--quiet", "-m", "clear the bit"],
+    );
+    std::fs::write(
+        pair.developer.join("bin/new.sh"),
+        "#!/bin/sh\necho edited\n",
+    )
+    .unwrap();
+    git_cli(
+        &pair.developer,
+        &["commit", "--quiet", "-am", "edit an executable file"],
+    );
+    developer_push(&pair);
+    sync_to_svn(&pair, 2, "Git clears the bit and edits").await;
+    assert!(!svn_has_executable(&pair, "tool.sh"));
+    assert!(svn_has_executable(&pair, "bin/new.sh"));
+    assert_quiet(&pair, "Git clears the bit").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_executable_file_is_edited_on_each_side_in_turn() {
+    let pair = pair("mode-both-ways").await;
+    put(&pair, "run.sh", b"#!/bin/sh\necho svn 1\n");
+    svn(&pair, &["add", "--quiet", "run.sh"]);
+    svn(
+        &pair,
+        &["propset", "--quiet", "svn:executable", "*", "run.sh"],
+    );
+    commit(&pair, "SVN adds an executable file");
+    sync_to_git(&pair, 1, "SVN add").await;
+
+    developer_pull(&pair);
+    std::fs::write(pair.developer.join("run.sh"), "#!/bin/sh\necho git 1\n").unwrap();
+    git_cli(
+        &pair.developer,
+        &["commit", "--quiet", "-am", "Git edits it"],
+    );
+    developer_push(&pair);
+    sync_to_svn(&pair, 1, "Git edit of an executable file").await;
+    assert!(svn_has_executable(&pair, "run.sh"));
+    assert_quiet(&pair, "Git edit").await;
+
+    svn(&pair, &["update", "--quiet"]);
+    put(&pair, "run.sh", b"#!/bin/sh\necho svn 2\n");
+    commit(&pair, "SVN edits it");
+    sync_to_git(&pair, 1, "SVN edit of an executable file").await;
+    assert_eq!(git_mode(&pair, "run.sh"), "100755");
+
+    developer_pull(&pair);
+    git_cli(&pair.developer, &["update-index", "--chmod=-x", "run.sh"]);
+    git_cli(
+        &pair.developer,
+        &["commit", "--quiet", "-m", "Git clears the bit"],
+    );
+    developer_push(&pair);
+    sync_to_svn(&pair, 1, "Git clears the bit").await;
+    assert!(!svn_has_executable(&pair, "run.sh"));
+
+    svn(&pair, &["update", "--quiet"]);
+    svn(
+        &pair,
+        &["propset", "--quiet", "svn:executable", "*", "run.sh"],
+    );
+    commit(&pair, "SVN sets the bit again");
+    sync_to_git(&pair, 1, "SVN sets the bit").await;
+    assert_eq!(git_mode(&pair, "run.sh"), "100755");
+    assert_quiet(&pair, "last change").await;
+}
+
+/// A file SVN marks executable while Git holds it without the bit, as pairs synced
+/// before the bit was carried have. A Git edit that does not touch the mode must not
+/// take the property away in SVN.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_git_edit_without_a_mode_change_leaves_svns_executable_bit() {
+    let pair = pair("mode-preexisting").await;
+    put(&pair, "legacy.sh", b"#!/bin/sh\necho one\n");
+    commit(&pair, "add a script");
+    sync_to_git(&pair, 1, "script add").await;
+    // Make the sides differ in the bit only, behind the engine's back: SVN gets
+    // the property in a revision the engine is told it has already handled.
+    svn(
+        &pair,
+        &["propset", "--quiet", "svn:executable", "*", "legacy.sh"],
+    );
+    let revision = commit(&pair, "set the bit");
+    pair.engine
+        .db()
+        .advance_svn_watermark(&pair.repo_id, revision)
+        .unwrap();
+    pair.engine
+        .db()
+        .set_state(
+            &format!("last_svn_rev_{}", pair.repo_id),
+            &revision.to_string(),
+        )
+        .unwrap();
+    assert!(svn_has_executable(&pair, "legacy.sh"));
+    assert_eq!(git_mode(&pair, "legacy.sh"), "100644");
+
+    developer_pull(&pair);
+    std::fs::write(pair.developer.join("legacy.sh"), "#!/bin/sh\necho two\n").unwrap();
+    git_cli(
+        &pair.developer,
+        &["commit", "--quiet", "-am", "edit, mode untouched"],
+    );
+    developer_push(&pair);
+    let stats = pair.engine.run_sync_cycle().await.unwrap();
+    assert_eq!((stats.svn_to_git_count, stats.git_to_svn_count), (0, 1));
+    assert!(
+        svn_has_executable(&pair, "legacy.sh"),
+        "an edit that left the mode alone removed svn:executable"
+    );
+    let head = svn_youngest(&pair.svn_repo_root);
+    assert_eq!(
+        svn_content_at(&pair, head)["legacy.sh"],
+        b"#!/bin/sh\necho two\n"
+    );
+}
+
+fn mark_svn_revision_handled(pair: &QualifiedPair, revision: i64) {
+    pair.engine
+        .db()
+        .advance_svn_watermark(&pair.repo_id, revision)
+        .unwrap();
+    pair.engine
+        .db()
+        .set_state(
+            &format!("last_svn_rev_{}", pair.repo_id),
+            &revision.to_string(),
+        )
+        .unwrap();
+}
+
+/// The mirror case: Git holds a file as executable and SVN does not mark it. An SVN
+/// edit of its content is not a mode change and leaves Git's bit alone; an SVN
+/// property change then decides it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_svn_edit_without_a_property_change_leaves_gits_executable_bit() {
+    let pair = pair("mode-preexisting-git").await;
+    put(&pair, "legacy.sh", b"#!/bin/sh\necho one\n");
+    svn(&pair, &["add", "--quiet", "legacy.sh"]);
+    svn(
+        &pair,
+        &["propset", "--quiet", "svn:executable", "*", "legacy.sh"],
+    );
+    commit(&pair, "add an executable script");
+    sync_to_git(&pair, 1, "script add").await;
+    // SVN drops the property in a revision the engine is told it has handled.
+    svn(
+        &pair,
+        &["propdel", "--quiet", "svn:executable", "legacy.sh"],
+    );
+    let revision = commit(&pair, "clear the bit");
+    mark_svn_revision_handled(&pair, revision);
+
+    put(&pair, "legacy.sh", b"#!/bin/sh\necho two\n");
+    commit(&pair, "edit content only");
+    let stats = pair.engine.run_sync_cycle().await.unwrap();
+    assert_eq!((stats.svn_to_git_count, stats.git_to_svn_count), (1, 0));
+    assert_eq!(git_mode(&pair, "legacy.sh"), "100755");
+    assert_eq!(
+        tracked_tree_at(&pair.bare, "refs/heads/main")["legacy.sh"],
+        b"#!/bin/sh\necho two\n"
+    );
+
+    // A property change is SVN deciding the mode.
+    svn(
+        &pair,
+        &[
+            "propset",
+            "--quiet",
+            "svn:mime-type",
+            "text/x-sh",
+            "legacy.sh",
+        ],
+    );
+    commit(&pair, "a property change");
+    sync_to_git(&pair, 1, "property change decides the mode").await;
+    assert_eq!(git_mode(&pair, "legacy.sh"), "100644");
+}
+
+/// A file Git edits that SVN does not have is added to SVN, with Git's bit.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_executable_file_missing_in_svn_is_added_with_its_bit() {
+    let pair = pair("mode-missing-in-svn").await;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = pair.developer.join("run.sh");
+        std::fs::write(&script, "#!/bin/sh\necho one\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git_cli(&pair.developer, &["add", "run.sh"]);
+        git_cli(
+            &pair.developer,
+            &["commit", "--quiet", "-m", "add an executable script"],
+        );
+    }
+    developer_push(&pair);
+    sync_to_svn(&pair, 1, "script add").await;
+    // SVN loses the file in a revision the engine is told it has handled.
+    svn(&pair, &["update", "--quiet"]);
+    svn(&pair, &["rm", "--quiet", "run.sh"]);
+    let revision = commit(&pair, "remove the script");
+    mark_svn_revision_handled(&pair, revision);
+
+    std::fs::write(pair.developer.join("run.sh"), "#!/bin/sh\necho two\n").unwrap();
+    git_cli(
+        &pair.developer,
+        &["commit", "--quiet", "-am", "edit, mode untouched"],
+    );
+    developer_push(&pair);
+    sync_to_svn(&pair, 1, "edit of a file SVN does not have").await;
+    assert!(svn_has_executable(&pair, "run.sh"));
 }

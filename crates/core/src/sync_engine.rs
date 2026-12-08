@@ -2414,10 +2414,39 @@ impl SyncEngine {
                     .file_properties_at_rev(path, before.latest_rev)
                     .await
                     .map_err(SyncError::SvnError)?;
-                if props.contains("<property ") || props.contains("<property>") {
+                // The Git entry is a regular file with or without the executable
+                // bit. SVN must say the same: `svn:executable` and nothing else
+                // for an executable file, no property at all otherwise.
+                let git_mode = {
+                    let git = self.git_client.lock().unwrap_or_else(|p| p.into_inner());
+                    git.changed_entry_modes(sha, path)
+                        .map_err(SyncError::GitError)?
+                        .1
+                };
+                let git_executable = match git_mode {
+                    // No entry in this commit: the content is a conflict decision
+                    // written in place of a Git delete. It is a plain file.
+                    Some(0o100644) | None => false,
+                    Some(0o100755) => true,
+                    Some(_) => {
+                        return Err(self.record_history_block(
+                            "unverified_no_target",
+                            "Git entry at the pinned target is not a regular file",
+                            Some(sha),
+                            None,
+                            None,
+                            None,
+                        ));
+                    }
+                };
+                let property_count =
+                    props.matches("<property ").count() + props.matches("<property>").count();
+                let only_executable =
+                    property_count == 1 && props.contains("name=\"svn:executable\"");
+                if property_count != 0 && !(git_executable && only_executable) {
                     return Err(self.record_history_block(
                         "unverified_no_target",
-                        "pinned SVN target has file properties outside the regular-byte projection",
+                        "pinned SVN target has file properties outside the regular-file projection",
                         Some(sha),
                         None,
                         None,
@@ -2427,7 +2456,7 @@ impl SyncEngine {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    if std::fs::metadata(&actual)
+                    let svn_executable = std::fs::metadata(&actual)
                         .map_err(|_| {
                             self.record_history_block(
                                 "unverified_no_target",
@@ -2441,11 +2470,16 @@ impl SyncEngine {
                         .permissions()
                         .mode()
                         & 0o111
-                        != 0
-                    {
-                        return Err(self.record_history_block("unverified_no_target",
-                            "pinned SVN target has executable semantics absent from Git regular file",
-                            Some(sha), None, None, None));
+                        != 0;
+                    if svn_executable != git_executable || only_executable != git_executable {
+                        return Err(self.record_history_block(
+                            "unverified_no_target",
+                            "pinned SVN target and the Git file differ in the executable bit",
+                            Some(sha),
+                            None,
+                            None,
+                            None,
+                        ));
                     }
                 }
                 #[cfg(not(unix))]
@@ -2461,7 +2495,8 @@ impl SyncEngine {
                     path.clone(),
                     serde_json::json!({
                         "sha256": hex::encode(Sha256::digest(expected)),
-                        "git_mode": 33188, "svn_executable": false,
+                        "git_mode": if git_executable { 33261 } else { 33188 },
+                        "svn_executable": git_executable,
                     }),
                 );
             }
@@ -4409,9 +4444,11 @@ impl SyncEngine {
                 ));
             }
 
-            // The current bridge maps regular-file bytes only. Mode, type,
-            // symlink and executable changes cannot be acknowledged by an
-            // empty SVN status or by a content-only no-target receipt.
+            // The bridge maps regular files: their bytes and the executable
+            // bit, which is `svn:executable` in SVN. A link, a submodule or a
+            // change of type cannot be acknowledged by an empty SVN status or
+            // by a no-target receipt.
+            let mut executable_by_path: Vec<(String, bool, bool)> = Vec::new();
             {
                 let git = self.git_client.lock().unwrap_or_else(|p| p.into_inner());
                 for (_, path, _) in &file_contents {
@@ -4422,11 +4459,22 @@ impl SyncEngine {
                         || previous
                             .into_iter()
                             .chain(current)
-                            .any(|mode| mode != 33188)
+                            .any(|mode| mode != 0o100644 && mode != 0o100755)
                     {
                         return Err(self.record_history_block("unsupported_git_semantics",
-                            "changed Git tree entry has mode or type unsupported by the SVN byte bridge",
+                            &format!("'{path}' is a link, a submodule or changes type in this Git commit; only regular files cross to SVN"),
                             Some(&change.sha), None, None, None));
+                    }
+                    // Only a commit that adds the file or changes its bit decides
+                    // `svn:executable`. An edit that leaves the mode alone leaves
+                    // SVN's property alone, so a file SVN marked executable before
+                    // the bit was carried does not lose it to an unrelated edit.
+                    if let Some(mode) = current {
+                        executable_by_path.push((
+                            path.clone(),
+                            mode == 0o100755,
+                            previous != current,
+                        ));
                     }
                 }
             }
@@ -4656,6 +4704,48 @@ impl SyncEngine {
                         .await
                         .map_err(SyncError::SvnError)?;
                 }
+            }
+            // 4a. The executable bit of each file this commit added or whose mode
+            // it changed. SVN keeps the working file's mode in step with
+            // `svn:executable`, so the mode on disk says what the working copy
+            // holds now. A commit that changes only the bit becomes a property
+            // change here.
+            #[cfg(unix)]
+            for (path, executable, mode_changed) in &executable_by_path {
+                use std::os::unix::fs::PermissionsExt;
+                // A file Git only edited but SVN did not have is new to SVN, and
+                // takes Git's bit like any added file.
+                if !mode_changed && !added_files.contains(&path.as_str()) {
+                    continue;
+                }
+                let Ok(meta) = std::fs::symlink_metadata(svn_wc_dir.path().join(path)) else {
+                    continue; // Not written: an override removed it from this commit.
+                };
+                if !meta.is_file() || (meta.permissions().mode() & 0o111 != 0) == *executable {
+                    continue;
+                }
+                let args: &[&str] = if *executable {
+                    &["propset", "svn:executable", "*", path]
+                } else {
+                    &["propdel", "svn:executable", path]
+                };
+                svn.run_svn_in_dir_public(svn_wc_dir.path(), args)
+                    .await
+                    .map_err(SyncError::SvnError)?;
+            }
+            #[cfg(not(unix))]
+            if executable_by_path
+                .iter()
+                .any(|(_, executable, _)| *executable)
+            {
+                return Err(self.record_history_block(
+                    "unsupported_git_semantics",
+                    "the executable bit cannot be carried to SVN on this platform",
+                    Some(&change.sha),
+                    None,
+                    None,
+                    None,
+                ));
             }
             if !deleted_files.is_empty() {
                 debug!(sha = %change.sha, count = deleted_files.len(), "staging deletions");
