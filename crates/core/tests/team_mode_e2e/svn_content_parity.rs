@@ -5,8 +5,8 @@
 //! what `svn export --ignore-keywords` yields at the SVN head must equal, path for path
 //! and byte for byte, the tree at the tip of the Git remote branch.
 //!
-//! The executable bit is compared too. File type is out of scope here: Git holds every
-//! file as a regular file.
+//! The executable bit and the file type are compared too: an SVN link (`svn:special`)
+//! is a Git link (mode 120000) with the same target, and nothing else.
 
 use super::*;
 
@@ -36,9 +36,10 @@ fn svn_content_at(pair: &QualifiedPair, revision: i64) -> BTreeMap<String, Vec<u
         .collect()
 }
 
-/// The files SVN holds at `revision` with whether each is executable.
-fn svn_tree_at(pair: &QualifiedPair, revision: i64) -> BTreeMap<String, (Vec<u8>, bool)> {
-    fn visit(root: &Path, dir: &Path, files: &mut BTreeMap<String, (Vec<u8>, bool)>) {
+/// The files and links SVN holds at `revision`, each with the Git mode it stands for:
+/// a link's bytes are its target, read without following it.
+fn svn_tree_at(pair: &QualifiedPair, revision: i64) -> BTreeMap<String, (Vec<u8>, &'static str)> {
+    fn visit(root: &Path, dir: &Path, files: &mut BTreeMap<String, (Vec<u8>, &'static str)>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let entry = entry.unwrap();
             let path = entry.path();
@@ -53,23 +54,21 @@ fn svn_tree_at(pair: &QualifiedPair, revision: i64) -> BTreeMap<String, (Vec<u8>
                 .to_str()
                 .unwrap()
                 .to_string();
-            let bytes = if kind.is_symlink() {
-                let mut stored = b"link ".to_vec();
-                stored.extend_from_slice(
-                    std::fs::read_link(&path)
-                        .unwrap()
-                        .to_str()
-                        .unwrap()
-                        .as_bytes(),
-                );
-                stored
-            } else {
-                std::fs::read(&path).unwrap()
-            };
+            if kind.is_symlink() {
+                use std::os::unix::ffi::OsStrExt;
+                let target = std::fs::read_link(&path).unwrap();
+                files.insert(name, (target.as_os_str().as_bytes().to_vec(), "120000"));
+                continue;
+            }
             use std::os::unix::fs::PermissionsExt;
-            let executable = !kind.is_symlink()
-                && std::fs::metadata(&path).unwrap().permissions().mode() & 0o111 != 0;
-            files.insert(name, (bytes, executable));
+            let executable = std::fs::symlink_metadata(&path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111
+                != 0;
+            let mode = if executable { "100755" } else { "100644" };
+            files.insert(name, (std::fs::read(&path).unwrap(), mode));
         }
     }
     let destination = pair
@@ -110,8 +109,9 @@ fn describe(bytes: Option<&Vec<u8>>) -> String {
     }
 }
 
-/// Both sides hold the same files with the same bytes, and Git holds them as regular
-/// files. The Git side is read from the remote, not from the engine's checkout.
+/// Both sides hold the same paths with the same bytes and the same type: a regular
+/// file, an executable file or a link, whose bytes are its target. The Git side is
+/// read from the remote, not from the engine's checkout.
 fn assert_sides_equal(pair: &QualifiedPair, step: &str) {
     let head = svn_youngest(&pair.svn_repo_root);
     let svn_side = svn_content_at(pair, head);
@@ -134,10 +134,11 @@ fn assert_sides_equal(pair: &QualifiedPair, step: &str) {
         "after {step}, SVN r{head} and the Git remote differ:\n{}",
         different.join("\n")
     );
-    // Git holds each file as a regular file, executable exactly where SVN says so.
+    // Git holds each path with the type SVN gives it: a link where SVN has a link,
+    // and a file that is executable exactly where SVN says so.
     let svn_modes: BTreeMap<String, &str> = svn_tree_at(pair, head)
         .into_iter()
-        .map(|(name, (_, executable))| (name, if executable { "100755" } else { "100644" }))
+        .map(|(name, (_, mode))| (name, mode))
         .collect();
     let listing = git_output(&pair.bare, &["ls-tree", "-r", "refs/heads/main"]);
     let git_modes: BTreeMap<String, &str> = listing
@@ -861,7 +862,7 @@ fn developer_push(pair: &QualifiedPair) {
 }
 
 fn svn_has_executable(pair: &QualifiedPair, path: &str) -> bool {
-    svn_tree_at(pair, svn_youngest(&pair.svn_repo_root))[path].1
+    svn_tree_at(pair, svn_youngest(&pair.svn_repo_root))[path].1 == "100755"
 }
 
 fn git_mode(pair: &QualifiedPair, path: &str) -> String {
@@ -1169,4 +1170,664 @@ async fn an_executable_file_missing_in_svn_is_added_with_its_bit() {
     developer_push(&pair);
     sync_to_svn(&pair, 1, "edit of a file SVN does not have").await;
     assert!(svn_has_executable(&pair, "run.sh"));
+}
+
+// ---------------------------------------------------------------------------
+// Links, and paths that change between a file, a link and a folder.
+// ---------------------------------------------------------------------------
+
+/// A file outside both repositories. No link may ever cause it to be read or written.
+struct Sentinel {
+    path: PathBuf,
+}
+
+const SENTINEL_BYTES: &[u8] = b"OUTSIDE-SENTINEL-7f3a must never be copied\n";
+
+impl Sentinel {
+    fn new(pair: &QualifiedPair) -> Self {
+        let path = pair.tmp.path().join("outside-sentinel.txt");
+        std::fs::write(&path, SENTINEL_BYTES).unwrap();
+        Self { path }
+    }
+
+    fn target(&self) -> &str {
+        self.path.to_str().unwrap()
+    }
+
+    /// The file is as it was, and its content is on neither side.
+    fn assert_untouched(&self, pair: &QualifiedPair, step: &str) {
+        assert_eq!(
+            std::fs::read(&self.path).unwrap(),
+            SENTINEL_BYTES,
+            "{step}: the file outside the repositories changed"
+        );
+        let holds = |bytes: &Vec<u8>| {
+            bytes
+                .windows(SENTINEL_BYTES.len())
+                .any(|window| window == SENTINEL_BYTES)
+        };
+        let head = svn_youngest(&pair.svn_repo_root);
+        assert!(
+            !svn_content_at(pair, head).values().any(holds),
+            "{step}: SVN holds the content behind a link"
+        );
+        assert!(
+            !tracked_tree_at(&pair.bare, "refs/heads/main")
+                .values()
+                .any(holds),
+            "{step}: Git holds the content behind a link"
+        );
+    }
+}
+
+/// Put a link at `path` under `root`, replacing a file or link that is there.
+fn link_at(root: &Path, path: &str, target: &str) {
+    let full = root.join(path);
+    std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+    if std::fs::symlink_metadata(&full).is_ok() {
+        std::fs::remove_file(&full).unwrap();
+    }
+    std::os::unix::fs::symlink(target, &full).unwrap();
+}
+
+fn svn_mode(pair: &QualifiedPair, path: &str) -> &'static str {
+    svn_tree_at(pair, svn_youngest(&pair.svn_repo_root))[path].1
+}
+
+fn svn_link_target(pair: &QualifiedPair, path: &str) -> String {
+    let (bytes, mode) = svn_tree_at(pair, svn_youngest(&pair.svn_repo_root))
+        .remove(path)
+        .unwrap_or_else(|| panic!("{path} is not in SVN"));
+    assert_eq!(mode, "120000", "{path} is not a link in SVN");
+    String::from_utf8(bytes).unwrap()
+}
+
+fn git_link_target(pair: &QualifiedPair, path: &str) -> String {
+    assert_eq!(
+        git_mode(pair, path),
+        "120000",
+        "{path} is not a link in Git"
+    );
+    String::from_utf8(tracked_tree_at(&pair.bare, "refs/heads/main")[path].clone()).unwrap()
+}
+
+/// Stage everything in the developer clone and commit it.
+fn developer_commit_all(pair: &QualifiedPair, message: &str) {
+    git_cli(&pair.developer, &["add", "--all"]);
+    git_cli(&pair.developer, &["commit", "--quiet", "-m", message]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn svn_links_become_git_links() {
+    let pair = pair("link-svn-to-git").await;
+    let sentinel = Sentinel::new(&pair);
+    put(&pair, "docs/v1.txt", b"version one\n");
+    put(&pair, "docs/v2.txt", b"version two\n");
+    put(&pair, "plain.txt", b"a file that becomes a link\n");
+    link_at(&pair.wc, "docs/latest", "v1.txt");
+    link_at(&pair.wc, "current", "docs");
+    link_at(&pair.wc, "ghost", "no such file");
+    link_at(&pair.wc, "absolute", sentinel.target());
+    link_at(&pair.wc, "docs/upward", "../../../outside-sentinel.txt");
+    link_at(&pair.wc, "becomes-file", "docs/v1.txt");
+    commit(&pair, "add links");
+    sync_to_git(&pair, 1, "SVN adds links").await;
+    assert_eq!(git_link_target(&pair, "docs/latest"), "v1.txt");
+    assert_eq!(git_link_target(&pair, "current"), "docs");
+    assert_eq!(git_link_target(&pair, "ghost"), "no such file");
+    assert_eq!(git_link_target(&pair, "absolute"), sentinel.target());
+    assert_eq!(
+        git_link_target(&pair, "docs/upward"),
+        "../../../outside-sentinel.txt"
+    );
+    sentinel.assert_untouched(&pair, "SVN adds links");
+    assert_quiet(&pair, "SVN adds links").await;
+
+    // Retarget one link, delete another.
+    link_at(&pair.wc, "docs/latest", "v2.txt");
+    svn(&pair, &["rm", "--quiet", "ghost"]);
+    commit(&pair, "retarget and delete");
+    sync_to_git(&pair, 1, "SVN retargets and deletes a link").await;
+    assert_eq!(git_link_target(&pair, "docs/latest"), "v2.txt");
+    assert_quiet(&pair, "SVN retargets a link").await;
+
+    // A file becomes a link and a link becomes a file, in one revision.
+    svn(&pair, &["rm", "--quiet", "plain.txt", "becomes-file"]);
+    link_at(&pair.wc, "plain.txt", "docs/v2.txt");
+    put(&pair, "becomes-file", b"no longer a link\n");
+    commit(&pair, "swap file and link");
+    sync_to_git(&pair, 1, "SVN swaps a file and a link").await;
+    assert_eq!(git_link_target(&pair, "plain.txt"), "docs/v2.txt");
+    assert_eq!(git_mode(&pair, "becomes-file"), "100644");
+    sentinel.assert_untouched(&pair, "SVN swaps a file and a link");
+    assert_quiet(&pair, "SVN swaps a file and a link").await;
+
+    // A developer's clone of the result holds the same links.
+    developer_pull(&pair);
+    assert_eq!(
+        std::fs::read_link(pair.developer.join("docs/latest")).unwrap(),
+        Path::new("v2.txt")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn svn_swaps_between_file_folder_and_link_arrive_as_one_commit_each() {
+    let pair = pair("swap-svn-to-git").await;
+    put(&pair, "to-folder", b"a file that becomes a folder\n");
+    put(&pair, "to-file/leaf.txt", b"a folder that becomes a file\n");
+    put(&pair, "to-file/deep/more.txt", b"more\n");
+    put(
+        &pair,
+        "to-link/inside.txt",
+        b"a folder that becomes a link\n",
+    );
+    link_at(&pair.wc, "link-to-folder", "to-folder");
+    commit(&pair, "seed");
+    sync_to_git(&pair, 1, "seed").await;
+
+    svn(
+        &pair,
+        &[
+            "rm",
+            "--quiet",
+            "to-folder",
+            "to-file",
+            "to-link",
+            "link-to-folder",
+        ],
+    );
+    put(&pair, "to-folder/inside.txt", b"inside\n");
+    put(&pair, "to-file", b"now a file\n");
+    link_at(&pair.wc, "to-link", "to-file");
+    put(&pair, "link-to-folder/child.txt", b"child\n");
+    commit(&pair, "swap everything in one revision");
+    sync_to_git(&pair, 1, "SVN swaps types in one revision").await;
+    assert_eq!(git_mode(&pair, "to-file"), "100644");
+    assert_eq!(git_link_target(&pair, "to-link"), "to-file");
+    assert_eq!(git_mode(&pair, "to-folder/inside.txt"), "100644");
+    assert_eq!(git_mode(&pair, "link-to-folder/child.txt"), "100644");
+    assert_quiet(&pair, "SVN swaps types in one revision").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn git_links_become_svn_links() {
+    let pair = pair("link-git-to-svn").await;
+    let sentinel = Sentinel::new(&pair);
+    let dev = pair.developer.clone();
+    std::fs::create_dir_all(dev.join("docs")).unwrap();
+    std::fs::write(dev.join("docs/v1.txt"), "version one\n").unwrap();
+    std::fs::write(dev.join("docs/v2.txt"), "version two\n").unwrap();
+    std::fs::write(dev.join("plain.txt"), "a file that becomes a link\n").unwrap();
+    link_at(&dev, "docs/latest", "v1.txt");
+    link_at(&dev, "current", "docs");
+    link_at(&dev, "ghost", "no such file");
+    link_at(&dev, "absolute", sentinel.target());
+    link_at(&dev, "docs/upward", "../../../outside-sentinel.txt");
+    link_at(&dev, "becomes-file", "docs/v1.txt");
+    developer_commit_all(&pair, "add links");
+    developer_push(&pair);
+    sync_to_svn(&pair, 1, "Git adds links").await;
+    assert_eq!(svn_link_target(&pair, "docs/latest"), "v1.txt");
+    assert_eq!(svn_link_target(&pair, "current"), "docs");
+    assert_eq!(svn_link_target(&pair, "ghost"), "no such file");
+    assert_eq!(svn_link_target(&pair, "absolute"), sentinel.target());
+    assert_eq!(
+        svn_link_target(&pair, "docs/upward"),
+        "../../../outside-sentinel.txt"
+    );
+    sentinel.assert_untouched(&pair, "Git adds links");
+    assert_quiet(&pair, "Git adds links").await;
+
+    // Retarget one link, delete another.
+    link_at(&dev, "docs/latest", "v2.txt");
+    std::fs::remove_file(dev.join("ghost")).unwrap();
+    developer_commit_all(&pair, "retarget and delete");
+    developer_push(&pair);
+    let before = svn_youngest(&pair.svn_repo_root);
+    sync_to_svn(&pair, 1, "Git retargets and deletes a link").await;
+    assert_eq!(svn_youngest(&pair.svn_repo_root), before + 1);
+    assert_eq!(svn_link_target(&pair, "docs/latest"), "v2.txt");
+    assert_quiet(&pair, "Git retargets a link").await;
+
+    // A file becomes a link and a link becomes a file, in one commit and one revision.
+    link_at(&dev, "plain.txt", "docs/v2.txt");
+    std::fs::remove_file(dev.join("becomes-file")).unwrap();
+    std::fs::write(dev.join("becomes-file"), "no longer a link\n").unwrap();
+    developer_commit_all(&pair, "swap file and link");
+    developer_push(&pair);
+    let before = svn_youngest(&pair.svn_repo_root);
+    sync_to_svn(&pair, 1, "Git swaps a file and a link").await;
+    assert_eq!(svn_youngest(&pair.svn_repo_root), before + 1);
+    assert_eq!(svn_link_target(&pair, "plain.txt"), "docs/v2.txt");
+    assert_eq!(svn_mode(&pair, "becomes-file"), "100644");
+    sentinel.assert_untouched(&pair, "Git swaps a file and a link");
+    assert_quiet(&pair, "Git swaps a file and a link").await;
+
+    // An SVN user's working copy of the result holds the same links.
+    svn(&pair, &["update", "--quiet"]);
+    assert_eq!(
+        std::fs::read_link(pair.wc.join("docs/latest")).unwrap(),
+        Path::new("v2.txt")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn git_swaps_between_file_folder_and_link_land_as_one_revision_each() {
+    let pair = pair("swap-git-to-svn").await;
+    let dev = pair.developer.clone();
+    std::fs::create_dir_all(dev.join("to-file/deep")).unwrap();
+    std::fs::create_dir_all(dev.join("to-link")).unwrap();
+    std::fs::write(dev.join("to-folder"), "a file that becomes a folder\n").unwrap();
+    std::fs::write(
+        dev.join("to-file/leaf.txt"),
+        "a folder that becomes a file\n",
+    )
+    .unwrap();
+    std::fs::write(dev.join("to-file/deep/more.txt"), "more\n").unwrap();
+    std::fs::write(
+        dev.join("to-link/inside.txt"),
+        "a folder that becomes a link\n",
+    )
+    .unwrap();
+    link_at(&dev, "link-to-folder", "to-folder");
+    developer_commit_all(&pair, "seed");
+    developer_push(&pair);
+    sync_to_svn(&pair, 1, "seed").await;
+
+    std::fs::remove_file(dev.join("to-folder")).unwrap();
+    std::fs::remove_dir_all(dev.join("to-file")).unwrap();
+    std::fs::remove_dir_all(dev.join("to-link")).unwrap();
+    std::fs::remove_file(dev.join("link-to-folder")).unwrap();
+    std::fs::create_dir_all(dev.join("to-folder")).unwrap();
+    std::fs::create_dir_all(dev.join("link-to-folder")).unwrap();
+    std::fs::write(dev.join("to-folder/inside.txt"), "inside\n").unwrap();
+    std::fs::write(dev.join("to-file"), "now a file\n").unwrap();
+    link_at(&dev, "to-link", "to-file");
+    std::fs::write(dev.join("link-to-folder/child.txt"), "child\n").unwrap();
+    developer_commit_all(&pair, "swap everything in one commit");
+    developer_push(&pair);
+    let before = svn_youngest(&pair.svn_repo_root);
+    sync_to_svn(&pair, 1, "Git swaps types in one commit").await;
+    assert_eq!(svn_youngest(&pair.svn_repo_root), before + 1);
+    assert_eq!(svn_mode(&pair, "to-file"), "100644");
+    assert_eq!(svn_link_target(&pair, "to-link"), "to-file");
+    assert_eq!(svn_mode(&pair, "to-folder/inside.txt"), "100644");
+    assert_eq!(svn_mode(&pair, "link-to-folder/child.txt"), "100644");
+    assert_quiet(&pair, "Git swaps types in one commit").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_an_executable_file_and_a_plain_file_cross_together() {
+    use std::os::unix::fs::PermissionsExt;
+    let pair = pair("link-mixed").await;
+    let dev = pair.developer.clone();
+    std::fs::write(dev.join("run.sh"), "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(dev.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(dev.join("notes.txt"), "notes\n").unwrap();
+    link_at(&dev, "run", "run.sh");
+    developer_commit_all(&pair, "a link, a script and a file");
+    developer_push(&pair);
+    sync_to_svn(&pair, 1, "Git mixed commit").await;
+    assert_eq!(svn_mode(&pair, "run.sh"), "100755");
+    assert_eq!(svn_mode(&pair, "notes.txt"), "100644");
+    assert_eq!(svn_link_target(&pair, "run"), "run.sh");
+    assert_quiet(&pair, "Git mixed commit").await;
+
+    svn(&pair, &["update", "--quiet"]);
+    put(&pair, "tool.sh", b"#!/bin/sh\necho tool\n");
+    put(&pair, "more.txt", b"more\n");
+    link_at(&pair.wc, "tool", "tool.sh");
+    svn(&pair, &["add", "--quiet", "tool.sh", "more.txt", "tool"]);
+    svn(
+        &pair,
+        &["propset", "--quiet", "svn:executable", "*", "tool.sh"],
+    );
+    commit(&pair, "a link, a script and a file from SVN");
+    sync_to_git(&pair, 1, "SVN mixed revision").await;
+    assert_eq!(git_mode(&pair, "tool.sh"), "100755");
+    assert_eq!(git_mode(&pair, "more.txt"), "100644");
+    assert_eq!(git_link_target(&pair, "tool"), "tool.sh");
+    assert_quiet(&pair, "SVN mixed revision").await;
+
+    // Each side then edits what the other added, links included.
+    developer_pull(&pair);
+    link_at(&dev, "tool", "run.sh");
+    developer_commit_all(&pair, "Git retargets SVN's link");
+    developer_push(&pair);
+    sync_to_svn(&pair, 1, "Git retargets SVN's link").await;
+    assert_eq!(svn_link_target(&pair, "tool"), "run.sh");
+    svn(&pair, &["update", "--quiet"]);
+    link_at(&pair.wc, "run", "tool.sh");
+    commit(&pair, "SVN retargets Git's link");
+    sync_to_git(&pair, 1, "SVN retargets Git's link").await;
+    assert_eq!(git_link_target(&pair, "run"), "tool.sh");
+    assert_quiet(&pair, "links retargeted on each side").await;
+}
+
+/// SVN content Git does not have is never deleted to make room for a Git file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_git_file_does_not_replace_an_svn_folder_with_other_content() {
+    let pair = pair("swap-folder-other-content").await;
+    pair.developer_commit("tree/leaf.txt", "leaf\n", "add a folder");
+    developer_push(&pair);
+    sync_to_svn(&pair, 1, "folder add").await;
+    // SVN gains a file in that folder in a revision the engine is told it has handled.
+    svn(&pair, &["update", "--quiet"]);
+    put(&pair, "tree/only-in-svn.txt", b"SVN only\n");
+    let revision = commit(&pair, "a file Git never receives");
+    mark_svn_revision_handled(&pair, revision);
+
+    git_cli(&pair.developer, &["rm", "--quiet", "-r", "tree"]);
+    std::fs::write(pair.developer.join("tree"), "now a file\n").unwrap();
+    developer_commit_all(&pair, "folder to file");
+    let sha = get_head_sha(&pair.developer);
+    developer_push(&pair);
+    let error = pair
+        .engine
+        .run_sync_cycle()
+        .await
+        .expect_err("the folder still holds SVN content");
+    let text = error.to_string();
+    assert!(
+        text.contains("tree/only-in-svn.txt") && text.contains(&sha),
+        "the hold names the path and the commit: {text}"
+    );
+    assert_eq!(
+        svn_youngest(&pair.svn_repo_root),
+        revision,
+        "SVN is untouched"
+    );
+    let tree = svn_content_at(&pair, revision);
+    assert_eq!(tree["tree/only-in-svn.txt"], b"SVN only\n");
+    assert_eq!(tree["tree/leaf.txt"], b"leaf\n");
+}
+
+/// A link target SVN cannot store stops the pair with the path and the commit named.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_git_link_with_a_line_break_in_its_target_is_held() {
+    let pair = pair("link-bad-target").await;
+    link_at(&pair.developer, "odd", "two\nlines");
+    developer_commit_all(&pair, "a link SVN cannot store");
+    let sha = get_head_sha(&pair.developer);
+    developer_push(&pair);
+    let before = svn_youngest(&pair.svn_repo_root);
+    let error = pair
+        .engine
+        .run_sync_cycle()
+        .await
+        .expect_err("SVN cannot store this target");
+    let text = error.to_string();
+    assert!(
+        text.contains("'odd'") && text.contains(&sha),
+        "the hold names the path and the commit: {text}"
+    );
+    assert_eq!(svn_youngest(&pair.svn_repo_root), before);
+}
+
+/// A Git link that SVN already holds as the same link is recorded as handled with no
+/// SVN revision, and a link that differs only in its target is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_git_link_svn_already_holds_needs_no_revision() {
+    let pair = pair("link-already-there").await;
+    put(&pair, "data.txt", b"data\n");
+    link_at(&pair.wc, "same", "data.txt");
+    link_at(&pair.wc, "as-text", "data.txt");
+    svn(&pair, &["add", "--quiet", "data.txt", "same"]);
+    // The text SVN stores for a link, as a regular file: not a link.
+    std::fs::remove_file(pair.wc.join("as-text")).unwrap();
+    put(&pair, "as-text", b"link data.txt");
+    let revision = commit(&pair, "SVN adds what Git is about to add");
+    mark_svn_revision_handled(&pair, revision);
+
+    std::fs::write(pair.developer.join("data.txt"), "data\n").unwrap();
+    link_at(&pair.developer, "same", "data.txt");
+    developer_commit_all(&pair, "the same file and link");
+    developer_push(&pair);
+    pair.engine.run_sync_cycle().await.unwrap();
+    assert_eq!(
+        svn_youngest(&pair.svn_repo_root),
+        revision,
+        "nothing to write"
+    );
+    assert_quiet(&pair, "a link SVN already holds").await;
+
+    // Git's link where SVN holds the link text as a file is a real change.
+    link_at(&pair.developer, "as-text", "data.txt");
+    developer_commit_all(&pair, "a link where SVN has a file");
+    developer_push(&pair);
+    let stats = pair.engine.run_sync_cycle().await.unwrap();
+    assert_eq!((stats.svn_to_git_count, stats.git_to_svn_count), (0, 1));
+    assert_eq!(svn_link_target(&pair, "as-text"), "data.txt");
+    assert_eq!(svn_link_target(&pair, "same"), "data.txt");
+}
+
+/// A change of type on one side and an edit on the other is a conflict on that path,
+/// whichever side changes the type. Nothing is written to either side.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_type_change_against_an_edit_is_a_conflict() {
+    for git_changes_type in [true, false] {
+        let pair = pair("link-conflict").await;
+        put(&pair, "shared.txt", b"one\n");
+        put(&pair, "other.txt", b"other\n");
+        commit(&pair, "seed");
+        sync_to_git(&pair, 1, "seed").await;
+        developer_pull(&pair);
+
+        if git_changes_type {
+            put(&pair, "shared.txt", b"one\nedited in SVN\n");
+            link_at(&pair.developer, "shared.txt", "other.txt");
+        } else {
+            svn(&pair, &["rm", "--quiet", "shared.txt"]);
+            link_at(&pair.wc, "shared.txt", "other.txt");
+            std::fs::write(pair.developer.join("shared.txt"), "one\nedited in Git\n").unwrap();
+        }
+        let revision = commit(&pair, "SVN changes the file");
+        developer_commit_all(&pair, "Git changes the file");
+        developer_push(&pair);
+        let tip = git_output(&pair.bare, &["rev-parse", "refs/heads/main"]);
+        let error = pair
+            .engine
+            .run_sync_cycle()
+            .await
+            .expect_err("both sides changed the path");
+        assert!(error.to_string().contains("shared.txt"), "{error}");
+        let conflicts = pair.engine.db().list_conflicts(None, 10).unwrap();
+        assert_eq!(
+            conflicts.len(),
+            1,
+            "Git changes the type: {git_changes_type}"
+        );
+        assert_eq!(conflicts[0].file_path, "shared.txt");
+        assert_eq!(svn_youngest(&pair.svn_repo_root), revision);
+        assert_eq!(
+            git_output(&pair.bare, &["rev-parse", "refs/heads/main"]),
+            tip
+        );
+    }
+}
+
+/// An executable Git file that SVN already holds with `svn:executable` needs no
+/// revision either, whatever other properties SVN has on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_executable_git_file_svn_already_holds_needs_no_revision() {
+    use std::os::unix::fs::PermissionsExt;
+    let pair = pair("mode-already-there").await;
+    put(&pair, "run.sh", b"#!/bin/sh\n");
+    put(&pair, "notes.txt", b"notes\n");
+    svn(&pair, &["add", "--quiet", "run.sh", "notes.txt"]);
+    svn(
+        &pair,
+        &["propset", "--quiet", "svn:executable", "*", "run.sh"],
+    );
+    svn(
+        &pair,
+        &[
+            "propset",
+            "--quiet",
+            "svn:mime-type",
+            "text/plain",
+            "notes.txt",
+        ],
+    );
+    let revision = commit(&pair, "SVN adds what Git is about to add");
+    mark_svn_revision_handled(&pair, revision);
+
+    let script = pair.developer.join("run.sh");
+    std::fs::write(&script, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(pair.developer.join("notes.txt"), "notes\n").unwrap();
+    developer_commit_all(&pair, "the same files");
+    developer_push(&pair);
+    pair.engine.run_sync_cycle().await.unwrap();
+    assert_eq!(
+        svn_youngest(&pair.svn_repo_root),
+        revision,
+        "nothing to write"
+    );
+    assert_sides_equal(&pair, "files SVN already holds");
+    assert_quiet(&pair, "files SVN already holds").await;
+}
+
+/// A revision Git would not hold exactly is refused, and the checkout is put back as it
+/// was even when the revision swaps a folder with a file or a link.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_revision_that_swaps_a_folder_leaves_the_checkout_as_it_was() {
+    for swap in [
+        "folder to file",
+        "folder to link",
+        "file to folder",
+        "link to folder",
+    ] {
+        let pair = pair(&format!("refused-{}", swap.replace(' ', "-"))).await;
+        put(&pair, ".gitattributes", b"*.txt text eol=lf\n");
+        put(&pair, "folder/leaf.bin", b"leaf\n");
+        put(&pair, "folder/deep/more.bin", b"more\n");
+        put(&pair, "file", b"a file\n");
+        link_at(&pair.wc, "link", "file");
+        commit(&pair, "seed");
+        sync_to_git(&pair, 1, "seed").await;
+
+        match swap {
+            "folder to file" => {
+                svn(&pair, &["rm", "--quiet", "folder"]);
+                put(&pair, "folder", b"now a file\n");
+            }
+            "folder to link" => {
+                svn(&pair, &["rm", "--quiet", "folder"]);
+                link_at(&pair.wc, "folder", "file");
+            }
+            "file to folder" => {
+                svn(&pair, &["rm", "--quiet", "file"]);
+                put(&pair, "file/inside.bin", b"inside\n");
+            }
+            _ => {
+                svn(&pair, &["rm", "--quiet", "link"]);
+                put(&pair, "link/inside.bin", b"inside\n");
+            }
+        }
+        // Git's line-ending rule stores other bytes than SVN holds for this file.
+        put(&pair, "windows.txt", b"one\r\ntwo\r\n");
+        let revision = commit(&pair, swap);
+        let tip = git_output(&pair.bare, &["rev-parse", "refs/heads/main"]);
+        let head = get_head_sha(&pair.bridge);
+        for attempt in ["first", "second"] {
+            let error = pair.engine.run_sync_cycle().await.unwrap_err();
+            assert!(
+                matches!(&error, SyncError::GitError(reposync_core::errors::GitError::ApplyFailed(detail))
+                    if detail.contains(&format!("r{revision}")) && detail.contains("windows.txt")),
+                "{swap}, {attempt} cycle: unexpected error: {error:?}"
+            );
+            assert_eq!(
+                git_output(&pair.bare, &["rev-parse", "refs/heads/main"]),
+                tip,
+                "{swap}, {attempt} cycle: nothing is pushed"
+            );
+            assert_eq!(get_head_sha(&pair.bridge), head, "{swap}, {attempt} cycle");
+            assert_eq!(
+                git_output(&pair.bridge, &["status", "--porcelain"]),
+                "",
+                "{swap}, {attempt} cycle: the checkout is as it was"
+            );
+        }
+        assert_eq!(
+            std::fs::read(pair.bridge.join("folder/deep/more.bin")).unwrap(),
+            b"more\n",
+            "{swap}"
+        );
+        assert_eq!(
+            std::fs::read_link(pair.bridge.join("link")).unwrap(),
+            Path::new("file"),
+            "{swap}"
+        );
+        assert!(
+            std::fs::symlink_metadata(pair.bridge.join("file"))
+                .unwrap()
+                .is_file(),
+            "{swap}"
+        );
+    }
+}
+
+/// Link targets SVN cannot store are held by name before anything is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn git_links_with_targets_svn_cannot_store_are_held() {
+    use std::os::unix::ffi::OsStrExt;
+    let long = "x".repeat(3000);
+    let targets: [&[u8]; 2] = [b"caf\xe9", long.as_bytes()];
+    for target in targets {
+        let pair = pair("link-unstorable-target").await;
+        std::os::unix::fs::symlink(
+            std::ffi::OsStr::from_bytes(target),
+            pair.developer.join("odd"),
+        )
+        .unwrap();
+        developer_commit_all(&pair, "a link SVN cannot store");
+        let sha = get_head_sha(&pair.developer);
+        developer_push(&pair);
+        let before = svn_youngest(&pair.svn_repo_root);
+        let error = pair
+            .engine
+            .run_sync_cycle()
+            .await
+            .expect_err("SVN cannot store this target");
+        let text = error.to_string();
+        assert!(
+            text.contains("'odd'") && text.contains(&sha) && text.contains("cannot store"),
+            "the hold names the path and the commit: {text}"
+        );
+        assert_eq!(svn_youngest(&pair.svn_repo_root), before);
+    }
+}
+
+/// Git deletes a file where SVN holds a folder Git never received: held, SVN untouched.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_git_delete_where_svn_holds_a_folder_is_held() {
+    let pair = pair("delete-over-folder").await;
+    pair.developer_commit("a", "a file\n", "add a file");
+    pair.developer_commit("other.txt", "one\n", "add another");
+    developer_push(&pair);
+    sync_to_svn(&pair, 2, "seed").await;
+    svn(&pair, &["update", "--quiet"]);
+    svn(&pair, &["rm", "--quiet", "a"]);
+    put(&pair, "a/svn-only.txt", b"SVN only\n");
+    let revision = commit(&pair, "a folder Git never receives");
+    mark_svn_revision_handled(&pair, revision);
+
+    git_cli(&pair.developer, &["rm", "--quiet", "a"]);
+    std::fs::write(pair.developer.join("other.txt"), "two\n").unwrap();
+    developer_commit_all(&pair, "delete the file and edit another");
+    let sha = get_head_sha(&pair.developer);
+    developer_push(&pair);
+    let error = pair
+        .engine
+        .run_sync_cycle()
+        .await
+        .expect_err("SVN holds a folder where Git deletes a file");
+    let text = error.to_string();
+    assert!(
+        text.contains("'a'") && text.contains(&sha) && text.contains("folder"),
+        "the hold names the path and the commit: {text}"
+    );
+    assert_eq!(svn_youngest(&pair.svn_repo_root), revision);
+    assert_eq!(svn_content_at(&pair, revision)["other.txt"], b"one\n");
 }

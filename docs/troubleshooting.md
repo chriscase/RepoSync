@@ -89,13 +89,37 @@ the path and the SVN revision or Git commit.
   rewrites the file when it is committed, usually a `text` or `eol` rule on a
   file with CRLF line endings. Remove the rule for that path in Git (or change
   the file in SVN), then let the next cycle retry. Nothing was pushed.
-- **"is a link, a submodule or changes type"**: a Git commit adds a symbolic
-  link or a submodule, or turns a file into one. Only regular files cross to
+- **"is a submodule or another entry that is not a file or a link"**: a Git
+  commit adds, changes or removes a submodule. Only files and links cross to
   SVN. Revert that part of the commit in Git, or skip the commit.
+- **"has a target SVN cannot store"**: a Git link whose target is empty,
+  longer than 1024 bytes, not UTF-8, or holds a NUL byte or a line break.
+  Change the link in Git, or skip the commit.
+- **"svn_folder_holds_other_content"**: a Git commit replaces a folder with a
+  file or a link, and SVN still holds a file in that folder that the commit
+  does not remove (for example one outside the pair's path rules). RepoSync
+  does not delete SVN content Git does not have. Move or delete the named file
+  in SVN, then let the next cycle retry. Nothing was written to SVN. The same
+  reason is given when a Git commit deletes a file and SVN holds a folder at
+  that path. Empty folders and properties set on the folder itself do not
+  count as content: they go with the folder when it is replaced.
+- **"this Git checkout cannot hold links (core.symlinks is false)"**: an SVN
+  revision adds a link and the service's Git checkout is on a file system or
+  configuration without links. Nothing was pushed.
 
-What crosses for a regular file: its exact bytes, and the executable bit
-(`100755` in Git is `svn:executable` in SVN), in both directions, including a
-change of only the bit.
+What crosses, in both directions:
+
+- A regular file: its exact bytes, and the executable bit (`100755` in Git is
+  `svn:executable` in SVN), including a change of only the bit.
+- A symbolic link (`120000` in Git, `svn:special` in SVN): the link itself with
+  its exact target. The target is carried as text and never opened, so a link
+  that is dangling, absolute or points outside the repository crosses unchanged
+  and nothing it points at is read or copied.
+- A path that changes between a file, a link and a folder in one commit or
+  revision arrives as one revision or commit on the other side.
+
+Full import, pair refresh and Personal mode still refuse an SVN tree that holds
+a link.
 
 ### Webhook not received
 

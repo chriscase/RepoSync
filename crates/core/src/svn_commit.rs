@@ -77,8 +77,13 @@ fn collect_regular_files(
     current: &Path,
     files: &mut BTreeMap<String, String>,
 ) -> Result<(), std::io::Error> {
-    if !current.exists() {
-        return Ok(());
+    // Nothing is read through a link: a link is an entry of its own, and the
+    // tree is the same whatever the link points at.
+    match std::fs::symlink_metadata(current) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
     }
     for entry in std::fs::read_dir(current)? {
         let entry = entry?;
@@ -87,11 +92,9 @@ fn collect_regular_files(
         if name == ".svn" {
             continue;
         }
-        if path.is_dir() {
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
             collect_regular_files(root, &path, files)?;
-            continue;
-        }
-        if !path.is_file() {
             continue;
         }
         let relative = path
@@ -99,6 +102,24 @@ fn collect_regular_files(
             .unwrap_or(&path)
             .to_string_lossy()
             .replace('\\', "/");
+        if meta.file_type().is_symlink() {
+            let target = std::fs::read_link(&path)?;
+            #[cfg(unix)]
+            let target = {
+                use std::os::unix::ffi::OsStrExt;
+                target.as_os_str().as_bytes().to_vec()
+            };
+            #[cfg(not(unix))]
+            let target = target.to_string_lossy().into_owned().into_bytes();
+            files.insert(
+                relative,
+                format!("{}:link", hex::encode(Sha256::digest(&target))),
+            );
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
         let bytes = std::fs::read(&path)?;
         let mut digest = hex::encode(Sha256::digest(&bytes));
         // An executable file is a different tree entry from the same bytes
@@ -106,7 +127,7 @@ fn collect_regular_files(
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            if std::fs::metadata(&path)?.permissions().mode() & 0o111 != 0 {
+            if meta.permissions().mode() & 0o111 != 0 {
                 digest.push_str(":executable");
             }
         }
@@ -143,7 +164,9 @@ pub async fn observed_svn_tree_at_revision(
 ) -> Result<String, SvnError> {
     let snapshot = tempfile::tempdir().map_err(SvnError::IoError)?;
     let dest = snapshot.path().join("export");
-    svn.export("", revision, &dest).await?;
+    // The tree hash below never follows a link, so a tree holding links is
+    // read as it is stored.
+    svn.carrying_links().export("", revision, &dest).await?;
     hash_regular_file_tree(&dest).map_err(SvnError::IoError)
 }
 
@@ -173,30 +196,35 @@ fn paths_match(
         .iter()
         .map(|p| (p.action.clone(), git_intent_path(&p.path)))
         .collect();
-    for (action, path) in &intended_keys {
-        if !observed.iter().any(|item| {
-            let Some(obs_path) = svn_log_path_to_branch_relative(&item.path, identity) else {
-                return false;
-            };
-            item.action == *action && obs_path == *path
-        }) {
-            return false;
-        }
-    }
-    observed.iter().all(|item| {
-        let Some(path) = svn_log_path_to_branch_relative(&item.path, identity) else {
-            return false;
-        };
-        if intended_keys
-            .iter()
-            .any(|(action, intended)| action == &item.action && intended == &path)
-        {
-            return true;
-        }
-        item.action == "A"
-            && intended_keys.iter().any(|(action, intended)| {
-                action == "A" && (intended.starts_with(&format!("{path}/")) || intended == &path)
-            })
+    let Some(observed_keys) = observed
+        .iter()
+        .map(|item| {
+            svn_log_path_to_branch_relative(&item.path, identity)
+                .map(|path| (item.action.clone(), path))
+        })
+        .collect::<Option<Vec<(String, String)>>>()
+    else {
+        return false;
+    };
+    let below = |path: &str, ancestor: &str| path.starts_with(&format!("{ancestor}/"));
+    // SVN records a path that changes between a file, a link and a folder as
+    // replaced ("R"), and a folder removed with everything in it as one entry.
+    // The tree hash is what proves the content; this only ties the revision's
+    // paths to the write that was planned.
+    intended_keys.iter().all(|(action, path)| {
+        observed_keys.iter().any(|(seen, seen_path)| {
+            (seen == action && seen_path == path)
+                || (seen == "R" && seen_path == path)
+                || (action == "D" && (seen == "D" || seen == "R") && below(path, seen_path))
+                || (action == "A" && seen == "R" && below(path, seen_path))
+        })
+    }) && observed_keys.iter().all(|(seen, seen_path)| {
+        intended_keys.iter().any(|(action, path)| {
+            (action == seen && path == seen_path)
+                || (seen == "A" && action == "A" && below(path, seen_path))
+                || (seen == "R" && (path == seen_path || below(path, seen_path)))
+                || (seen == "D" && action == "D" && below(path, seen_path))
+        })
     })
 }
 
@@ -497,6 +525,97 @@ pub async fn apply_svn_commit_reconciliation(
                 resume_authorized: false,
             })
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tree_tests {
+    use super::*;
+
+    fn intended(action: &str, path: &str) -> IntendedPath {
+        IntendedPath {
+            action: action.into(),
+            path: path.into(),
+            content_sha256: None,
+        }
+    }
+
+    /// A link is an entry of its own: its target is hashed, never what it points at,
+    /// and nothing below a linked directory is read.
+    #[test]
+    fn a_link_is_hashed_as_a_link() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), b"one").unwrap();
+        let tree = tempfile::tempdir().unwrap();
+        std::fs::write(tree.path().join("file"), b"target").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret"), tree.path().join("to-file"))
+            .unwrap();
+        std::os::unix::fs::symlink(outside.path(), tree.path().join("to-dir")).unwrap();
+        std::os::unix::fs::symlink("nowhere", tree.path().join("dangling")).unwrap();
+        let before = hash_regular_file_tree(tree.path()).unwrap();
+        // What a link points at is not part of the tree.
+        std::fs::write(outside.path().join("secret"), b"two").unwrap();
+        std::fs::write(outside.path().join("added"), b"new").unwrap();
+        assert_eq!(hash_regular_file_tree(tree.path()).unwrap(), before);
+        // Its target is.
+        std::fs::remove_file(tree.path().join("dangling")).unwrap();
+        std::os::unix::fs::symlink("elsewhere", tree.path().join("dangling")).unwrap();
+        let retargeted = hash_regular_file_tree(tree.path()).unwrap();
+        assert_ne!(retargeted, before);
+        // A link is not the regular file holding its target as text.
+        std::fs::remove_file(tree.path().join("dangling")).unwrap();
+        std::fs::write(tree.path().join("dangling"), b"elsewhere").unwrap();
+        assert_ne!(hash_regular_file_tree(tree.path()).unwrap(), retargeted);
+    }
+
+    /// SVN reports a change of type as a replaced path and a removed folder as one path.
+    #[test]
+    fn replaced_paths_match_the_planned_write() {
+        let identity = svn_path_identity("file:///repo", "file:///repo/trunk").unwrap();
+        let seen = |entries: &[(&str, &str)]| -> Vec<IntendedPath> {
+            entries
+                .iter()
+                .map(|(action, path)| intended(action, &format!("/trunk/{path}")))
+                .collect()
+        };
+        // A file that becomes a link, or a link that becomes a file.
+        assert!(paths_match(
+            &[intended("M", "a")],
+            &seen(&[("R", "a")]),
+            &identity
+        ));
+        // A file that becomes a folder.
+        assert!(paths_match(
+            &[intended("D", "a"), intended("A", "a/b")],
+            &seen(&[("R", "a"), ("A", "a/b")]),
+            &identity
+        ));
+        // A folder that becomes a file.
+        assert!(paths_match(
+            &[
+                intended("D", "a/b"),
+                intended("D", "a/c/d"),
+                intended("A", "a")
+            ],
+            &seen(&[("R", "a")]),
+            &identity
+        ));
+        // An unplanned path is still refused, replaced or not.
+        assert!(!paths_match(
+            &[intended("M", "a")],
+            &seen(&[("R", "a"), ("R", "z")]),
+            &identity
+        ));
+        assert!(!paths_match(
+            &[intended("M", "a")],
+            &seen(&[("M", "a"), ("D", "z")]),
+            &identity
+        ));
+        assert!(!paths_match(
+            &[intended("M", "a"), intended("A", "b")],
+            &seen(&[("R", "a")]),
+            &identity
+        ));
     }
 }
 
