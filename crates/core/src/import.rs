@@ -3827,7 +3827,7 @@ pub async fn run_full_import(
         }
 
         // Copy with policy enforcement (only needed for full export path)
-        let copy_stats = if used_incremental {
+        let mut copy_stats = if used_incremental {
             CopyStats::default()
         } else {
             match copy_tree_with_policy(export_dir.path(), &repo_path, file_policy, db) {
@@ -3857,6 +3857,19 @@ pub async fn run_full_import(
                     return Ok(ImportOutcome::Cancelled { commits: count });
                 }
                 return Err(e).context("independent incremental-import export failed");
+            }
+            // A text patch cannot carry binary files, empty files, bytes that
+            // are not UTF-8 or carriage returns, and can apply cleanly while
+            // leaving different bytes. When the checkout does not equal the
+            // export, take the export itself, as for a revision whose patch
+            // did not apply.
+            if let Err(error) = verify_export_projection(export_dir.path(), &repo_path, file_policy)
+            {
+                debug!(rev, error = %error, "incremental apply differs from the SVN export, using full export");
+                remove_stale_files(export_dir.path(), &repo_path)
+                    .context("import stale-file removal failed after an inexact patch")?;
+                copy_stats = copy_tree_with_policy(export_dir.path(), &repo_path, file_policy, db)
+                    .context("import copy failed after an inexact patch")?;
             }
         }
         verify_export_projection(export_dir.path(), &repo_path, file_policy)

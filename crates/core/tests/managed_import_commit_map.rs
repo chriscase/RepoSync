@@ -339,6 +339,198 @@ async fn managed_full_import_tags_commit_map_repo_id() {
     assert_commit_map_rows_tagged(&db, repo_id);
 }
 
+fn run_checked(program: &str, dir: &Path, args: &[&str]) -> Vec<u8> {
+    let output = Command::new(program)
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{program} {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+/// Every commit of a full-history import holds exactly what SVN holds at its
+/// revision: binary files, bytes that are not UTF-8, carriage returns and empty
+/// files included. A text patch cannot carry these, so each such revision must
+/// come from the export.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_import_commits_hold_exact_svn_content_at_every_revision() {
+    if !toolchain_available() {
+        panic!("svn, svnadmin and git are required");
+    }
+    let _guard = managed_import_test_lock().lock().await;
+    let tmp = TempDir::new().unwrap();
+    let svn_url = create_svn_repo(tmp.path());
+    let wc = tmp.path().join("svn_wc");
+    svn_checkout(&svn_url, &wc);
+    let binary = |seed: u8| -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n\0\0".to_vec();
+        bytes.extend((0..3000u32).map(|i| (i as u8).wrapping_mul(29).wrapping_add(seed)));
+        bytes
+    };
+    let revisions: Vec<Vec<(&str, Option<Vec<u8>>)>> = vec![
+        vec![("plain.txt", Some(b"first\n".to_vec()))],
+        vec![
+            ("logo.png", Some(binary(1))),
+            ("plain.txt", Some(b"first\nsecond\n".to_vec())),
+        ],
+        vec![("latin1.txt", Some(b"caf\xe9\n".to_vec()))],
+        vec![("latin1.txt", Some(b"caf\xe9\nna\xefve\n".to_vec()))],
+        vec![("crlf.txt", Some(b"one\r\ntwo\r\n".to_vec()))],
+        vec![(
+            "crlf.txt",
+            Some(b"one\r\ntwo changed\r\nthree\r\n".to_vec()),
+        )],
+        vec![("empty.txt", Some(Vec::new()))],
+        vec![("logo.png", Some(binary(2)))],
+        vec![
+            ("logo.png", None),
+            ("empty.txt", Some(b"filled\n".to_vec())),
+        ],
+    ];
+    for (index, files) in revisions.iter().enumerate() {
+        for (name, content) in files {
+            match content {
+                Some(bytes) => std::fs::write(wc.join(name), bytes).unwrap(),
+                None => {
+                    run_checked("svn", &wc, &["rm", "--quiet", name]);
+                }
+            }
+        }
+        run_checked("svn", &wc, &["add", "--force", "--quiet", "."]);
+        run_checked(
+            "svn",
+            &wc,
+            &[
+                "commit",
+                "--quiet",
+                "-m",
+                &format!("revision {}", index + 1),
+                "--username",
+                "fixture",
+                "--non-interactive",
+            ],
+        );
+    }
+
+    let git_work = tmp.path().join("git_work");
+    let bare = tmp.path().join("origin.git");
+    let git_client = setup_git_with_bare_origin(&git_work, &bare);
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let db = Database::new(data_dir.join("state.db")).unwrap();
+    db.initialize().unwrap();
+    let _fence = writer_fence::claim(&db, &data_dir).unwrap();
+    let repo_id = "managed-full-content";
+    let repo = insert_managed_repo(&db, repo_id, &svn_url, &git_work);
+    let fingerprint = import_target_fingerprint(&repo, &git_work);
+    let op = db
+        .create_import_operation(repo_id, "admin", "full-import-content", &fingerprint)
+        .unwrap();
+    db.start_import_operation(repo_id, &op.id).unwrap();
+    let identity_mapper =
+        IdentityMapper::new(&reposync_core::config::IdentityConfig::default()).unwrap();
+    let outcome = reposync_core::import::run_full_import(
+        &SvnClient::new(&svn_url, "", ""),
+        &git_client,
+        &identity_mapper,
+        &db,
+        &FilePolicy::new(0, Vec::new()),
+        &import_config(),
+        ImportRunState {
+            progress: Arc::new(RwLock::new(ImportProgress {
+                phase: ImportPhase::Importing,
+                ..ImportProgress::default()
+            })),
+            ws_broadcast: None,
+            repo_id: Some(repo_id.to_string()),
+            operation_id: Some(op.id.clone()),
+            cancel_signal: Some(Arc::new(AtomicBool::new(false))),
+        },
+    )
+    .await
+    .expect("full import must succeed");
+    assert!(
+        matches!(
+            outcome,
+            ImportOutcome::Completed { commits, .. }
+                | ImportOutcome::ReconciliationRequired { commits, .. } if commits as usize == revisions.len()
+        ),
+        "full import outcome: {outcome:?}"
+    );
+
+    // One commit per revision, oldest first, each compared with SVN's own export.
+    let mut rows: Vec<(i64, String)> = {
+        let conn = db.conn();
+        let mut statement = conn
+            .prepare(
+                "SELECT svn_rev, git_sha FROM commit_map \
+                 WHERE direction = 'svn_to_git' AND repo_id = ?1 ORDER BY svn_rev",
+            )
+            .unwrap();
+        let rows = statement
+            .query_map([repo_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        rows
+    };
+    rows.dedup();
+    assert_eq!(
+        rows.iter().map(|(rev, _)| *rev).collect::<Vec<_>>(),
+        (1..=revisions.len() as i64).collect::<Vec<_>>()
+    );
+    for (revision, sha) in rows {
+        let export = tmp.path().join(format!("export-{revision}"));
+        run_checked(
+            "svn",
+            tmp.path(),
+            &[
+                "export",
+                "--quiet",
+                "-r",
+                &revision.to_string(),
+                &format!("{svn_url}@{revision}"),
+                export.to_str().unwrap(),
+            ],
+        );
+        let mut expected = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(&export).unwrap() {
+            let entry = entry.unwrap();
+            assert!(entry.file_type().unwrap().is_file());
+            expected.insert(
+                entry.file_name().into_string().unwrap(),
+                std::fs::read(entry.path()).unwrap(),
+            );
+        }
+        let listing = run_checked("git", &bare, &["ls-tree", "-r", "--name-only", &sha]);
+        let mut actual = std::collections::BTreeMap::new();
+        for name in String::from_utf8(listing).unwrap().lines() {
+            actual.insert(
+                name.to_string(),
+                run_checked("git", &bare, &["show", &format!("{sha}:{name}")]),
+            );
+        }
+        assert_eq!(
+            actual.keys().collect::<Vec<_>>(),
+            expected.keys().collect::<Vec<_>>(),
+            "files at r{revision}"
+        );
+        for (name, bytes) in &expected {
+            assert!(
+                actual[name] == *bytes,
+                "r{revision} {name}: Git holds {} bytes, SVN holds {} bytes, or the bytes differ",
+                actual[name].len(),
+                bytes.len()
+            );
+        }
+    }
+}
+
 /// A real snapshot is an authenticated starting frontier, not an instruction
 /// to skip the first later SVN revision or replay the baseline into SVN.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
