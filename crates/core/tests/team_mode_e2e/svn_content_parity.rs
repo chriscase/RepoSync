@@ -552,6 +552,87 @@ async fn a_git_rule_that_rewrites_content_is_not_published() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_line_ending_only_edit_under_a_git_rule_is_not_recorded_as_synced() {
+    let pair = pair("content-eol-only").await;
+    put(&pair, ".gitattributes", b"*.txt text eol=lf\n");
+    put(&pair, "notes.txt", b"one\ntwo\n");
+    commit(&pair, "a line-ending rule and an LF file");
+    sync_to_git(&pair, 1, "LF file under the rule").await;
+
+    // Only carriage returns change. Git's rule strips them when the file is
+    // staged, so Git sees nothing to commit while SVN holds other bytes.
+    put(&pair, "notes.txt", b"one\r\ntwo\r\n");
+    let revision = commit(&pair, "LF to CRLF");
+    let tip = git_output(&pair.bare, &["rev-parse", "refs/heads/main"]);
+    let error = pair.engine.run_sync_cycle().await.unwrap_err();
+    assert!(
+        matches!(&error, SyncError::GitError(reposync_core::errors::GitError::ApplyFailed(detail))
+            if detail.contains(&format!("r{revision}")) && detail.contains("notes.txt")),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(
+        git_output(&pair.bare, &["rev-parse", "refs/heads/main"]),
+        tip
+    );
+    assert_eq!(get_head_sha(&pair.bridge), tip);
+    assert_eq!(git_output(&pair.bridge, &["status", "--porcelain"]), "");
+    assert_eq!(
+        pair.engine
+            .db()
+            .get_repo_watermark(&pair.repo_id)
+            .unwrap()
+            .0,
+        revision - 1,
+        "the revision must stay pending"
+    );
+    let no_target: i64 = pair
+        .engine
+        .db()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'svn_to_git_no_target' AND svn_rev = ?1",
+            [revision],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(no_target, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wide_revision_is_fetched_without_exporting_whole_trees() {
+    let pair = pair("content-wide").await;
+    // Files nobody changes later, some of them large: a later revision must not
+    // have to fetch them.
+    put(&pair, "untouched/big.bin", &binary(20, 8 * 1024 * 1024));
+    for index in 0..30 {
+        put(&pair, &format!("top{index}.txt"), b"seed\n");
+        put(&pair, &format!("d{index}/only.txt"), b"seed\n");
+        put(
+            &pair,
+            &format!("crowd/f{index}.bin"),
+            &binary(index as u8, 64),
+        );
+    }
+    commit(&pair, "seed a wide tree");
+    sync_to_git(&pair, 1, "wide seed").await;
+
+    // More than sixteen files with no directory in common: files at the top,
+    // one file in each of many directories, and many files in one directory.
+    for index in 0..10 {
+        put(&pair, &format!("top{index}.txt"), b"changed\r\n");
+        put(&pair, &format!("d{index}/only.txt"), b"");
+        put(
+            &pair,
+            &format!("crowd/f{index}.bin"),
+            &binary(100 + index as u8, 80),
+        );
+    }
+    svn(&pair, &["rm", "--quiet", "crowd/f29.bin", "top29.txt"]);
+    commit(&pair, "a wide change");
+    sync_to_git(&pair, 1, "wide change").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn git_changes_still_reach_svn_between_content_revisions() {
     let pair = pair("content-both-ways").await;
     put(&pair, "shared.bin", &binary(13, 512));

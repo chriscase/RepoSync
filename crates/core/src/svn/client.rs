@@ -449,6 +449,10 @@ impl SvnClient {
     /// URL, one entry per node. A copied or deleted directory is expanded by SVN
     /// into its files, so callers never infer a subtree from one log line.
     ///
+    /// The comparison follows this URL's own history. A revision that replaces
+    /// the URL itself with a copy of another path is compared against the copy
+    /// source and can report fewer changes than the two trees differ by.
+    ///
     /// Paths are relative to this client's URL and already validated.
     #[instrument(skip(self), fields(url = %diagnostic_url(&self.url), rev))]
     pub async fn revision_entries(&self, rev: i64) -> Result<Vec<SvnRevisionEntry>, SvnError> {
@@ -472,28 +476,35 @@ impl SvnClient {
 
     /// Export one file or directory exactly as the repository stores it at
     /// `rev`: keywords are not expanded, externals are not fetched, and a file
-    /// with `svn:eol-style=native` gets LF on every host. The caller reads the
-    /// result without following links.
+    /// with `svn:eol-style=native` gets LF on every host. With `files_only`,
+    /// `path` is a directory and only the files directly in it are exported.
+    /// The caller reads the result without following links.
     #[instrument(skip(self, path), fields(url = %diagnostic_url(&self.url), rev))]
-    pub async fn export_exact(&self, path: &str, rev: i64, dest: &Path) -> Result<(), SvnError> {
+    pub async fn export_exact(
+        &self,
+        path: &str,
+        rev: i64,
+        dest: &Path,
+        files_only: bool,
+    ) -> Result<(), SvnError> {
         let src_url = repository_url(&self.url, path)?;
         let rev_str = rev.to_string();
         let dest_str = local_destination(dest)?;
         let peg_url = literal_url(&src_url, Some(rev))?;
-        self.run_svn(&[
+        let mut args = vec![
             "export",
             "--force",
             "--ignore-externals",
             "--ignore-keywords",
             "--native-eol",
             "LF",
-            "-r",
-            &rev_str,
-            "--",
-            &peg_url,
-            dest_str,
-        ])
-        .await?;
+        ];
+        if files_only {
+            // The files directly in a directory, without its subdirectories.
+            args.extend(["--depth", "files"]);
+        }
+        args.extend(["-r", &rev_str, "--", &peg_url, dest_str]);
+        self.run_svn(&args).await?;
         Ok(())
     }
 

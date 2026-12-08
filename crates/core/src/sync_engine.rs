@@ -824,6 +824,33 @@ impl SyncEngine {
         }
     }
 
+    /// Record that Git would not hold SVN's content for a revision, and build the
+    /// error that stops the pair there. Nothing was pushed.
+    fn svn_content_mismatch(&self, change: &SvnChangeSet, reason: &str) -> SyncError {
+        warn!(
+            rev = change.revision,
+            reason = %reason,
+            "Git commit does not match SVN content; not pushed"
+        );
+        let _ = self.db.insert_audit_log_with_repo(AuditLogInput {
+            action: "svn_to_git_content_mismatch",
+            direction: Some("svn_to_git"),
+            svn_rev: Some(change.revision),
+            git_sha: None,
+            author: Some(&change.author),
+            details: Some(&format!(
+                "Stopped at r{}: Git would not hold SVN's content and nothing was pushed: {reason}",
+                change.revision
+            )),
+            success: false,
+            repo_id: self.effective_repo_id(),
+        });
+        SyncError::GitError(crate::errors::GitError::ApplyFailed(format!(
+            "SVN r{} could not be applied; later revisions remain pending: Git would not hold SVN's content and nothing was pushed: {reason}",
+            change.revision
+        )))
+    }
+
     /// Put the Git checkout back as it was before an SVN revision was written into it.
     fn undo_svn_content_write(&self, head_before: &str, created: &svn_content::WrittenPaths) {
         created.remove_created();
@@ -3116,27 +3143,55 @@ impl SyncEngine {
                 }
             };
 
-            // 2b. LFS enforcement, before staging so that the clean filter sees the
-            // updated .gitattributes. Then stage the written files by name: an ignore
-            // rule in Git must not keep a file SVN holds out of the commit.
-            let (diff_applied, no_target_content) = if written {
-                self.track_large_files(&repo_path, change);
-                let differs = tokio::task::block_in_place(|| {
-                    if let Some(content) = &content {
-                        svn_content::stage_written_paths(&repo_path, content)?;
+            // 2b. Does the Git commit already hold this revision? The proof reads
+            // the stored bytes of the current commit against SVN's, so SVN
+            // properties, empty directories and content Git already holds leave
+            // nothing to commit, and a Git attribute cannot hide a difference.
+            let (diff_applied, no_target_content) = match (&content, written) {
+                (_, false) => (false, false),
+                (None, true) => (true, false),
+                (Some(fetched), true) => {
+                    let staged = tokio::task::block_in_place(|| {
+                        let Some(difference) =
+                            svn_content::commit_difference(&repo_path, &head_before, fetched)?
+                        else {
+                            return Ok(None);
+                        };
+                        // LFS enforcement comes before staging so that the clean
+                        // filter sees the updated .gitattributes. The written files
+                        // are staged by name: an ignore rule in Git must not keep a
+                        // file SVN holds out of the commit.
+                        self.track_large_files(&repo_path, change);
+                        svn_content::stage_written_paths(&repo_path, fetched)
+                            .and_then(|()| svn_content::checkout_differs(&repo_path))
+                            .map(|differs| Some((difference, differs)))
+                            .map_err(|error| error.to_string())
+                    });
+                    match staged {
+                        Ok(None) => (false, true),
+                        Ok(Some((_, true))) => (true, false),
+                        Ok(Some((difference, false))) => {
+                            // Git stores other bytes than SVN for this revision and
+                            // staging SVN's bytes changes nothing: an attribute in
+                            // Git rewrites the content. Recording the revision as
+                            // synced would leave the two sides different.
+                            self.undo_svn_content_write(&head_before, &created);
+                            return Err(self.svn_content_mismatch(
+                                change,
+                                &format!(
+                                    "{difference}, and Git's attributes for it leave nothing to commit"
+                                ),
+                            ));
+                        }
+                        Err(detail) => {
+                            // Leave no half-staged revision behind for the next cycle.
+                            self.undo_svn_content_write(&head_before, &created);
+                            return Err(SyncError::GitError(crate::errors::GitError::IoError(
+                                std::io::Error::other(detail),
+                            )));
+                        }
                     }
-                    svn_content::checkout_differs(&repo_path)
-                })
-                .map_err(|error| {
-                    // Leave no half-staged revision behind for the next cycle.
-                    self.undo_svn_content_write(&head_before, &created);
-                    SyncError::GitError(crate::errors::GitError::IoError(error))
-                })?;
-                // SVN properties, empty directories and content Git already holds
-                // leave nothing to commit.
-                (differs, !differs)
-            } else {
-                (false, false)
+                }
             };
             let no_target_detail = if decided.is_empty() {
                 "No file-content delta under active SVN path"
@@ -3148,7 +3203,8 @@ impl SyncEngine {
                 // decided path may leave Git exactly as it is.
                 let changed = tokio::task::block_in_place(|| {
                     self.write_conflict_overrides_to_git(&repo_path, &decided)
-                })?;
+                })
+                .inspect_err(|_| self.undo_svn_content_write(&head_before, &created))?;
                 (changed, !changed)
             } else {
                 (diff_applied, no_target_content)
@@ -3319,30 +3375,7 @@ impl SyncEngine {
                         error
                     }
                     SvnContentCommitError::Mismatch(reason) => {
-                        warn!(
-                            rev = change.revision,
-                            reason = %reason,
-                            "Git commit does not match SVN content; not pushed"
-                        );
-                        let _ = self.db.insert_audit_log_with_repo(AuditLogInput {
-                            action: "svn_to_git_content_mismatch",
-                            direction: Some("svn_to_git"),
-                            svn_rev: Some(change.revision),
-                            git_sha: None,
-                            author: Some(&change.author),
-                            details: Some(&format!(
-                                "Stopped at r{}: the Git commit did not match SVN and was not pushed: {reason}",
-                                change.revision
-                            )),
-                            success: false,
-                            repo_id: self.effective_repo_id(),
-                        });
-                        SyncError::GitError(crate::errors::GitError::ApplyFailed(
-                            format!(
-                                "SVN r{} could not be applied; later revisions remain pending: the Git commit did not match SVN and was not pushed: {reason}",
-                                change.revision
-                            ),
-                        ))
+                        self.svn_content_mismatch(change, &reason)
                     }
                 })?;
 
