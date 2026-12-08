@@ -100,7 +100,17 @@ fn collect_regular_files(
             .to_string_lossy()
             .replace('\\', "/");
         let bytes = std::fs::read(&path)?;
-        files.insert(relative, hex::encode(Sha256::digest(&bytes)));
+        let mut digest = hex::encode(Sha256::digest(&bytes));
+        // An executable file is a different tree entry from the same bytes
+        // without the bit. A tree with no executable file hashes as before.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if std::fs::metadata(&path)?.permissions().mode() & 0o111 != 0 {
+                digest.push_str(":executable");
+            }
+        }
+        files.insert(relative, digest);
     }
     Ok(())
 }

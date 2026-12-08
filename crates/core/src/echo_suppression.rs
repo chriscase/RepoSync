@@ -154,8 +154,10 @@ pub(crate) fn git_no_target_outcome_is_verified(record: &serde_json::Value) -> b
                         && paths.values().all(|entry| {
                             entry.is_null()
                                 || (entry["sha256"].as_str().is_some_and(is_full_git_oid)
-                                    && entry["git_mode"] == 33188
-                                    && entry["svn_executable"] == false)
+                                    && ((entry["git_mode"] == 33188
+                                        && entry["svn_executable"] == false)
+                                        || (entry["git_mode"] == 33261
+                                            && entry["svn_executable"] == true)))
                         })
                 })
         }
