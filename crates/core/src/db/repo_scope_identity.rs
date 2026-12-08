@@ -672,6 +672,22 @@ pub fn purge_repository_scope_kv(
             conn.execute("DELETE FROM kv_state WHERE key = ?1", [&key])?;
         }
     }
+    // Skip receipts are keyed by the repository's name. One left behind would
+    // hide the same commit from a repository created again under that name.
+    for key in list_kv_keys_glob(conn, "handled_git_excluded_*")? {
+        let Some(value) = kv_payload_for_key(conn, &key)? else {
+            continue;
+        };
+        let owned = serde_json::from_str::<serde_json::Value>(&value).is_ok_and(|receipt| {
+            receipt["repo_id"].as_str() == Some(repo_id)
+                && receipt["git_sha"].as_str().is_some_and(|sha| {
+                    key == crate::skip_commit::exclusion_receipt_key(repo_id, sha)
+                })
+        });
+        if owned {
+            conn.execute("DELETE FROM kv_state WHERE key = ?1", [&key])?;
+        }
+    }
     if let Some(scope) = scope_uuid {
         for key in [
             last_git_sha_kv_key(scope),

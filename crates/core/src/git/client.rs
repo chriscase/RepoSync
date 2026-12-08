@@ -1157,6 +1157,18 @@ impl GitClient {
         Ok((previous, current))
     }
 
+    /// The commit a submodule at `path` points at after commit `sha`, if the
+    /// entry there is a submodule.
+    pub fn submodule_at(&self, sha: &str, path: &str) -> Result<Option<String>, GitError> {
+        let commit = self.repo.find_commit(Oid::from_str(sha)?)?;
+        match commit.tree()?.get_path(std::path::Path::new(path)) {
+            Ok(entry) if entry.filemode() == 0o160000 => Ok(Some(entry.id().to_string())),
+            Ok(_) => Ok(None),
+            Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Size in bytes of a regular file at a specific commit, read from the
     /// object header without loading the blob.
     ///

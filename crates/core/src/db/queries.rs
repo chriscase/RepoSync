@@ -2290,10 +2290,12 @@ impl Database {
             )?;
         }
 
+        let scope_uuid = super::repo_scope_identity::repository_scope_uuid(&tx, repo_id)?;
         for sha in excluded_commits {
             let receipt = serde_json::json!({
                 "version": crate::skip_commit::EXCLUSION_RECEIPT_VERSION,
                 "repo_id": repo_id,
+                "scope_uuid": scope_uuid,
                 "git_sha": sha,
                 "reason": reason,
                 "frontier_sha": frontier_sha,

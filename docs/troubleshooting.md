@@ -89,9 +89,22 @@ the path and the SVN revision or Git commit.
   rewrites the file when it is committed, usually a `text` or `eol` rule on a
   file with CRLF line endings. Remove the rule for that path in Git (or change
   the file in SVN), then let the next cycle retry. Nothing was pushed.
-- **"is a submodule or another entry that is not a file or a link"**: a Git
-  commit adds, changes or removes a submodule. Only files and links cross to
-  SVN. Revert that part of the commit in Git, or skip the commit.
+- **"git_submodule"**: a Git commit adds a submodule or moves its pointer. The
+  message names the path, the Git commit, and the commit the submodule points
+  at. Submodules do not cross to SVN and nothing was written. Skip the named
+  commit and the pair continues with the
+  commits after it; SVN will not hold the submodule. Every later commit that
+  moves the submodule's pointer is held the same way; a commit that removes
+  the submodule is not. The `.gitmodules` file is an ordinary file: it is
+  skipped with the commit that adds it, and a later edit to it crosses to SVN.
+  Known limit: when the submodule arrived through a side branch that was
+  merged after the main branch moved on, the skip does not work cleanly. If
+  the skip is refused as "non_contiguous", selecting the earlier commits it
+  lists as well is accepted, but those commits then never reach SVN, and the
+  merge commit is held next and needs a second skip. If it is refused as
+  "unproven_ancestry", the pair stays held. A submodule commit made locally
+  and then merged with the service's own commits by `git pull` is not
+  affected.
 - **"has a target SVN cannot store"**: a Git link whose target is empty,
   longer than 1024 bytes, not UTF-8, or holds a NUL byte or a line break.
   Change the link in Git, or skip the commit.

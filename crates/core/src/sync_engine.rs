@@ -1602,6 +1602,12 @@ impl SyncEngine {
                 let kv_handled_proved = applied_outbound > 0
                     || (old_import_projection && svn_origin > 0)
                     || kv_no_target
+                    || crate::skip_commit::receipt_proves_skip_frontier(
+                        &self.db,
+                        rid,
+                        kv.as_deref().unwrap(),
+                    )
+                    .map_err(SyncError::DatabaseError)?
                     || crate::db::late_pair_publish_operations::verified_reconciliation_frontier(
                         &self.db.conn(),
                         rid,
@@ -2125,6 +2131,14 @@ impl SyncEngine {
             (applied_outbound, applied_inbound, any_applied_outbound)
         };
         if applied_outbound > 0 {
+            return Ok(true);
+        }
+        // An operator skip moved the cursor here and wrote this receipt in the
+        // same transaction. The receipt names this repository, this commit and
+        // this commit as the frontier the skip stopped at.
+        if crate::skip_commit::receipt_proves_skip_frontier(&self.db, rid, sha)
+            .map_err(SyncError::DatabaseError)?
+        {
             return Ok(true);
         }
         if applied_inbound > 0 && any_applied_outbound == 0 {
@@ -4420,6 +4434,28 @@ impl SyncEngine {
             }
             {
                 let git = self.git_client.lock().unwrap_or_else(|p| p.into_inner());
+                // A submodule is a pointer to a commit in another repository.
+                // SVN has nothing to hold it, so a commit that adds one or moves
+                // its pointer waits for a skip. A commit that removes one needs
+                // nothing from SVN, which never held it.
+                for item in &projected.included {
+                    if let Some(commit) = git
+                        .submodule_at(&change.sha, &item.path)
+                        .map_err(SyncError::GitError)?
+                    {
+                        return Err(self.record_history_block(
+                            "git_submodule",
+                            &format!(
+                                "Git commit {} adds the submodule '{}' or moves its pointer, to commit {commit}. Submodules do not cross to SVN; nothing was written. Skipping this commit lets the pair continue",
+                                change.sha, item.path
+                            ),
+                            Some(&change.sha),
+                            None,
+                            None,
+                            None,
+                        ));
+                    }
+                }
                 for item in &mut projected.included {
                     if item.action == "D" {
                         continue;
@@ -4569,7 +4605,17 @@ impl SyncEngine {
                     if current == Some(0o040000) {
                         folder_paths.insert(path.clone());
                     }
-                    let previous = previous.filter(|mode| *mode != 0o040000);
+                    // A submodule this commit removes, or turns into a folder,
+                    // never reached SVN. Nothing is written for this path
+                    // itself; a folder's files are entries of their own.
+                    if previous == Some(0o160000)
+                        && (current.is_none() || current == Some(0o040000))
+                    {
+                        continue;
+                    }
+                    // A submodule that was here before never reached SVN, so for
+                    // SVN this path held nothing.
+                    let previous = previous.filter(|mode| *mode != 0o040000 && *mode != 0o160000);
                     let current = current.filter(|mode| *mode != 0o040000);
                     if (previous.is_none() && current.is_none())
                         || previous
