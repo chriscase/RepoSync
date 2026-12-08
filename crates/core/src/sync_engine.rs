@@ -27,6 +27,7 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 
 mod conflict_apply;
+mod svn_content;
 
 use crate::config::AppConfig;
 use crate::conflict::detector::{ChangeKind, ConflictDetector, FileChange};
@@ -782,6 +783,129 @@ impl SyncEngine {
             .is_some_and(|fault| {
                 fault.revision == revision && fault.bridge == bridge.display().to_string()
             })
+    }
+
+    /// After an SVN revision's files are written, make sure any above the LFS
+    /// threshold are tracked through `.gitattributes`.
+    fn track_large_files(&self, repo_path: &Path, change: &SvnChangeSet) {
+        if self.lfs_threshold_bytes > 0 {
+            let changed_files: Vec<String> = change
+                .changed_files
+                .iter()
+                .filter(|cf| cf.action != "D" && !cf.path.is_empty())
+                .map(|cf| cf.path.clone())
+                .collect();
+
+            for rel_path in &changed_files {
+                let full_path = repo_path.join(rel_path);
+                if let Ok(meta) = std::fs::metadata(&full_path) {
+                    if meta.is_file() && meta.len() > self.lfs_threshold_bytes {
+                        let pattern = crate::lfs::pattern_for_path(rel_path);
+                        if let Err(e) = crate::lfs::ensure_lfs_tracked(repo_path, &pattern) {
+                            warn!(
+                                path = rel_path.as_str(),
+                                size = meta.len(),
+                                threshold = self.lfs_threshold_bytes,
+                                error = %e,
+                                "failed to update .gitattributes for LFS tracking"
+                            );
+                        } else {
+                            info!(
+                                path = rel_path.as_str(),
+                                size = meta.len(),
+                                threshold = self.lfs_threshold_bytes,
+                                pattern = pattern.as_str(),
+                                "LFS: large file detected during sync, .gitattributes updated"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// After SVN's root attributes file was written or deleted, put the engine's Git
+    /// LFS tracking lines back, as import does. Returns whether the engine has any,
+    /// which is when Git's copy of that file is not SVN's bytes alone.
+    fn restore_engine_lfs_lines(
+        &self,
+        repo_path: &Path,
+        content: &svn_content::RevisionContent,
+    ) -> Result<bool, String> {
+        let io = |error: std::io::Error| {
+            format!("cannot keep the engine's LFS lines in .gitattributes: {error}")
+        };
+        let Some(engine) = crate::lfs::engine_gitattributes_body(repo_path).map_err(io)? else {
+            return Ok(false);
+        };
+        if content.touches_root_attributes() {
+            let path = repo_path.join(svn_content::ROOT_ATTRIBUTES);
+            let from_svn = match std::fs::read(&path) {
+                Ok(bytes) => String::from_utf8(bytes).map_err(|_| {
+                    "SVN's .gitattributes is not UTF-8 text; the engine's LFS lines cannot be added to it".to_string()
+                })?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(error) => return Err(io(error)),
+            };
+            let merged = crate::lfs::merge_export_present_gitattributes(
+                &from_svn,
+                None,
+                Some(&engine),
+                true,
+            );
+            crate::import::publish_repo_root_gitattributes(repo_path, &merged)
+                .map_err(|error| format!("cannot write .gitattributes: {error:#}"))?;
+        }
+        Ok(true)
+    }
+
+    /// Record that Git would not hold SVN's content for a revision, and build the
+    /// error that stops the pair there. Nothing was pushed.
+    fn svn_content_mismatch(&self, change: &SvnChangeSet, reason: &str) -> SyncError {
+        warn!(
+            rev = change.revision,
+            reason = %reason,
+            "Git commit does not match SVN content; not pushed"
+        );
+        let _ = self.db.insert_audit_log_with_repo(AuditLogInput {
+            action: "svn_to_git_content_mismatch",
+            direction: Some("svn_to_git"),
+            svn_rev: Some(change.revision),
+            git_sha: None,
+            author: Some(&change.author),
+            details: Some(&format!(
+                "Stopped at r{}: Git would not hold SVN's content and nothing was pushed: {reason}",
+                change.revision
+            )),
+            success: false,
+            repo_id: self.effective_repo_id(),
+        });
+        SyncError::GitError(crate::errors::GitError::ApplyFailed(format!(
+            "SVN r{} could not be applied; later revisions remain pending: Git would not hold SVN's content and nothing was pushed: {reason}",
+            change.revision
+        )))
+    }
+
+    /// Put the Git checkout back as it was before an SVN revision was written into it.
+    fn undo_svn_content_write(&self, head_before: &str, created: &svn_content::WrittenPaths) {
+        created.remove_created();
+        let git = self.git_client.lock().unwrap_or_else(|p| p.into_inner());
+        if let Err(error) = git.reset_hard(head_before) {
+            warn!(%error, "could not restore the Git checkout after a failed SVN revision");
+            return;
+        }
+        // The LFS step may have created the root attributes file. A reset leaves a
+        // file Git does not track where it is, and the next cycle would refuse the
+        // checkout as changed.
+        let attributes = git.repo_path().join(svn_content::ROOT_ATTRIBUTES);
+        let tracked = git.repo().index().is_ok_and(|index| {
+            index
+                .get_path(Path::new(svn_content::ROOT_ATTRIBUTES), 0)
+                .is_some()
+        });
+        if !tracked && std::fs::symlink_metadata(&attributes).is_ok_and(|meta| meta.is_file()) {
+            let _ = std::fs::remove_file(&attributes);
+        }
     }
 
     fn replay_batch_cap(&self) -> Option<usize> {
@@ -2987,43 +3111,24 @@ impl SyncEngine {
                 .svn_to_git(&change.author)
                 .map_err(SyncError::IdentityError)?;
 
-            // 1. Get the SVN diff for this revision.
+            // 1. Read which paths this revision changed.
             let svn = self
                 .svn_client
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
-            let diff = svn
-                .diff_full(change.revision)
+            let entries = svn
+                .revision_entries(change.revision)
                 .await
                 .map_err(SyncError::SvnError)?;
 
-            // Get the git repo path before locking, for apply_diff_to_path.
-            let repo_path = {
+            let (repo_path, head_before) = {
                 let git = self.git_client.lock().unwrap_or_else(|p| p.into_inner());
-                git.repo_path().to_path_buf()
+                (
+                    git.repo_path().to_path_buf(),
+                    git.head_sha().map_err(SyncError::GitError)?,
+                )
             };
-
-            // 2. Apply the diff to the Git working tree.
-            // Try git apply first; fall back to export-based copy if the diff
-            // is empty or in a format git cannot parse (e.g. SVN property-only
-            // changes or initial adds).
-            // diff_full is already relative to the SVN client's target URL,
-            // just like the exported Git root. Never strip a layout prefix
-            // again or rewrite matching substrings inside patch payloads.
-            // Convert SVN diff format to git-compatible format:
-            // - SVN uses "(nonexistent)" for deleted files; git needs "/dev/null"
-            // - SVN uses "(revision N)" for existing files; git needs actual paths
-            // Without this, git apply treats deletions as "truncate to empty"
-            // instead of removing the file.
-            let git_diff = convert_svn_diff_to_git(&diff);
-
-            debug!(
-                rev = change.revision,
-                raw_diff_lines = diff.lines().count(),
-                converted_diff_preview = %git_diff.lines().take(6).collect::<Vec<_>>().join(" | "),
-                "SVN diff converted for git apply"
-            );
 
             // #73: paths with a decided conflict take the decided content, not this
             // revision's change to them.
@@ -3035,90 +3140,127 @@ impl SyncEngine {
                     .iter()
                     .all(|cf| decided_paths.contains(&cf.path));
 
+            // 2. Write each changed file into the Git checkout as the exact bytes SVN
+            // stores at this revision. No patch is involved, so binary files, empty
+            // files, bytes that are not UTF-8 and carriage returns arrive unchanged.
+            // The content is exported outside the checkout first: an SVN failure
+            // returns before Git is touched.
             let mut apply_error = None;
-            let diff_applied = if only_decided_paths {
+            let mut created = svn_content::WrittenPaths::default();
+            let mut content = None;
+            let written = if only_decided_paths {
                 true
-            } else if !git_diff.trim().is_empty() {
+            } else {
                 #[cfg(debug_assertions)]
-                let inject_apply_fault =
-                    self.svn_apply_test_fault_matches(&repo_path, change.revision);
+                let inject_apply_fault = self
+                    .svn_apply_test_fault_matches(&repo_path, change.revision)
+                    || svn_apply_env_fault_matches(&repo_path, change.revision);
                 #[cfg(not(debug_assertions))]
                 let inject_apply_fault = false;
-                let result = apply_diff_to_path_revision(
-                    &repo_path,
-                    &git_diff,
-                    Some(change.revision),
-                    None,
-                    inject_apply_fault,
-                    &decided_paths,
-                )
-                .await;
-                if result.is_ok() {
-                    // Diagnostic only: publication/ref/tree verification below
-                    // remains authoritative. The applied index distinguishes
-                    // Git files from SVN directory/property-only entries.
-                    match git2::Repository::open(&repo_path).and_then(|repo| repo.index()) {
-                        Ok(index) => {
-                            for cf in &change.changed_files {
-                                let expected_present = cf.action != "D";
-                                if expected_present
-                                    && index.get_path(Path::new(&cf.path), 0).is_none()
-                                {
-                                    continue; // Git does not represent empty directories.
-                                }
-                                let actual_present =
-                                    std::fs::symlink_metadata(repo_path.join(&cf.path))
-                                        .is_ok_and(|metadata| !metadata.is_dir());
-                                if expected_present == actual_present {
-                                    info!(path = %cf.path, action = %cf.action,
-                                    "git apply path matches branch-relative SVN change");
-                                } else {
-                                    warn!(path = %cf.path, action = %cf.action,
-                                    expected_present, actual_present,
-                                    "git apply path differs from branch-relative SVN change");
-                                }
-                            }
+                if inject_apply_fault {
+                    apply_error = Some("fixture fault before any Git write".to_string());
+                    false
+                } else {
+                    let fetched = svn_content::fetch_revision_content(
+                        &svn,
+                        change.revision,
+                        &entries,
+                        &decided_paths,
+                    )
+                    .await
+                    .map_err(SyncError::SvnError)?;
+                    let result = tokio::task::block_in_place(|| {
+                        svn_content::write_revision_content(&repo_path, &fetched, &mut created)
+                    });
+                    match result {
+                        Ok(()) => {
+                            content = Some(fetched);
+                            true
                         }
                         Err(error) => {
-                            warn!(%error, "post-apply path diagnostics unavailable");
+                            warn!(
+                                rev = change.revision,
+                                error = %error,
+                                "writing SVN content into the Git checkout failed"
+                            );
+                            apply_error = Some(error.to_string());
+                            self.undo_svn_content_write(&head_before, &created);
+                            false
                         }
                     }
-                } else if let Err(error) = &result {
-                    apply_error = Some(error.to_string());
-                    warn!(
-                        rev = change.revision,
-                        error = %error,
-                        "git apply failed"
-                    );
                 }
-                result.is_ok()
-            } else {
-                false
             };
 
-            // SVN properties and empty directories have no Git file-content
-            // delta. Prove that separately using SVN's content-only diff;
-            // a failed nonempty patch may never be treated as filtered work.
-            let no_target_content = if !diff_applied {
-                svn.diff_content_only(change.revision)
-                    .await
-                    .map_err(SyncError::SvnError)?
-                    .trim()
-                    .is_empty()
-            } else {
-                false
+            // 2b. Does the Git commit already hold this revision? The proof reads
+            // the stored bytes of the current commit against SVN's, so SVN
+            // properties, empty directories and content Git already holds leave
+            // nothing to commit, and a Git attribute cannot hide a difference.
+            let (diff_applied, no_target_content) = match (&content, written) {
+                (_, false) => (false, false),
+                (None, true) => (true, false),
+                (Some(fetched), true) => {
+                    let staged = tokio::task::block_in_place(|| {
+                        // SVN's attributes file was written as SVN holds it. Git's
+                        // copy also carries the engine's LFS lines, as after import.
+                        let engine_attributes =
+                            self.restore_engine_lfs_lines(&repo_path, fetched)?;
+                        let Some(difference) = svn_content::commit_difference(
+                            &repo_path,
+                            &head_before,
+                            fetched,
+                            engine_attributes,
+                        )?
+                        else {
+                            return Ok(None);
+                        };
+                        // LFS enforcement comes before staging so that the clean
+                        // filter sees the updated .gitattributes. The written files
+                        // are staged by name: an ignore rule in Git must not keep a
+                        // file SVN holds out of the commit.
+                        self.track_large_files(&repo_path, change);
+                        svn_content::stage_written_paths(&repo_path, fetched)
+                            .and_then(|()| svn_content::checkout_differs(&repo_path))
+                            .map(|differs| Some((difference, differs)))
+                            .map_err(|error| error.to_string())
+                    });
+                    match staged {
+                        Ok(None) => (false, true),
+                        Ok(Some((_, true))) => (true, false),
+                        Ok(Some((difference, false))) => {
+                            // Git stores other bytes than SVN for this revision and
+                            // staging SVN's bytes changes nothing: an attribute in
+                            // Git rewrites the content. Recording the revision as
+                            // synced would leave the two sides different.
+                            self.undo_svn_content_write(&head_before, &created);
+                            return Err(self.svn_content_mismatch(
+                                change,
+                                &format!(
+                                    "{difference}, and Git's attributes for it leave nothing to commit"
+                                ),
+                            ));
+                        }
+                        Err(detail) => {
+                            // Leave no half-staged revision behind for the next cycle.
+                            self.undo_svn_content_write(&head_before, &created);
+                            return Err(SyncError::GitError(crate::errors::GitError::IoError(
+                                std::io::Error::other(detail),
+                            )));
+                        }
+                    }
+                }
             };
             let no_target_detail = if decided.is_empty() {
                 "No file-content delta under active SVN path"
             } else {
                 "The decided conflict content leaves Git unchanged for this revision"
             };
-            let (diff_applied, no_target_content) = if diff_applied && !decided.is_empty() {
+            let (diff_applied, no_target_content) = if written && !decided.is_empty() {
                 // With the decided content in place, a revision that only touched the
                 // decided path may leave Git exactly as it is.
                 let changed = tokio::task::block_in_place(|| {
                     self.write_conflict_overrides_to_git(&repo_path, &decided)
-                })?;
+                })
+                .inspect_err(|_| self.undo_svn_content_write(&head_before, &created))?;
                 (changed, !changed)
             } else {
                 (diff_applied, no_target_content)
@@ -3188,7 +3330,7 @@ impl SyncEngine {
                     rev = change.revision,
                     message = %change.message,
                     files = change.changed_files.len(),
-                    "git apply failed for SVN revision; stopping at durable frontier"
+                    "SVN revision could not be written to Git; stopping at durable frontier"
                 );
                 let _ = self.db.insert_audit_log_with_repo(AuditLogInput {
                     action: "svn_to_git_apply_failed",
@@ -3197,8 +3339,9 @@ impl SyncEngine {
                     git_sha: None,
                     author: Some(&change.author),
                     details: Some(&format!(
-                        "Stopped at unapplied r{}: git apply failed. Message: {}",
+                        "Stopped at unapplied r{}: {}. Message: {}",
                         change.revision,
+                        apply_error.as_deref().unwrap_or("not written"),
                         change.message.lines().next().unwrap_or("")
                     )),
                     success: false,
@@ -3208,54 +3351,15 @@ impl SyncEngine {
                     format!(
                         "SVN r{} could not be applied; later revisions remain pending: {}",
                         change.revision,
-                        apply_error.unwrap_or_else(
-                            || "nonempty SVN change produced no Git patch".to_string()
-                        )
+                        apply_error.unwrap_or_else(|| "not written".to_string())
                     ),
                 )));
             }
 
-            // 2b. LFS enforcement: after applying changes, scan modified files
-            // and ensure any above the LFS threshold are tracked via .gitattributes.
-            if self.lfs_threshold_bytes > 0 {
-                let changed_files: Vec<String> = change
-                    .changed_files
-                    .iter()
-                    .filter(|cf| cf.action != "D" && !cf.path.is_empty())
-                    .map(|cf| cf.path.clone())
-                    .collect();
-
-                for rel_path in &changed_files {
-                    let full_path = repo_path.join(rel_path);
-                    if let Ok(meta) = std::fs::metadata(&full_path) {
-                        if meta.is_file() && meta.len() > self.lfs_threshold_bytes {
-                            let pattern = crate::lfs::pattern_for_path(rel_path);
-                            if let Err(e) = crate::lfs::ensure_lfs_tracked(&repo_path, &pattern) {
-                                warn!(
-                                    path = rel_path.as_str(),
-                                    size = meta.len(),
-                                    threshold = self.lfs_threshold_bytes,
-                                    error = %e,
-                                    "failed to update .gitattributes for LFS tracking"
-                                );
-                            } else {
-                                info!(
-                                    path = rel_path.as_str(),
-                                    size = meta.len(),
-                                    threshold = self.lfs_threshold_bytes,
-                                    pattern = pattern.as_str(),
-                                    "LFS: large file detected during sync, .gitattributes updated"
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-
             // A revision's changed paths are a delta, not a full-tree keep
-            // list. Only the explicit SVN delete operations in git_diff may
-            // remove tracked content; old wrong-path history needs separate
-            // reviewed reconciliation.
+            // list. Only the files SVN reports as deleted in this revision are
+            // removed; old wrong-path history needs separate reviewed
+            // reconciliation.
 
             // 3. Commit with identity and sync marker, persist durable intent,
             // push, then confirm only with observed Git ref/tree evidence.
@@ -3292,7 +3396,49 @@ impl SyncEngine {
                     let (parent, tree) = git
                         .commit_parent_and_tree(&local_sha)
                         .map_err(SyncError::GitError)?;
-                    Ok::<_, SyncError>((local_sha, parent, tree, pre_push_sha, pre_push_tree))
+                    // Read the commit and the checkout back against SVN's bytes
+                    // before anything is published. A difference removes the
+                    // local commit and stops the pair at this revision.
+                    if let Some(content) = &content {
+                        let engine_attributes = crate::lfs::engine_gitattributes_body(&repo_path)
+                            .map_err(|error| {
+                                SyncError::GitError(crate::errors::GitError::IoError(error))
+                            })?
+                            .is_some();
+                        if let Err(reason) = svn_content::verify_revision_commit(
+                            &repo_path,
+                            &local_sha,
+                            content,
+                            engine_attributes,
+                        ) {
+                            created.remove_created();
+                            if let Err(error) = git.reset_hard(&head_before) {
+                                warn!(%error, "could not remove the unverified local commit");
+                            }
+                            return Err(SvnContentCommitError::Mismatch(reason));
+                        }
+                        for path in content.written_paths() {
+                            info!(path = %path, "Git commit path matches branch-relative SVN change");
+                        }
+                    }
+                    Ok::<_, SvnContentCommitError>((
+                        local_sha,
+                        parent,
+                        tree,
+                        pre_push_sha,
+                        pre_push_tree,
+                    ))
+                })
+                .map_err(|error| match error {
+                    SvnContentCommitError::Other(error) => {
+                        // Nothing was published. Leave the checkout as it was, so
+                        // that the next cycle starts this revision from clean.
+                        self.undo_svn_content_write(&head_before, &created);
+                        error
+                    }
+                    SvnContentCommitError::Mismatch(reason) => {
+                        self.svn_content_mismatch(change, &reason)
+                    }
                 })?;
 
             let mut intent: Option<GitPushOperation> = None;
@@ -6337,47 +6483,6 @@ fn svn_to_git_commit_message(message: &str, revision: i64) -> String {
     format!("{message}\n\n{SYNC_MARKER} synced from SVN r{revision}")
 }
 
-/// Convert SVN unified diff format to git-compatible format.
-///
-/// Key differences:
-/// - SVN deletion: `+++ path\t(nonexistent)` → git: `+++ /dev/null`
-/// - SVN new file: `--- path\t(nonexistent)` → git: `--- /dev/null`
-/// - SVN revision: `--- path\t(revision N)` → git: `--- path` (strip annotation)
-///
-/// Without this conversion, `git apply` treats SVN deletions as "truncate
-/// to zero bytes" instead of actually deleting the file, because it doesn't
-/// recognize `(nonexistent)` as a deletion marker.
-fn convert_svn_diff_to_git(svn_diff: &str) -> String {
-    let mut result = String::with_capacity(svn_diff.len());
-    for line in svn_diff.lines() {
-        if line.starts_with("--- ") && line.contains("\t(nonexistent)") {
-            // New file: source didn't exist → /dev/null
-            result.push_str("--- /dev/null");
-        } else if line.starts_with("+++ ") && line.contains("\t(nonexistent)") {
-            // Deleted file: target doesn't exist → /dev/null
-            result.push_str("+++ /dev/null");
-        } else if line.starts_with("--- ") && line.contains("\t(revision ") {
-            // Existing file: strip the "(revision N)" annotation
-            if let Some(tab_pos) = line.find('\t') {
-                result.push_str(&line[..tab_pos]);
-            } else {
-                result.push_str(line);
-            }
-        } else if line.starts_with("+++ ") && line.contains("\t(revision ") {
-            // Modified file target: strip annotation
-            if let Some(tab_pos) = line.find('\t') {
-                result.push_str(&line[..tab_pos]);
-            } else {
-                result.push_str(line);
-            }
-        } else {
-            result.push_str(line);
-        }
-        result.push('\n');
-    }
-    result
-}
-
 // ---------------------------------------------------------------------------
 // Standalone diff application (avoids holding GitClient across await points)
 // ---------------------------------------------------------------------------
@@ -6485,6 +6590,35 @@ async fn apply_diff_to_path_revision(
         return Err(crate::errors::GitError::ApplyFailed(stderr));
     }
     Ok(())
+}
+
+/// Why the local commit for an SVN revision was not accepted.
+enum SvnContentCommitError {
+    /// The commit or the checkout differs from SVN's content.
+    Mismatch(String),
+    Other(SyncError),
+}
+
+impl From<SyncError> for SvnContentCommitError {
+    fn from(error: SyncError) -> Self {
+        Self::Other(error)
+    }
+}
+
+/// Debug fixture: `REPOSYNC_TEST_SVN_APPLY_FAULT=<revision>|<bridge path>` fails that
+/// one revision before any Git write.
+#[cfg(debug_assertions)]
+fn svn_apply_env_fault_matches(repo_path: &std::path::Path, revision: i64) -> bool {
+    std::env::var("REPOSYNC_TEST_SVN_APPLY_FAULT")
+        .ok()
+        .and_then(|value| {
+            value
+                .split_once('|')
+                .map(|(rev, path)| (rev.to_string(), path.to_string()))
+        })
+        .is_some_and(|(rev, path)| {
+            rev == revision.to_string() && std::path::Path::new(&path) == repo_path
+        })
 }
 
 // ---------------------------------------------------------------------------

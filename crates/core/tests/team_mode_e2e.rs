@@ -9613,6 +9613,10 @@ async fn test_team_mode_conflict_evidence_uses_pending_tips_and_exact_text() {
             .0,
         seeded
     );
+    // The binary and the Latin-1 file reach Git as the bytes SVN holds.
+    let seeded_tree = tracked_tree_at(&pair.bare, "refs/heads/main");
+    assert_eq!(seeded_tree.get("blob.bin").unwrap(), &binary);
+    assert_eq!(seeded_tree.get("latin1.txt").unwrap(), &latin1);
     git_cli(&pair.developer, &["pull", "--ff-only"]);
 
     // Two SVN revisions and two Git commits touch origin.txt.
@@ -16995,3 +16999,6 @@ async fn rs113_engine_encoded_branch_does_not_drop_changes_or_select_decoy() {
     assert_eq!((repeat.svn_to_git_count, repeat.git_to_svn_count), (0, 0));
     assert_eq!(svn_youngest(&pair.svn_repo_root), after_effect);
 }
+
+#[path = "team_mode_e2e/svn_content_parity.rs"]
+mod svn_content_parity;

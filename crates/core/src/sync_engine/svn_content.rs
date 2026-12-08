@@ -1,0 +1,747 @@
+//! Carrying one SVN revision's file content into the Git checkout as exact bytes.
+//!
+//! A text patch cannot express binary files, empty files, bytes that are not UTF-8 or
+//! carriage returns. Each path a revision changed is therefore exported from SVN at that
+//! revision and written whole. Git never receives content that passed through a `String`.
+//!
+//! The steps are separate so that a failure leaves nothing half done:
+//!
+//! 1. [`fetch_revision_content`] exports into a temporary directory outside the checkout.
+//!    A network or SVN failure here has not touched Git.
+//! 2. [`write_revision_content`] writes into the checkout and reports what it created, so
+//!    that the caller can undo a failure.
+//! 3. [`verify_revision_commit`] reads the new commit and the checkout back before the push.
+//!
+//! File type and the executable bit are not carried here. An SVN link is written as the
+//! regular file SVN stores for it, and files are written without the executable bit.
+
+use std::collections::BTreeSet;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use crate::errors::SvnError;
+use crate::svn::client::{SvnClient, SvnRevisionEntry};
+
+/// How many files of one revision are exported from SVN at the same time.
+const CONCURRENT_EXPORTS: usize = 8;
+
+/// The one path whose Git content is not SVN's bytes alone: the engine adds its Git
+/// LFS tracking lines to the attributes file at the root of the checkout.
+pub(super) const ROOT_ATTRIBUTES: &str = ".gitattributes";
+
+/// The content of one SVN revision, held outside the Git checkout.
+pub(super) struct RevisionContent {
+    /// Keeps the exported files alive until verification has read them.
+    _export: tempfile::TempDir,
+    /// Branch-relative path and the exported node holding its content.
+    files: Vec<(String, PathBuf)>,
+    /// Files the revision deleted.
+    deleted_files: Vec<String>,
+    /// Directories the revision deleted, deepest first.
+    deleted_dirs: Vec<String>,
+}
+
+impl RevisionContent {
+    /// Whether SVN added, changed or deleted the root attributes file in this revision.
+    pub(super) fn touches_root_attributes(&self) -> bool {
+        self.files.iter().any(|(path, _)| path == ROOT_ATTRIBUTES)
+            || self
+                .deleted_files
+                .iter()
+                .any(|path| path == ROOT_ATTRIBUTES)
+    }
+
+    /// The files this revision adds or changes.
+    pub(super) fn written_paths(&self) -> impl Iterator<Item = &str> {
+        self.files.iter().map(|(path, _)| path.as_str())
+    }
+}
+
+/// What [`write_revision_content`] created, so that a failed revision can be undone.
+#[derive(Default)]
+pub(super) struct WrittenPaths {
+    created_files: Vec<PathBuf>,
+    created_dirs: Vec<PathBuf>,
+}
+
+impl WrittenPaths {
+    /// Remove the files and directories this revision created. Tracked files it changed
+    /// or deleted are restored by the caller's reset to the previous commit.
+    pub(super) fn remove_created(&self) {
+        for file in &self.created_files {
+            let _ = std::fs::remove_file(file);
+        }
+        for dir in self.created_dirs.iter().rev() {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+fn io_error(detail: String) -> std::io::Error {
+    std::io::Error::other(detail)
+}
+
+/// Export every file the revision added or changed, skipping `exclude`.
+pub(super) async fn fetch_revision_content(
+    svn: &SvnClient,
+    revision: i64,
+    entries: &[SvnRevisionEntry],
+    exclude: &[String],
+) -> Result<RevisionContent, SvnError> {
+    let wanted = |entry: &&SvnRevisionEntry| !exclude.contains(&entry.path);
+    let deleted_files: Vec<String> = entries
+        .iter()
+        .filter(wanted)
+        .filter(|entry| entry.deleted && !entry.is_dir)
+        .map(|entry| entry.path.clone())
+        .collect();
+    let mut deleted_dirs: Vec<String> = entries
+        .iter()
+        .filter(|entry| entry.deleted && entry.is_dir)
+        .map(|entry| entry.path.clone())
+        .collect();
+    deleted_dirs.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    let present: Vec<&str> = entries
+        .iter()
+        .filter(wanted)
+        .filter(|entry| !entry.deleted && !entry.is_dir)
+        .map(|entry| entry.path.as_str())
+        .collect();
+
+    let export = tempfile::tempdir().map_err(SvnError::IoError)?;
+    let mut files = Vec::with_capacity(present.len());
+    // One export per changed file, so nothing the revision did not change is ever
+    // fetched, several at a time so that a wide revision stays quick.
+    for (index, path) in present.iter().enumerate() {
+        files.push((path.to_string(), export.path().join(format!("f{index}"))));
+    }
+    for batch in files.chunks(CONCURRENT_EXPORTS) {
+        let mut exports = tokio::task::JoinSet::new();
+        for (path, node) in batch {
+            let (svn, path, node) = (svn.clone(), path.clone(), node.clone());
+            exports.spawn(async move { svn.export_exact(&path, revision, &node).await });
+        }
+        while let Some(finished) = exports.join_next().await {
+            finished.map_err(|error| SvnError::IoError(std::io::Error::other(error)))??;
+        }
+    }
+    for (path, node) in &files {
+        // An export that did not produce a changed file would otherwise be
+        // discovered only as a missing file in the commit.
+        std::fs::symlink_metadata(node).map_err(|error| SvnError::WorkingCopyError {
+            path: path.clone(),
+            detail: format!("SVN export of r{revision} did not produce this file: {error}"),
+        })?;
+    }
+    Ok(RevisionContent {
+        _export: export,
+        files,
+        deleted_files,
+        deleted_dirs,
+    })
+}
+
+/// The bytes SVN stores for an exported node. A link is the text `link <target>`.
+enum ExportedNode {
+    File(std::fs::File),
+    Link(Vec<u8>),
+}
+
+fn open_exported(node: &Path) -> std::io::Result<ExportedNode> {
+    let meta = std::fs::symlink_metadata(node)?;
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(node)?;
+        let mut bytes = b"link ".to_vec();
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            bytes.extend_from_slice(target.as_os_str().as_bytes());
+        }
+        #[cfg(not(unix))]
+        bytes.extend_from_slice(target.to_string_lossy().as_bytes());
+        return Ok(ExportedNode::Link(bytes));
+    }
+    if !meta.is_file() {
+        return Err(io_error(format!(
+            "exported node '{}' is not a file",
+            node.display()
+        )));
+    }
+    Ok(ExportedNode::File(std::fs::File::open(node)?))
+}
+
+/// Put the exported bytes at `target` in one step: a complete file under Git's own
+/// directory is renamed into place, so an interrupted run leaves the old file or the
+/// new one and never part of a file.
+fn place_exported(
+    node: &Path,
+    staging: &Path,
+    target: &Path,
+    existing: Option<std::fs::Permissions>,
+) -> std::io::Result<()> {
+    let mut out = std::fs::File::create(staging)?;
+    match open_exported(node)? {
+        ExportedNode::File(mut source) => {
+            std::io::copy(&mut source, &mut out)?;
+        }
+        ExportedNode::Link(bytes) => std::io::Write::write_all(&mut out, &bytes)?,
+    }
+    match existing {
+        // A file that is already there keeps its mode.
+        Some(permissions) => out.set_permissions(permissions)?,
+        None => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                out.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+            }
+        }
+    }
+    out.sync_all()?;
+    drop(out);
+    std::fs::rename(staging, target)
+}
+
+fn same_bytes(node: &Path, target: &Path) -> std::io::Result<bool> {
+    let mut written = std::fs::File::open(target)?;
+    match open_exported(node)? {
+        ExportedNode::Link(bytes) => {
+            let mut actual = Vec::new();
+            written.read_to_end(&mut actual)?;
+            Ok(actual == bytes)
+        }
+        ExportedNode::File(mut source) => {
+            if source.metadata()?.len() != written.metadata()?.len() {
+                return Ok(false);
+            }
+            let (mut a, mut b) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
+            loop {
+                let read = source.read(&mut a)?;
+                if read == 0 {
+                    return Ok(true);
+                }
+                written.read_exact(&mut b[..read])?;
+                if a[..read] != b[..read] {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+}
+
+fn tracked(index: &git2::Index, path: &str) -> bool {
+    index.get_path(Path::new(path), 0).is_some()
+}
+
+/// Write the revision into the checkout at `repo_path`.
+///
+/// Nothing is written through a link. A file Git does not track is never removed, and it
+/// is left in place only when it already holds SVN's bytes, which is what an interrupted
+/// earlier run of this revision leaves behind. On an error the checkout may hold part of
+/// the revision: the caller undoes it with `created` and a reset to the previous commit.
+pub(super) fn write_revision_content(
+    repo_path: &Path,
+    content: &RevisionContent,
+    created: &mut WrittenPaths,
+) -> std::io::Result<()> {
+    let repo = git2::Repository::open(repo_path)
+        .map_err(|error| io_error(format!("cannot open the Git checkout: {error}")))?;
+    let index = repo
+        .index()
+        .map_err(|error| io_error(format!("cannot read the Git index: {error}")))?;
+    let staging = repo.path().join("reposync-svn-content.tmp");
+    let validate = |path: &str| {
+        crate::svn::operand::validate_relative_path(path)
+            .map_err(|error| io_error(format!("SVN path '{path}' cannot be written: {error}")))
+    };
+
+    // Deletions first, so that a path that changes between a file and a
+    // directory in one revision is free before its replacement is written.
+    for path in &content.deleted_files {
+        validate(path)?;
+        let mut current = repo_path.to_path_buf();
+        let components: Vec<&str> = path.split('/').collect();
+        for (position, component) in components.iter().enumerate() {
+            current.push(component);
+            let last = position + 1 == components.len();
+            match std::fs::symlink_metadata(&current) {
+                Ok(meta) if last => {
+                    // Only what Git tracks is this revision's to remove.
+                    if !meta.is_dir() && tracked(&index, path) {
+                        std::fs::remove_file(&current)?;
+                    }
+                }
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => break, // Not a directory: nothing of ours is below it.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    for dir in &content.deleted_dirs {
+        validate(dir)?;
+        let target = repo_path.join(dir);
+        if std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_dir()) {
+            // Files Git holds that SVN never had keep their directory.
+            let _ = std::fs::remove_dir(&target);
+        }
+    }
+
+    for (path, node) in &content.files {
+        validate(path)?;
+        let mut current = repo_path.to_path_buf();
+        let components: Vec<&str> = path.split('/').collect();
+        let mut existing = None;
+        let mut already_there = false;
+        for (position, component) in components.iter().enumerate() {
+            current.push(component);
+            let last = position + 1 == components.len();
+            match std::fs::symlink_metadata(&current) {
+                Ok(meta) if last && meta.is_file() => {
+                    if tracked(&index, path) {
+                        existing = Some(meta.permissions());
+                    } else if same_bytes(node, &current)? {
+                        already_there = true;
+                    } else {
+                        return Err(io_error(format!(
+                            "'{path}' exists in the Git checkout with other content and is not tracked; it is not replaced"
+                        )));
+                    }
+                }
+                Ok(meta) if !last && meta.is_dir() => {}
+                Ok(_) => {
+                    return Err(io_error(format!(
+                        "'{path}' cannot be written: '{}' is not a regular {}",
+                        current.display(),
+                        if last { "file" } else { "directory" }
+                    )));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if last {
+                        created.created_files.push(current.clone());
+                    } else {
+                        std::fs::create_dir(&current)?;
+                        created.created_dirs.push(current.clone());
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if !already_there {
+            place_exported(node, &staging, &current, existing)?;
+        }
+    }
+    Ok(())
+}
+
+fn git_output(repo_path: &Path, args: &[&str], stdin: Option<&[u8]>) -> std::io::Result<Vec<u8>> {
+    let mut command = Command::new("git");
+    command
+        .current_dir(repo_path)
+        .args(args)
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    if let Some(bytes) = stdin {
+        use std::io::Write;
+        // The child reads all of stdin before it writes anything of size.
+        child
+            .stdin
+            .take()
+            .ok_or_else(|| io_error("git stdin unavailable".into()))?
+            .write_all(bytes)?;
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        return Err(io_error(format!(
+            "git {} failed: {}",
+            args.first().copied().unwrap_or(""),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(output.stdout)
+}
+
+/// Stage the written files by their literal names, including a name an ignore rule
+/// covers: SVN holds the file, so Git must too.
+pub(super) fn stage_written_paths(
+    repo_path: &Path,
+    content: &RevisionContent,
+) -> std::io::Result<()> {
+    if content.files.is_empty() {
+        return Ok(());
+    }
+    let mut list = Vec::new();
+    for (path, _) in &content.files {
+        list.extend_from_slice(path.as_bytes());
+        list.push(0);
+    }
+    git_output(
+        repo_path,
+        &[
+            "--literal-pathspecs",
+            "add",
+            "--force",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ],
+        Some(&list),
+    )?;
+    Ok(())
+}
+
+/// Whether the checkout differs from its commit, once the written files are staged.
+pub(super) fn checkout_differs(repo_path: &Path) -> std::io::Result<bool> {
+    Ok(!git_output(
+        repo_path,
+        &["status", "--porcelain", "--untracked-files=all"],
+        None,
+    )?
+    .is_empty())
+}
+
+/// Whether `blob` is the Git LFS pointer for exactly the exported bytes.
+fn is_lfs_pointer_for(blob: &[u8], node: &Path) -> std::io::Result<bool> {
+    use sha2::Digest;
+    const HEADER: &[u8] = b"version https://git-lfs.github.com/spec/v1\n";
+    if blob.len() > 1024 || !blob.starts_with(HEADER) {
+        return Ok(false);
+    }
+    let mut hasher = sha2::Sha256::new();
+    let mut size = 0u64;
+    match open_exported(node)? {
+        ExportedNode::Link(bytes) => {
+            size = bytes.len() as u64;
+            hasher.update(&bytes);
+        }
+        ExportedNode::File(mut source) => {
+            let mut buffer = vec![0u8; 64 * 1024];
+            loop {
+                let read = source.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                size += read as u64;
+                hasher.update(&buffer[..read]);
+            }
+        }
+    }
+    let expected = format!(
+        "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize {size}\n",
+        hex::encode(hasher.finalize())
+    );
+    Ok(blob == expected.as_bytes())
+}
+
+fn blob_holds(blob: &[u8], node: &Path) -> std::io::Result<bool> {
+    let same = match open_exported(node)? {
+        ExportedNode::Link(bytes) => blob == bytes.as_slice(),
+        ExportedNode::File(mut source) => {
+            if source.metadata()?.len() != blob.len() as u64 {
+                false
+            } else {
+                let mut expected = Vec::with_capacity(blob.len());
+                source.read_to_end(&mut expected)?;
+                expected == blob
+            }
+        }
+    };
+    Ok(same || is_lfs_pointer_for(blob, node)?)
+}
+
+/// Git holds a file as a regular file with or without the executable bit. This module
+/// writes new files without it and leaves the bit of an existing file as it is.
+fn is_regular_file_mode(mode: i32) -> bool {
+    mode == 0o100644 || mode == 0o100755
+}
+
+/// The first way in which `commit` does not hold the revision's content, in words.
+///
+/// `None` means every changed file is in the commit as a regular file whose stored bytes
+/// are SVN's (or the Git LFS pointer for them), and every deleted file is absent from it.
+/// The stored bytes are compared, not the checkout: a Git attribute that rewrites content
+/// when it is staged, such as line-ending conversion, shows up here as a difference.
+///
+/// With `engine_attributes`, the engine keeps Git LFS lines in the root attributes file
+/// that SVN does not have. That one path is then compared between the commit and the
+/// checkout, where the engine's lines have already been added to SVN's.
+pub(super) fn commit_difference(
+    repo_path: &Path,
+    commit: &str,
+    content: &RevisionContent,
+    engine_attributes: bool,
+) -> Result<Option<String>, String> {
+    let repo = git2::Repository::open(repo_path)
+        .map_err(|error| format!("cannot open the Git checkout: {error}"))?;
+    let tree = git2::Oid::from_str(commit)
+        .and_then(|oid| repo.find_commit(oid))
+        .and_then(|commit| commit.tree())
+        .map_err(|error| format!("cannot read Git commit {commit}: {error}"))?;
+    let written: BTreeSet<&str> = content
+        .files
+        .iter()
+        .map(|(path, _)| path.as_str())
+        .collect();
+    if engine_attributes
+        && (written.contains(ROOT_ATTRIBUTES)
+            || content
+                .deleted_files
+                .iter()
+                .any(|path| path == ROOT_ATTRIBUTES))
+    {
+        let committed = match tree.get_path(Path::new(ROOT_ATTRIBUTES)) {
+            Ok(entry) => Some(
+                repo.find_blob(entry.id())
+                    .map_err(|error| format!("cannot read '{ROOT_ATTRIBUTES}': {error}"))?
+                    .content()
+                    .to_vec(),
+            ),
+            Err(_) => None,
+        };
+        let in_checkout = match std::fs::read(repo_path.join(ROOT_ATTRIBUTES)) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(format!("cannot read '{ROOT_ATTRIBUTES}': {error}")),
+        };
+        if committed != in_checkout {
+            return Ok(Some(format!(
+                "'{ROOT_ATTRIBUTES}' in the Git commit differs from SVN's with the engine's LFS lines"
+            )));
+        }
+    }
+    let engine_owned = |path: &str| engine_attributes && path == ROOT_ATTRIBUTES;
+    for (path, node) in &content.files {
+        if engine_owned(path) {
+            continue;
+        }
+        let Ok(entry) = tree.get_path(Path::new(path)) else {
+            return Ok(Some(format!("'{path}' is missing from the Git commit")));
+        };
+        if !is_regular_file_mode(entry.filemode()) {
+            return Ok(Some(format!(
+                "'{path}' is in the Git commit with mode {:o}, not as a regular file",
+                entry.filemode()
+            )));
+        }
+        let blob = repo
+            .find_blob(entry.id())
+            .map_err(|error| format!("'{path}' could not be read from the Git commit: {error}"))?;
+        if !blob_holds(blob.content(), node)
+            .map_err(|error| format!("'{path}' could not be compared: {error}"))?
+        {
+            return Ok(Some(format!(
+                "'{path}' in the Git commit does not hold the bytes SVN stores"
+            )));
+        }
+    }
+    for path in &content.deleted_files {
+        if written.contains(path.as_str()) || engine_owned(path) {
+            continue;
+        }
+        // A file replaced by a directory of the same name is gone as a file.
+        if tree
+            .get_path(Path::new(path))
+            .is_ok_and(|entry| entry.kind() != Some(git2::ObjectType::Tree))
+        {
+            return Ok(Some(format!(
+                "'{path}' was deleted in SVN and is still in the Git commit"
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Read `commit` and the checkout back against the exported SVN content.
+///
+/// Returns the first difference in words. `Ok(())` means the commit holds the revision
+/// (see [`commit_difference`]), the checkout holds SVN's bytes, and Git reports the
+/// checkout equal to the commit.
+pub(super) fn verify_revision_commit(
+    repo_path: &Path,
+    commit: &str,
+    content: &RevisionContent,
+    engine_attributes: bool,
+) -> Result<(), String> {
+    if let Some(difference) = commit_difference(repo_path, commit, content, engine_attributes)? {
+        return Err(difference);
+    }
+    for (path, node) in &content.files {
+        if engine_attributes && path == ROOT_ATTRIBUTES {
+            continue;
+        }
+        match same_bytes(node, &repo_path.join(path)) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(format!(
+                    "'{path}' in the Git checkout does not hold the bytes SVN stores"
+                ));
+            }
+            Err(error) => return Err(format!("'{path}' could not be read back: {error}")),
+        }
+    }
+    let status = git_output(
+        repo_path,
+        &["status", "--porcelain", "--untracked-files=no"],
+        None,
+    )
+    .map_err(|error| format!("cannot compare the checkout with the new commit: {error}"))?;
+    if !status.is_empty() {
+        return Err(format!(
+            "the Git checkout differs from the new commit: {}",
+            String::from_utf8_lossy(&status)
+                .lines()
+                .next()
+                .unwrap_or_default()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(repo: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .current_dir(repo)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    fn content_of(export: tempfile::TempDir, files: &[(&str, &[u8])]) -> RevisionContent {
+        let files = files
+            .iter()
+            .enumerate()
+            .map(|(index, (path, bytes))| {
+                let node = export.path().join(format!("f{index}"));
+                std::fs::write(&node, bytes).unwrap();
+                (path.to_string(), node)
+            })
+            .collect();
+        RevisionContent {
+            _export: export,
+            files,
+            deleted_files: Vec::new(),
+            deleted_dirs: Vec::new(),
+        }
+    }
+
+    /// A file that is executable in Git keeps its bit when SVN changes its content, and
+    /// the commit is accepted: the bit is not this module's to change.
+    #[cfg(unix)]
+    #[test]
+    fn an_executable_file_in_git_keeps_its_bit_and_verifies() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = tempfile::tempdir().unwrap();
+        git(repo.path(), &["init", "-q", "-b", "main"]);
+        let script = repo.path().join("run.sh");
+        std::fs::write(&script, b"#!/bin/sh\necho one\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git(repo.path(), &["add", "run.sh"]);
+        git(repo.path(), &["commit", "-q", "-m", "seed"]);
+        let head = git(repo.path(), &["rev-parse", "HEAD"]);
+
+        let edited: &[u8] = b"#!/bin/sh\r\necho two\r\n";
+        let content = content_of(
+            tempfile::tempdir().unwrap(),
+            &[("run.sh", edited), ("new.txt", b"new\n")],
+        );
+        assert!(commit_difference(repo.path(), &head, &content, false)
+            .unwrap()
+            .is_some());
+        let mut created = WrittenPaths::default();
+        write_revision_content(repo.path(), &content, &mut created).unwrap();
+        stage_written_paths(repo.path(), &content).unwrap();
+        assert!(checkout_differs(repo.path()).unwrap());
+        git(repo.path(), &["commit", "-q", "-m", "from svn"]);
+        let commit = git(repo.path(), &["rev-parse", "HEAD"]);
+        verify_revision_commit(repo.path(), &commit, &content, false).unwrap();
+        assert_eq!(
+            commit_difference(repo.path(), &commit, &content, false).unwrap(),
+            None
+        );
+        let listing = git(repo.path(), &["ls-tree", "HEAD"]);
+        assert!(listing.contains("100755 blob") && listing.contains("\trun.sh"));
+        assert!(listing.contains("100644 blob") && listing.contains("\tnew.txt"));
+        assert_eq!(std::fs::read(&script).unwrap(), edited);
+    }
+
+    /// The Git LFS pointer for exactly SVN's bytes is accepted; any other pointer is not.
+    #[test]
+    fn an_lfs_pointer_is_accepted_only_for_the_same_bytes() {
+        use sha2::Digest;
+        let export = tempfile::tempdir().unwrap();
+        let node = export.path().join("big.bin");
+        let bytes = vec![7u8; 4096];
+        std::fs::write(&node, &bytes).unwrap();
+        let pointer = |oid: &str, size: usize| {
+            format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {size}\n")
+                .into_bytes()
+        };
+        let oid = hex::encode(sha2::Sha256::digest(&bytes));
+        assert!(blob_holds(&pointer(&oid, bytes.len()), &node).unwrap());
+        assert!(!blob_holds(&pointer(&oid, bytes.len() + 1), &node).unwrap());
+        assert!(!blob_holds(&pointer(&"0".repeat(64), bytes.len()), &node).unwrap());
+        assert!(blob_holds(&bytes, &node).unwrap());
+    }
+
+    /// An SVN link is carried as the regular file SVN stores for it.
+    #[cfg(unix)]
+    #[test]
+    fn an_exported_link_is_written_as_its_stored_text() {
+        let repo = tempfile::tempdir().unwrap();
+        git(repo.path(), &["init", "-q", "-b", "main"]);
+        git(
+            repo.path(),
+            &["commit", "-q", "--allow-empty", "-m", "seed"],
+        );
+        let export = tempfile::tempdir().unwrap();
+        let node = export.path().join("f0");
+        std::os::unix::fs::symlink("../target file", &node).unwrap();
+        let content = RevisionContent {
+            _export: export,
+            files: vec![("dir/link".to_string(), node)],
+            deleted_files: Vec::new(),
+            deleted_dirs: Vec::new(),
+        };
+        let mut created = WrittenPaths::default();
+        write_revision_content(repo.path(), &content, &mut created).unwrap();
+        let written = repo.path().join("dir/link");
+        assert!(std::fs::symlink_metadata(&written).unwrap().is_file());
+        assert_eq!(std::fs::read(&written).unwrap(), b"link ../target file");
+        stage_written_paths(repo.path(), &content).unwrap();
+        git(repo.path(), &["commit", "-q", "-m", "link"]);
+        let commit = git(repo.path(), &["rev-parse", "HEAD"]);
+        verify_revision_commit(repo.path(), &commit, &content, false).unwrap();
+        created.remove_created();
+        assert!(!repo.path().join("dir").exists());
+    }
+
+    /// Nothing is written through a link in the checkout.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_directory_in_the_checkout_is_refused() {
+        let repo = tempfile::tempdir().unwrap();
+        git(repo.path(), &["init", "-q", "-b", "main"]);
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), repo.path().join("out")).unwrap();
+        let content = content_of(tempfile::tempdir().unwrap(), &[("out/escaped.txt", b"x")]);
+        let mut created = WrittenPaths::default();
+        assert!(write_revision_content(repo.path(), &content, &mut created).is_err());
+        assert!(!outside.path().join("escaped.txt").exists());
+    }
+}

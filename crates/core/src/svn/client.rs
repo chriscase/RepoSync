@@ -19,6 +19,81 @@ use crate::errors::SvnError;
 /// Default timeout for SVN commands (5 minutes).
 const SVN_COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// One node changed by a revision, relative to the client URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SvnRevisionEntry {
+    pub path: String,
+    pub is_dir: bool,
+    pub deleted: bool,
+}
+
+fn percent_decode_segment(segment: &str) -> Option<String> {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = segment.get(index + 1..index + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn decoded_url_segments(url: &str) -> Result<Vec<String>, SvnError> {
+    let parsed = super::operand::checked_url(url)?;
+    let refuse = || SvnError::XmlParseError("SVN changed path is not a usable URL".into());
+    parsed
+        .path_segments()
+        .ok_or_else(refuse)?
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| percent_decode_segment(segment).ok_or_else(refuse))
+        .collect()
+}
+
+/// Parse `svn diff --summarize --xml` for `base_url` into relative entries.
+pub(crate) fn parse_revision_entries(
+    base_url: &str,
+    xml: &str,
+) -> Result<Vec<SvnRevisionEntry>, SvnError> {
+    let document =
+        roxmltree::Document::parse(xml).map_err(|e| SvnError::XmlParseError(e.to_string()))?;
+    if !document.root_element().has_tag_name("diff") {
+        return Err(SvnError::XmlParseError("expected SVN diff".into()));
+    }
+    let base = decoded_url_segments(base_url)?;
+    let mut entries = Vec::new();
+    for node in document.descendants().filter(|n| n.has_tag_name("path")) {
+        let segments = decoded_url_segments(node.text().unwrap_or(""))?;
+        if segments.len() < base.len() || segments[..base.len()] != base[..] {
+            return Err(SvnError::XmlParseError(
+                "SVN changed path is outside the synced URL".into(),
+            ));
+        }
+        let relative = segments[base.len()..].join("/");
+        if relative.is_empty() {
+            continue; // The synced root itself has no Git path.
+        }
+        super::operand::validate_relative_path(&relative)?;
+        let kind = node.attribute("kind").unwrap_or("");
+        if kind != "file" && kind != "dir" {
+            return Err(SvnError::XmlParseError(format!(
+                "SVN changed path has unknown kind '{kind}'"
+            )));
+        }
+        entries.push(SvnRevisionEntry {
+            path: relative,
+            is_dir: kind == "dir",
+            deleted: node.attribute("item") == Some("deleted"),
+        });
+    }
+    Ok(entries)
+}
+
 /// Asynchronous client for interacting with an SVN repository via the CLI.
 #[derive(Clone)]
 pub struct SvnClient {
@@ -368,6 +443,62 @@ impl SvnClient {
         let peg_url = literal_url(&self.url, Some(rev))?;
         self.run_svn(&["diff", "-r", &rev_range, "--", &peg_url])
             .await
+    }
+
+    /// Every file and directory that revision `rev` changed below this client's
+    /// URL, one entry per node. A copied or deleted directory is expanded by SVN
+    /// into its files, so callers never infer a subtree from one log line.
+    ///
+    /// The comparison follows this URL's own history. A revision that replaces
+    /// the URL itself with a copy of another path is compared against the copy
+    /// source and can report fewer changes than the two trees differ by.
+    ///
+    /// Paths are relative to this client's URL and already validated.
+    #[instrument(skip(self), fields(url = %diagnostic_url(&self.url), rev))]
+    pub async fn revision_entries(&self, rev: i64) -> Result<Vec<SvnRevisionEntry>, SvnError> {
+        if rev < 1 {
+            return Err(SvnError::RevisionNotFound(rev));
+        }
+        let rev_range = format!("{}:{}", rev - 1, rev);
+        let output = self
+            .run_svn(&[
+                "diff",
+                "--summarize",
+                "--xml",
+                "-r",
+                &rev_range,
+                "--",
+                &literal_url(&self.url, Some(rev))?,
+            ])
+            .await?;
+        parse_revision_entries(&self.url, &output)
+    }
+
+    /// Export one file or directory exactly as the repository stores it at
+    /// `rev`: keywords are not expanded, externals are not fetched, and a file
+    /// with `svn:eol-style=native` gets LF on every host. The caller reads the
+    /// result without following links.
+    #[instrument(skip(self, path), fields(url = %diagnostic_url(&self.url), rev))]
+    pub async fn export_exact(&self, path: &str, rev: i64, dest: &Path) -> Result<(), SvnError> {
+        let src_url = repository_url(&self.url, path)?;
+        let rev_str = rev.to_string();
+        let dest_str = local_destination(dest)?;
+        let peg_url = literal_url(&src_url, Some(rev))?;
+        self.run_svn(&[
+            "export",
+            "--force",
+            "--ignore-externals",
+            "--ignore-keywords",
+            "--native-eol",
+            "LF",
+            "-r",
+            &rev_str,
+            "--",
+            &peg_url,
+            dest_str,
+        ])
+        .await?;
+        Ok(())
     }
 
     /// Inspect file-content changes without SVN properties when deciding
@@ -1260,6 +1391,54 @@ fn parse_committed_revision(output: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revision_entries_are_relative_decoded_and_typed() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<diff>
+<paths>
+<path item="none" props="modified" kind="dir">file:///srv/repo%20one/trunk</path>
+<path item="added" props="none" kind="file">file:///srv/repo%20one/trunk/100%25%20done.txt</path>
+<path item="modified" props="none" kind="file">file:///srv/repo%20one/trunk/dir/at%40sign.bin</path>
+<path item="deleted" props="none" kind="file">file:///srv/repo%20one/trunk/gone/a.txt</path>
+<path item="deleted" props="none" kind="dir">file:///srv/repo%20one/trunk/gone</path>
+<path item="none" props="modified" kind="file">file:///srv/repo%20one/trunk/props-only.txt</path>
+</paths>
+</diff>"#;
+        let entries = parse_revision_entries("file:///srv/repo one/trunk", xml).unwrap();
+        let entry = |path: &str, is_dir, deleted| SvnRevisionEntry {
+            path: path.into(),
+            is_dir,
+            deleted,
+        };
+        assert_eq!(
+            entries,
+            vec![
+                entry("100% done.txt", false, false),
+                entry("dir/at@sign.bin", false, false),
+                entry("gone/a.txt", false, true),
+                entry("gone", true, true),
+                entry("props-only.txt", false, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn revision_entries_refuse_paths_outside_the_synced_url() {
+        let outside = r#"<diff><paths>
+<path item="added" kind="file">file:///srv/repo/trunk-other/a.txt</path>
+</paths></diff>"#;
+        assert!(parse_revision_entries("file:///srv/repo/trunk", outside).is_err());
+        let climbing = r#"<diff><paths>
+<path item="added" kind="file">file:///srv/repo/trunk/%2e%2e/a.txt</path>
+</paths></diff>"#;
+        assert!(parse_revision_entries("file:///srv/repo/trunk", climbing).is_err());
+        let unknown = r#"<diff><paths>
+<path item="added" kind="">file:///srv/repo/trunk/a.txt</path>
+</paths></diff>"#;
+        assert!(parse_revision_entries("file:///srv/repo/trunk", unknown).is_err());
+        assert!(parse_revision_entries("file:///srv/repo/trunk", "<log/>").is_err());
+    }
 
     #[test]
     fn test_parse_committed_revision() {
