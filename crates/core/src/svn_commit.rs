@@ -183,6 +183,68 @@ pub fn stored_tree_hash(root: &std::path::Path) -> std::io::Result<String> {
     ))
 }
 
+/// Turn `base`, an export of the revision a commit starts from, into the tree
+/// the commit is meant to produce: each changed path is removed, and each one
+/// that is not a delete is copied from `changed`, an export of the staged
+/// working copy. Paths the commit does not touch keep the bytes the repository
+/// holds, which an export of a working copy does not promise for a keyword
+/// file whose stored text is expanded. Nothing is read or written through a link.
+pub fn overlay_changed_paths<'a>(
+    base: &std::path::Path,
+    changed: &std::path::Path,
+    paths: impl Iterator<Item = (&'a str, bool)> + Clone,
+) -> std::io::Result<()> {
+    let remove = |target: &std::path::Path| -> std::io::Result<()> {
+        match std::fs::symlink_metadata(target) {
+            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(target),
+            Ok(_) => std::fs::remove_file(target),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            // A parent that is a file: nothing is at this path.
+            Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => Ok(()),
+            Err(error) => Err(error),
+        }
+    };
+    for (path, _) in paths.clone() {
+        remove(&base.join(path))?;
+    }
+    for (path, deleted) in paths {
+        if deleted {
+            continue;
+        }
+        let source = changed.join(path);
+        let Ok(meta) = std::fs::symlink_metadata(&source) else {
+            continue;
+        };
+        // A file or link in the way of a parent folder was replaced by it.
+        let mut parent = base.to_path_buf();
+        let components: Vec<&str> = path.split('/').collect();
+        for component in &components[..components.len() - 1] {
+            parent.push(component);
+            match std::fs::symlink_metadata(&parent) {
+                Ok(existing) if existing.is_dir() => {}
+                Ok(_) => {
+                    std::fs::remove_file(&parent)?;
+                    std::fs::create_dir(&parent)?;
+                }
+                Err(_) => std::fs::create_dir(&parent)?,
+            }
+        }
+        let target = base.join(path);
+        remove(&target)?;
+        if meta.file_type().is_symlink() {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(std::fs::read_link(&source)?, &target)?;
+            #[cfg(not(unix))]
+            return Err(std::io::Error::other(
+                "links are not carried on this platform",
+            ));
+        } else if meta.is_file() {
+            std::fs::copy(&source, &target)?;
+        }
+    }
+    Ok(())
+}
+
 /// Re-read the tree hash of a revision in the form `recorded` was taken in.
 pub async fn observed_svn_tree_like(
     svn: &SvnClient,

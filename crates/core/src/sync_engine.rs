@@ -4279,7 +4279,7 @@ impl SyncEngine {
                 return Err(self.record_history_block(
                     "svn_would_store_other_bytes",
                     &format!(
-                        "SVN would not store the bytes Git commit {} holds for '{path}': an svn:eol-style or svn:keywords property on that file changes them. Nothing was written to SVN",
+                        "SVN would not store the bytes Git commit {} holds for '{path}': an svn:eol-style or svn:keywords property on that file changes them, or SVN changed the file while this commit was being prepared. Nothing was written to SVN",
                         change.sha
                     ),
                     Some(&change.sha),
@@ -4289,7 +4289,41 @@ impl SyncEngine {
                 ));
             }
         }
-        let intended_tree = crate::svn_commit::stored_tree_hash(&intended).map_err(io)?;
+        // The intended tree is the pre-write tree with this commit's paths
+        // laid over it, so every other path keeps the bytes SVN holds.
+        crate::svn_commit::overlay_changed_paths(
+            &exported,
+            &intended,
+            file_contents
+                .iter()
+                .map(|(action, path, _)| (path.as_str(), action == "D")),
+        )
+        .map_err(io)?;
+        let mut intended_tree = crate::svn_commit::stored_tree_hash(&exported).map_err(io)?;
+        // An operation journalled before trees were taken in stored form, and
+        // authorised to resume, is matched in the form it was recorded in.
+        let resumes_older_form = self
+            .db
+            .latest_svn_commit_operation(rid)
+            .map_err(SyncError::DatabaseError)?
+            .is_some_and(|op| {
+                op.resume_authorized
+                    && op.source_git_sha == change.sha
+                    && !op
+                        .intended_svn_tree
+                        .starts_with(crate::svn_commit::STORED_TREE_PREFIX)
+            });
+        let pre_write_tree = if resumes_older_form {
+            let plain = snapshot.path().join("pre-write-plain");
+            svn.carrying_links()
+                .export("", info.latest_rev, &plain)
+                .await
+                .map_err(SyncError::SvnError)?;
+            intended_tree = crate::svn_commit::hash_regular_file_tree(svn_wc).map_err(io)?;
+            crate::svn_commit::hash_regular_file_tree(&plain).map_err(io)?
+        } else {
+            pre_write_tree
+        };
         // `file_contents` is the pre-mutation projected set — the same paths
         // that were staged into this working copy.
         let projection = self.no_target_projection();

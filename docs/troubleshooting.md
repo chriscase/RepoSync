@@ -93,8 +93,10 @@ the path and the SVN revision or Git commit.
   `svn:eol-style` or `svn:keywords` property in SVN, and SVN would store other
   bytes than Git holds: for example Git holds LF where the property says CRLF,
   or Git holds an expanded keyword such as `$Rev: 7 $` where SVN stores
-  `$Rev$`. Nothing was written to SVN. Change the file in Git to the form SVN
-  stores, remove the property in SVN, or skip the commit. A file whose Git
+  `$Rev$`. Nothing was written to SVN. Either remove the property in SVN, or
+  skip the named commit and then commit the file to Git in the form SVN
+  stores (a later fix in Git alone does not release the hold, because the
+  held commit is checked again first). A file whose Git
   content already matches what SVN stores (keywords unexpanded) syncs normally.
 - **"git_submodule"**: a Git commit adds a submodule or moves its pointer. The
   message names the path, the Git commit, and the commit the submodule points

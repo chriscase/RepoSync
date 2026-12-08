@@ -2295,3 +2295,89 @@ async fn a_git_edit_svn_would_store_differently_is_held_before_the_commit() {
         }
     }
 }
+
+/// SVN holds a keyword file whose stored text is already expanded (written by a client
+/// that does not contract keywords). A Git commit that does not touch it still lands
+/// and verifies, and one that edits it without contracting the keyword is held.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_untouched_keyword_file_stored_expanded_does_not_stop_other_commits() {
+    let pair = pair("keywords-stored-expanded").await;
+    let raw = pair.tmp.path().join("raw-keyword.txt");
+    std::fs::write(&raw, "$Id: old stuff $\n$Rev::       $\nline\n").unwrap();
+    let url = format!("{}/kw.txt", pair.svn_url);
+    let status = std::process::Command::new("svnmucc")
+        .args(["-m", "stored expanded", "put"])
+        .arg(&raw)
+        .args([&url, "propset", "svn:keywords", "Id Rev", &url])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    sync_to_git(&pair, 1, "keyword file stored expanded").await;
+
+    developer_pull(&pair);
+    pair.developer_commit("other.txt", "unrelated\n", "an unrelated Git commit");
+    developer_push(&pair);
+    sync_to_svn(&pair, 1, "unrelated Git commit").await;
+    assert_quiet(&pair, "unrelated Git commit").await;
+}
+
+/// A Git-to-SVN operation journalled before trees were recorded in stored form, whose
+/// write never reached SVN, still resumes after the upgrade.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operation_journalled_in_the_older_form_still_resumes() {
+    let pair = pair("resume-older-form").await;
+    let repo_id = pair.repo_id.as_str();
+    pair.developer_commit("feature.txt", "resume me\n", "a Git change");
+    developer_push(&pair);
+    let before = svn_youngest(&pair.svn_repo_root);
+    let fault = SvnCommitFaultGuard::set("REPOSYNC_SVN_COMMIT_CRASH_BEFORE", repo_id);
+    let result = pair.engine.run_sync_cycle().await;
+    assert!(
+        matches!(&result, Err(SyncError::SvnCommitHeld { reason, .. })
+            if reason == "intent_recorded_write_not_issued"),
+        "{result:?}"
+    );
+    drop(fault);
+    // Rewrite the journal as the older build wrote it: unmarked tree hashes.
+    let rewritten = pair
+        .engine
+        .db()
+        .conn()
+        .execute(
+            "UPDATE kv_state SET value = replace(value, 'stored:', '') WHERE key LIKE 'git_to_svn_commit_v1:%' AND value LIKE '%stored:%'",
+            [],
+        )
+        .unwrap();
+    assert!(rewritten > 0);
+    let op = pair
+        .engine
+        .db()
+        .active_svn_commit_operation(repo_id)
+        .unwrap()
+        .unwrap();
+    assert!(!op.intended_svn_tree.starts_with("stored:"));
+    let svn = SvnClient::new(&pair.svn_url, "", "");
+    let reconciled = reposync_core::svn_commit::apply_svn_commit_reconciliation(
+        pair.engine.db(),
+        repo_id,
+        &op.id,
+        &svn,
+        &serde_json::json!({"allowed_paths":Vec::<String>::new(),"blocked_patterns":Vec::<String>::new()})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        reconciled.resume_authorized,
+        "the unwritten operation may resume"
+    );
+    let resumed = pair
+        .engine
+        .run_sync_cycle()
+        .await
+        .expect("the resume lands");
+    assert_eq!(resumed.git_to_svn_count, 1);
+    assert_eq!(svn_youngest(&pair.svn_repo_root), before + 1);
+    assert_sides_equal(&pair, "resumed operation");
+    assert_quiet(&pair, "resumed operation").await;
+}
