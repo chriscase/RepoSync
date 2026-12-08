@@ -15,7 +15,7 @@
 //! File type and the executable bit are not carried here. An SVN link is written as the
 //! regular file SVN stores for it, and files are written without the executable bit.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -23,12 +23,12 @@ use std::process::{Command, Stdio};
 use crate::errors::SvnError;
 use crate::svn::client::{SvnClient, SvnRevisionEntry};
 
-/// Up to this many changed files are exported one by one.
-const PER_FILE_EXPORT_LIMIT: usize = 16;
+/// How many files of one revision are exported from SVN at the same time.
+const CONCURRENT_EXPORTS: usize = 8;
 
-/// In a larger revision, a directory with more changed files than this is exported
-/// once, without its subdirectories, in place of one export per file.
-const PER_DIRECTORY_FILE_LIMIT: usize = 4;
+/// The one path whose Git content is not SVN's bytes alone: the engine adds its Git
+/// LFS tracking lines to the attributes file at the root of the checkout.
+pub(super) const ROOT_ATTRIBUTES: &str = ".gitattributes";
 
 /// The content of one SVN revision, held outside the Git checkout.
 pub(super) struct RevisionContent {
@@ -43,6 +43,15 @@ pub(super) struct RevisionContent {
 }
 
 impl RevisionContent {
+    /// Whether SVN added, changed or deleted the root attributes file in this revision.
+    pub(super) fn touches_root_attributes(&self) -> bool {
+        self.files.iter().any(|(path, _)| path == ROOT_ATTRIBUTES)
+            || self
+                .deleted_files
+                .iter()
+                .any(|path| path == ROOT_ATTRIBUTES)
+    }
+
     /// The files this revision adds or changes.
     pub(super) fn written_paths(&self) -> impl Iterator<Item = &str> {
         self.files.iter().map(|(path, _)| path.as_str())
@@ -71,14 +80,6 @@ impl WrittenPaths {
 
 fn io_error(detail: String) -> std::io::Error {
     std::io::Error::other(detail)
-}
-
-fn parent_directory(path: &str) -> &str {
-    path.rsplit_once('/').map_or("", |(parent, _)| parent)
-}
-
-fn file_name(path: &str) -> &str {
-    path.rsplit_once('/').map_or(path, |(_, name)| name)
 }
 
 /// Export every file the revision added or changed, skipping `exclude`.
@@ -110,32 +111,19 @@ pub(super) async fn fetch_revision_content(
 
     let export = tempfile::tempdir().map_err(SvnError::IoError)?;
     let mut files = Vec::with_capacity(present.len());
-    // Group by directory. No export ever fetches a subtree: a large revision
-    // costs one export per directory it touches, of that directory's own files.
-    let mut by_directory: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for path in &present {
-        by_directory
-            .entry(parent_directory(path))
-            .or_default()
-            .push(path);
+    // One export per changed file, so nothing the revision did not change is ever
+    // fetched, several at a time so that a wide revision stays quick.
+    for (index, path) in present.iter().enumerate() {
+        files.push((path.to_string(), export.path().join(format!("f{index}"))));
     }
-    let per_file = present.len() <= PER_FILE_EXPORT_LIMIT;
-    let mut next = 0usize;
-    for (directory, paths) in by_directory {
-        if per_file || paths.len() <= PER_DIRECTORY_FILE_LIMIT {
-            for path in paths {
-                let node = export.path().join(format!("f{next}"));
-                next += 1;
-                svn.export_exact(path, revision, &node, false).await?;
-                files.push((path.to_string(), node));
-            }
-        } else {
-            let root = export.path().join(format!("d{next}"));
-            next += 1;
-            svn.export_exact(directory, revision, &root, true).await?;
-            for path in paths {
-                files.push((path.to_string(), root.join(file_name(path))));
-            }
+    for batch in files.chunks(CONCURRENT_EXPORTS) {
+        let mut exports = tokio::task::JoinSet::new();
+        for (path, node) in batch {
+            let (svn, path, node) = (svn.clone(), path.clone(), node.clone());
+            exports.spawn(async move { svn.export_exact(&path, revision, &node).await });
+        }
+        while let Some(finished) = exports.join_next().await {
+            finished.map_err(|error| SvnError::IoError(std::io::Error::other(error)))??;
         }
     }
     for (path, node) in &files {
@@ -479,10 +467,15 @@ fn is_regular_file_mode(mode: i32) -> bool {
 /// are SVN's (or the Git LFS pointer for them), and every deleted file is absent from it.
 /// The stored bytes are compared, not the checkout: a Git attribute that rewrites content
 /// when it is staged, such as line-ending conversion, shows up here as a difference.
+///
+/// With `engine_attributes`, the engine keeps Git LFS lines in the root attributes file
+/// that SVN does not have. That one path is then compared between the commit and the
+/// checkout, where the engine's lines have already been added to SVN's.
 pub(super) fn commit_difference(
     repo_path: &Path,
     commit: &str,
     content: &RevisionContent,
+    engine_attributes: bool,
 ) -> Result<Option<String>, String> {
     let repo = git2::Repository::open(repo_path)
         .map_err(|error| format!("cannot open the Git checkout: {error}"))?;
@@ -495,7 +488,38 @@ pub(super) fn commit_difference(
         .iter()
         .map(|(path, _)| path.as_str())
         .collect();
+    if engine_attributes
+        && (written.contains(ROOT_ATTRIBUTES)
+            || content
+                .deleted_files
+                .iter()
+                .any(|path| path == ROOT_ATTRIBUTES))
+    {
+        let committed = match tree.get_path(Path::new(ROOT_ATTRIBUTES)) {
+            Ok(entry) => Some(
+                repo.find_blob(entry.id())
+                    .map_err(|error| format!("cannot read '{ROOT_ATTRIBUTES}': {error}"))?
+                    .content()
+                    .to_vec(),
+            ),
+            Err(_) => None,
+        };
+        let in_checkout = match std::fs::read(repo_path.join(ROOT_ATTRIBUTES)) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(format!("cannot read '{ROOT_ATTRIBUTES}': {error}")),
+        };
+        if committed != in_checkout {
+            return Ok(Some(format!(
+                "'{ROOT_ATTRIBUTES}' in the Git commit differs from SVN's with the engine's LFS lines"
+            )));
+        }
+    }
+    let engine_owned = |path: &str| engine_attributes && path == ROOT_ATTRIBUTES;
     for (path, node) in &content.files {
+        if engine_owned(path) {
+            continue;
+        }
         let Ok(entry) = tree.get_path(Path::new(path)) else {
             return Ok(Some(format!("'{path}' is missing from the Git commit")));
         };
@@ -517,7 +541,7 @@ pub(super) fn commit_difference(
         }
     }
     for path in &content.deleted_files {
-        if written.contains(path.as_str()) {
+        if written.contains(path.as_str()) || engine_owned(path) {
             continue;
         }
         // A file replaced by a directory of the same name is gone as a file.
@@ -542,11 +566,15 @@ pub(super) fn verify_revision_commit(
     repo_path: &Path,
     commit: &str,
     content: &RevisionContent,
+    engine_attributes: bool,
 ) -> Result<(), String> {
-    if let Some(difference) = commit_difference(repo_path, commit, content)? {
+    if let Some(difference) = commit_difference(repo_path, commit, content, engine_attributes)? {
         return Err(difference);
     }
     for (path, node) in &content.files {
+        if engine_attributes && path == ROOT_ATTRIBUTES {
+            continue;
+        }
         match same_bytes(node, &repo_path.join(path)) {
             Ok(true) => {}
             Ok(false) => {
@@ -612,14 +640,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn parent_and_name_split_on_the_last_separator() {
-        assert_eq!(parent_directory("a/b/c.txt"), "a/b");
-        assert_eq!(parent_directory("top.txt"), "");
-        assert_eq!(file_name("a/b/c.txt"), "c.txt");
-        assert_eq!(file_name("top.txt"), "top.txt");
-    }
-
     /// A file that is executable in Git keeps its bit when SVN changes its content, and
     /// the commit is accepted: the bit is not this module's to change.
     #[cfg(unix)]
@@ -640,7 +660,7 @@ mod tests {
             tempfile::tempdir().unwrap(),
             &[("run.sh", edited), ("new.txt", b"new\n")],
         );
-        assert!(commit_difference(repo.path(), &head, &content)
+        assert!(commit_difference(repo.path(), &head, &content, false)
             .unwrap()
             .is_some());
         let mut created = WrittenPaths::default();
@@ -649,9 +669,9 @@ mod tests {
         assert!(checkout_differs(repo.path()).unwrap());
         git(repo.path(), &["commit", "-q", "-m", "from svn"]);
         let commit = git(repo.path(), &["rev-parse", "HEAD"]);
-        verify_revision_commit(repo.path(), &commit, &content).unwrap();
+        verify_revision_commit(repo.path(), &commit, &content, false).unwrap();
         assert_eq!(
-            commit_difference(repo.path(), &commit, &content).unwrap(),
+            commit_difference(repo.path(), &commit, &content, false).unwrap(),
             None
         );
         let listing = git(repo.path(), &["ls-tree", "HEAD"]);
@@ -706,7 +726,7 @@ mod tests {
         stage_written_paths(repo.path(), &content).unwrap();
         git(repo.path(), &["commit", "-q", "-m", "link"]);
         let commit = git(repo.path(), &["rev-parse", "HEAD"]);
-        verify_revision_commit(repo.path(), &commit, &content).unwrap();
+        verify_revision_commit(repo.path(), &commit, &content, false).unwrap();
         created.remove_created();
         assert!(!repo.path().join("dir").exists());
     }

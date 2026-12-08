@@ -824,6 +824,41 @@ impl SyncEngine {
         }
     }
 
+    /// After SVN's root attributes file was written or deleted, put the engine's Git
+    /// LFS tracking lines back, as import does. Returns whether the engine has any,
+    /// which is when Git's copy of that file is not SVN's bytes alone.
+    fn restore_engine_lfs_lines(
+        &self,
+        repo_path: &Path,
+        content: &svn_content::RevisionContent,
+    ) -> Result<bool, String> {
+        let io = |error: std::io::Error| {
+            format!("cannot keep the engine's LFS lines in .gitattributes: {error}")
+        };
+        let Some(engine) = crate::lfs::engine_gitattributes_body(repo_path).map_err(io)? else {
+            return Ok(false);
+        };
+        if content.touches_root_attributes() {
+            let path = repo_path.join(svn_content::ROOT_ATTRIBUTES);
+            let from_svn = match std::fs::read(&path) {
+                Ok(bytes) => String::from_utf8(bytes).map_err(|_| {
+                    "SVN's .gitattributes is not UTF-8 text; the engine's LFS lines cannot be added to it".to_string()
+                })?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(error) => return Err(io(error)),
+            };
+            let merged = crate::lfs::merge_export_present_gitattributes(
+                &from_svn,
+                None,
+                Some(&engine),
+                true,
+            );
+            crate::import::publish_repo_root_gitattributes(repo_path, &merged)
+                .map_err(|error| format!("cannot write .gitattributes: {error:#}"))?;
+        }
+        Ok(true)
+    }
+
     /// Record that Git would not hold SVN's content for a revision, and build the
     /// error that stops the pair there. Nothing was pushed.
     fn svn_content_mismatch(&self, change: &SvnChangeSet, reason: &str) -> SyncError {
@@ -857,6 +892,19 @@ impl SyncEngine {
         let git = self.git_client.lock().unwrap_or_else(|p| p.into_inner());
         if let Err(error) = git.reset_hard(head_before) {
             warn!(%error, "could not restore the Git checkout after a failed SVN revision");
+            return;
+        }
+        // The LFS step may have created the root attributes file. A reset leaves a
+        // file Git does not track where it is, and the next cycle would refuse the
+        // checkout as changed.
+        let attributes = git.repo_path().join(svn_content::ROOT_ATTRIBUTES);
+        let tracked = git.repo().index().is_ok_and(|index| {
+            index
+                .get_path(Path::new(svn_content::ROOT_ATTRIBUTES), 0)
+                .is_some()
+        });
+        if !tracked && std::fs::symlink_metadata(&attributes).is_ok_and(|meta| meta.is_file()) {
+            let _ = std::fs::remove_file(&attributes);
         }
     }
 
@@ -3152,8 +3200,16 @@ impl SyncEngine {
                 (None, true) => (true, false),
                 (Some(fetched), true) => {
                     let staged = tokio::task::block_in_place(|| {
-                        let Some(difference) =
-                            svn_content::commit_difference(&repo_path, &head_before, fetched)?
+                        // SVN's attributes file was written as SVN holds it. Git's
+                        // copy also carries the engine's LFS lines, as after import.
+                        let engine_attributes =
+                            self.restore_engine_lfs_lines(&repo_path, fetched)?;
+                        let Some(difference) = svn_content::commit_difference(
+                            &repo_path,
+                            &head_before,
+                            fetched,
+                            engine_attributes,
+                        )?
                         else {
                             return Ok(None);
                         };
@@ -3344,9 +3400,17 @@ impl SyncEngine {
                     // before anything is published. A difference removes the
                     // local commit and stops the pair at this revision.
                     if let Some(content) = &content {
-                        if let Err(reason) =
-                            svn_content::verify_revision_commit(&repo_path, &local_sha, content)
-                        {
+                        let engine_attributes = crate::lfs::engine_gitattributes_body(&repo_path)
+                            .map_err(|error| {
+                                SyncError::GitError(crate::errors::GitError::IoError(error))
+                            })?
+                            .is_some();
+                        if let Err(reason) = svn_content::verify_revision_commit(
+                            &repo_path,
+                            &local_sha,
+                            content,
+                            engine_attributes,
+                        ) {
                             created.remove_created();
                             if let Err(error) = git.reset_hard(&head_before) {
                                 warn!(%error, "could not remove the unverified local commit");
@@ -3369,9 +3433,7 @@ impl SyncEngine {
                     SvnContentCommitError::Other(error) => {
                         // Nothing was published. Leave the checkout as it was, so
                         // that the next cycle starts this revision from clean.
-                        if content.is_some() {
-                            self.undo_svn_content_write(&head_before, &created);
-                        }
+                        self.undo_svn_content_write(&head_before, &created);
                         error
                     }
                     SvnContentCommitError::Mismatch(reason) => {

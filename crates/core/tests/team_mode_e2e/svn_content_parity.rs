@@ -567,7 +567,9 @@ async fn a_line_ending_only_edit_under_a_git_rule_is_not_recorded_as_synced() {
     let error = pair.engine.run_sync_cycle().await.unwrap_err();
     assert!(
         matches!(&error, SyncError::GitError(reposync_core::errors::GitError::ApplyFailed(detail))
-            if detail.contains(&format!("r{revision}")) && detail.contains("notes.txt")),
+            if detail.contains(&format!("r{revision}"))
+                && detail.contains("notes.txt")
+                && detail.contains("leave nothing to commit")),
         "unexpected error: {error:?}"
     );
     assert_eq!(
@@ -599,7 +601,7 @@ async fn a_line_ending_only_edit_under_a_git_rule_is_not_recorded_as_synced() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_wide_revision_is_fetched_without_exporting_whole_trees() {
+async fn a_wide_revision_with_no_common_directory_arrives() {
     let pair = pair("content-wide").await;
     // Files nobody changes later, some of them large: a later revision must not
     // have to fetch them.
@@ -630,6 +632,136 @@ async fn a_wide_revision_is_fetched_without_exporting_whole_trees() {
     svn(&pair, &["rm", "--quiet", "crowd/f29.bin", "top29.txt"]);
     commit(&pair, "a wide change");
     sync_to_git(&pair, 1, "wide change").await;
+}
+
+/// Turn Git LFS on for a pair: the filters are installed in the engine's checkout
+/// itself, so that they apply whatever the machine's own Git configuration says.
+fn enable_lfs(pair: &mut QualifiedPair) {
+    git_cli(&pair.bridge, &["lfs", "install", "--local"]);
+    pair.engine.set_lfs_threshold_bytes(4096);
+}
+
+/// With Git LFS on, Git's root attributes file is SVN's plus the engine's tracking
+/// lines. Every other path must still equal SVN byte for byte once LFS pointers
+/// are resolved.
+fn assert_sides_equal_through_lfs(pair: &QualifiedPair, step: &str) -> String {
+    let head = svn_youngest(&pair.svn_repo_root);
+    let mut svn_side = svn_content_at(pair, head);
+    let mut git_side = BTreeMap::new();
+    let names = git_output(&pair.bridge, &["ls-tree", "-r", "--name-only", "HEAD"]);
+    for name in names.lines() {
+        // The checkout holds the real bytes of a file Git stores as a pointer.
+        git_side.insert(
+            name.to_string(),
+            std::fs::read(pair.bridge.join(name)).unwrap(),
+        );
+    }
+    let attributes = String::from_utf8(git_side.remove(".gitattributes").unwrap()).unwrap();
+    let from_svn = svn_side
+        .remove(".gitattributes")
+        .map(|bytes| String::from_utf8(bytes).unwrap())
+        .unwrap_or_default();
+    for line in from_svn.lines() {
+        assert!(
+            attributes.lines().any(|kept| kept == line.trim()),
+            "after {step}, SVN's attribute line {line:?} is missing from Git: {attributes}"
+        );
+    }
+    assert!(svn_side == git_side, "after {step}, the sides differ");
+    assert_eq!(git_output(&pair.bridge, &["status", "--porcelain"]), "");
+    assert_eq!(
+        get_head_sha(&pair.bridge),
+        git_output(&pair.bare, &["rev-parse", "refs/heads/main"])
+    );
+    attributes
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn svn_attribute_changes_keep_the_engines_lfs_lines() {
+    let mut pair = pair("content-lfs-attributes").await;
+    enable_lfs(&mut pair);
+
+    // SVN adds its own attributes file and a file above the threshold at once.
+    put(&pair, ".gitattributes", b"*.md linguist-documentation\n");
+    put(&pair, "model.bin", &binary(30, 20_000));
+    put(&pair, "small.dat", &binary(31, 100));
+    commit(&pair, "attributes and a large file");
+    let stats = pair.engine.run_sync_cycle().await.unwrap();
+    assert_eq!(stats.svn_to_git_count, 1);
+    let attributes = assert_sides_equal_through_lfs(&pair, "attributes with a large file");
+    let lfs_line = attributes
+        .lines()
+        .find(|line| line.contains("filter=lfs"))
+        .unwrap_or_else(|| panic!("no LFS line: {attributes}"))
+        .to_string();
+    let stored = tracked_tree_at(&pair.bare, "refs/heads/main");
+    assert!(stored["model.bin"].starts_with(b"version https://git-lfs.github.com/spec/v1\n"));
+    assert_eq!(stored["small.dat"], binary(31, 100));
+
+    // A later SVN edit of the attributes file does not drop the engine's line.
+    put(
+        &pair,
+        ".gitattributes",
+        b"*.md linguist-documentation\n*.rst linguist-documentation\n",
+    );
+    commit(&pair, "edit attributes");
+    let stats = pair.engine.run_sync_cycle().await.unwrap();
+    assert_eq!(stats.svn_to_git_count, 1);
+    let attributes = assert_sides_equal_through_lfs(&pair, "attributes edit");
+    assert!(
+        attributes.lines().any(|line| line == lfs_line),
+        "{attributes}"
+    );
+
+    // Nor does deleting it in SVN, and the large file still changes as a pointer.
+    svn(&pair, &["rm", "--quiet", ".gitattributes"]);
+    put(&pair, "model.bin", &binary(32, 30_000));
+    commit(&pair, "delete attributes, edit the large file");
+    let stats = pair.engine.run_sync_cycle().await.unwrap();
+    assert_eq!(stats.svn_to_git_count, 1);
+    let attributes = assert_sides_equal_through_lfs(&pair, "attributes delete");
+    assert!(
+        attributes.lines().any(|line| line == lfs_line),
+        "{attributes}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_revision_with_a_first_large_file_leaves_the_checkout_clean() {
+    let mut pair = pair("content-lfs-rollback").await;
+    enable_lfs(&mut pair);
+    // A rule only this checkout has: Git strips carriage returns from text files.
+    std::fs::write(
+        pair.bridge.join(".git/info/attributes"),
+        "*.txt text eol=lf\n",
+    )
+    .unwrap();
+    put(&pair, "first-large.bin", &binary(33, 20_000));
+    put(&pair, "windows.txt", b"one\r\ntwo\r\n");
+    let revision = commit(&pair, "a large file and a CRLF file");
+    let tip = git_output(&pair.bare, &["rev-parse", "refs/heads/main"]);
+
+    let error = pair.engine.run_sync_cycle().await.unwrap_err();
+    assert!(
+        matches!(&error, SyncError::GitError(reposync_core::errors::GitError::ApplyFailed(detail))
+            if detail.contains(&format!("r{revision}")) && detail.contains("windows.txt")),
+        "unexpected error: {error:?}"
+    );
+    // Nothing is left behind, including the attributes file the LFS step created.
+    assert_eq!(git_output(&pair.bridge, &["status", "--porcelain"]), "");
+    assert!(!pair.bridge.join(".gitattributes").exists());
+    assert!(!pair.bridge.join("first-large.bin").exists());
+    assert_eq!(get_head_sha(&pair.bridge), tip);
+    assert_eq!(
+        git_output(&pair.bare, &["rev-parse", "refs/heads/main"]),
+        tip
+    );
+
+    // With the rule gone the same revision goes through on the next cycle.
+    std::fs::remove_file(pair.bridge.join(".git/info/attributes")).unwrap();
+    let stats = pair.engine.run_sync_cycle().await.unwrap();
+    assert_eq!(stats.svn_to_git_count, 1);
+    assert_sides_equal_through_lfs(&pair, "retry after the rule was removed");
 }
 
 #[tokio::test(flavor = "multi_thread")]
