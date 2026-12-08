@@ -203,6 +203,30 @@ pub fn load_exclusion_receipt(
         .transpose()
 }
 
+/// Whether an operator skip moved this repository's Git cursor to `sha`.
+///
+/// The skip writes the receipt in the transaction that moves the cursor. The
+/// receipt must name this repository as it exists now (its scope id, so a
+/// repository created again under the same name does not inherit it), this
+/// commit, and this commit as the frontier the skip stopped at.
+pub fn receipt_proves_skip_frontier(
+    db: &Database,
+    repo_id: &str,
+    sha: &str,
+) -> Result<bool, DatabaseError> {
+    let Some(receipt) = load_exclusion_receipt(db, repo_id, sha).ok().flatten() else {
+        return Ok(false);
+    };
+    let scope = crate::db::repo_scope_identity::repository_scope_uuid(&db.conn(), repo_id)?;
+    Ok(
+        receipt["version"].as_u64() == Some(EXCLUSION_RECEIPT_VERSION)
+            && receipt["repo_id"].as_str() == Some(repo_id)
+            && receipt["scope_uuid"].as_str() == Some(scope.as_str())
+            && receipt["git_sha"].as_str() == Some(sha)
+            && receipt["frontier_sha"].as_str() == Some(sha),
+    )
+}
+
 pub fn is_commit_excluded(db: &Database, repo_id: &str, sha: &str) -> Result<bool, DatabaseError> {
     Ok(load_exclusion_receipt(db, repo_id, sha)?.is_some())
 }

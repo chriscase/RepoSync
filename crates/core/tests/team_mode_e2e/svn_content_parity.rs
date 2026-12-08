@@ -1909,21 +1909,115 @@ async fn a_git_submodule_is_held_by_name_and_released_by_a_skip() {
         tree.keys()
     );
 
-    // Removing the submodule later is held the same way.
+    // Removing the submodule needs nothing from SVN, which never held it.
     git_cli(
         &pair.developer,
         &["rm", "--quiet", "--cached", "vendor/module"],
     );
+    std::fs::write(pair.developer.join("plain.txt"), "three\n").unwrap();
+    git_cli(&pair.developer, &["add", "plain.txt"]);
     git_cli(
         &pair.developer,
         &["commit", "--quiet", "-m", "remove the submodule"],
     );
-    let removal = get_head_sha(&pair.developer);
+    developer_push(&pair);
+    sync_to_svn(&pair, 1, "submodule removed").await;
+    assert_quiet(&pair, "submodule removed").await;
+}
+
+/// The skipped commit is the newest one. SVN work after the skip still crosses, a later
+/// Git commit still crosses, and a restarted service agrees.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_skip_of_the_newest_git_commit_keeps_the_pair_running() {
+    use reposync_core::skip_commit::{execute_exact_skip, SkipCommitRequest};
+    let mut pair = pair("skip-at-tip").await;
+    pair.developer_commit("plain.txt", "one\n", "a plain file");
+    developer_push(&pair);
+    sync_to_svn(&pair, 1, "seed").await;
+    let cursor = get_head_sha(&pair.developer);
+
+    let pointed_at = "2".repeat(40);
+    git_cli(
+        &pair.developer,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{pointed_at},module"),
+        ],
+    );
+    git_cli(
+        &pair.developer,
+        &["commit", "--quiet", "-m", "add a submodule"],
+    );
+    let held = get_head_sha(&pair.developer);
     developer_push(&pair);
     let error = pair.engine.run_sync_cycle().await.unwrap_err();
     assert!(
-        matches!(&error, SyncError::HistoryBlocked { reason, detail }
-            if reason == "git_submodule" && detail.contains(&removal) && detail.contains("removes")),
+        matches!(&error, SyncError::HistoryBlocked { reason, .. } if reason == "git_submodule"),
         "unexpected error: {error:?}"
     );
+    execute_exact_skip(
+        pair.engine.db(),
+        &pair.repo_id,
+        &pair.bridge,
+        &held,
+        None,
+        &SkipCommitRequest {
+            pinned_cursor: cursor,
+            selected_commits: vec![held.clone()],
+            expected_remote_tip: held.clone(),
+            expected_bridge_tip: None,
+            reason: "submodule does not cross".into(),
+        },
+    )
+    .unwrap_or_else(|refusal| panic!("skip refused: {}", refusal.message()));
+    pair.engine
+        .run_sync_cycle()
+        .await
+        .expect("quiet after skip");
+
+    // SVN work after the skip reaches Git.
+    svn(&pair, &["update", "--quiet"]);
+    put(&pair, "from-svn.txt", b"from SVN\n");
+    commit(&pair, "SVN work after the skip");
+    pair.engine
+        .run_sync_cycle()
+        .await
+        .expect("the SVN revision crosses");
+    pair.engine
+        .run_sync_cycle()
+        .await
+        .expect("the cycle after it is quiet");
+    assert_eq!(
+        git_output(&pair.bare, &["show", "refs/heads/main:from-svn.txt"]),
+        "from SVN"
+    );
+
+    // A restarted service, then Git work after the skip reaches SVN.
+    pair.engine = reopen_pair(&pair);
+    pair.engine
+        .run_sync_cycle()
+        .await
+        .expect("quiet after restart");
+    developer_pull(&pair);
+    std::fs::write(pair.developer.join("plain.txt"), "two\n").unwrap();
+    git_cli(&pair.developer, &["add", "plain.txt"]);
+    git_cli(&pair.developer, &["commit", "--quiet", "-m", "edit after"]);
+    developer_push(&pair);
+    let before = svn_youngest(&pair.svn_repo_root);
+    pair.engine
+        .run_sync_cycle()
+        .await
+        .expect("the Git commit crosses");
+    assert_eq!(svn_youngest(&pair.svn_repo_root), before + 1);
+    let tree = svn_content_at(&pair, before + 1);
+    assert_eq!(tree["plain.txt"], b"two\n");
+    assert_eq!(tree["from-svn.txt"], b"from SVN\n");
+    assert!(!tree.contains_key("module"));
+    pair.engine
+        .run_sync_cycle()
+        .await
+        .expect("quiet at the end");
+    assert_eq!(svn_youngest(&pair.svn_repo_root), before + 1);
 }

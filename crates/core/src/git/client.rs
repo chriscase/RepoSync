@@ -1157,31 +1157,16 @@ impl GitClient {
         Ok((previous, current))
     }
 
-    /// The submodule a commit changes at `path`, if any: the commit the
-    /// submodule points at, and whether this commit removed or replaced it
-    /// (then the commit is the one it pointed at before).
-    pub fn submodule_change(
-        &self,
-        sha: &str,
-        path: &str,
-    ) -> Result<Option<(String, bool)>, GitError> {
-        const GITLINK: i32 = 0o160000;
+    /// The commit a submodule at `path` points at after commit `sha`, if the
+    /// entry there is a submodule.
+    pub fn submodule_at(&self, sha: &str, path: &str) -> Result<Option<String>, GitError> {
         let commit = self.repo.find_commit(Oid::from_str(sha)?)?;
-        let entry_at = |tree: git2::Tree<'_>| {
-            tree.get_path(std::path::Path::new(path))
-                .ok()
-                .filter(|entry| entry.filemode() == GITLINK)
-                .map(|entry| entry.id().to_string())
-        };
-        if let Some(now) = entry_at(commit.tree()?) {
-            return Ok(Some((now, false)));
+        match commit.tree()?.get_path(std::path::Path::new(path)) {
+            Ok(entry) if entry.filemode() == 0o160000 => Ok(Some(entry.id().to_string())),
+            Ok(_) => Ok(None),
+            Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
         }
-        if commit.parent_count() > 0 {
-            if let Some(before) = entry_at(commit.parent(0)?.tree()?) {
-                return Ok(Some((before, true)));
-            }
-        }
-        Ok(None)
     }
 
     /// Size in bytes of a regular file at a specific commit, read from the

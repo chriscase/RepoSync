@@ -89,12 +89,14 @@ the path and the SVN revision or Git commit.
   rewrites the file when it is committed, usually a `text` or `eol` rule on a
   file with CRLF line endings. Remove the rule for that path in Git (or change
   the file in SVN), then let the next cycle retry. Nothing was pushed.
-- **"git_submodule"**: a Git commit adds, changes or removes a submodule. The
+- **"git_submodule"**: a Git commit adds a submodule or moves its pointer. The
   message names the path, the Git commit, and the commit the submodule points
   at. Submodules do not cross to SVN and nothing was written. Skip the named
   commit and the pair continues with the
   commits after it; SVN will not hold the submodule. Every later commit that
-  changes or removes the submodule is held the same way.
+  moves the submodule's pointer is held the same way; a commit that removes
+  the submodule is not. The `.gitmodules` file is an ordinary file: it is
+  skipped with the commit that adds it, and a later edit to it crosses to SVN.
 - **"has a target SVN cannot store"**: a Git link whose target is empty,
   longer than 1024 bytes, not UTF-8, or holds a NUL byte or a line break.
   Change the link in Git, or skip the commit.

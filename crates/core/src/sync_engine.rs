@@ -1602,6 +1602,12 @@ impl SyncEngine {
                 let kv_handled_proved = applied_outbound > 0
                     || (old_import_projection && svn_origin > 0)
                     || kv_no_target
+                    || crate::skip_commit::receipt_proves_skip_frontier(
+                        &self.db,
+                        rid,
+                        kv.as_deref().unwrap(),
+                    )
+                    .map_err(SyncError::DatabaseError)?
                     || crate::db::late_pair_publish_operations::verified_reconciliation_frontier(
                         &self.db.conn(),
                         rid,
@@ -2130,13 +2136,8 @@ impl SyncEngine {
         // An operator skip moved the cursor here and wrote this receipt in the
         // same transaction. The receipt names this repository, this commit and
         // this commit as the frontier the skip stopped at.
-        if crate::skip_commit::load_exclusion_receipt(&self.db, rid, sha)
+        if crate::skip_commit::receipt_proves_skip_frontier(&self.db, rid, sha)
             .map_err(SyncError::DatabaseError)?
-            .is_some_and(|receipt| {
-                receipt["repo_id"].as_str() == Some(rid)
-                    && receipt["git_sha"].as_str() == Some(sha)
-                    && receipt["frontier_sha"].as_str() == Some(sha)
-            })
         {
             return Ok(true);
         }
@@ -4434,26 +4435,20 @@ impl SyncEngine {
             {
                 let git = self.git_client.lock().unwrap_or_else(|p| p.into_inner());
                 // A submodule is a pointer to a commit in another repository.
-                // SVN has nothing to hold it, so the commit waits for a skip.
+                // SVN has nothing to hold it, so a commit that adds one or moves
+                // its pointer waits for a skip. A commit that removes one needs
+                // nothing from SVN, which never held it.
                 for item in &projected.included {
-                    if let Some((commit, removed)) = git
-                        .submodule_change(&change.sha, &item.path)
+                    if let Some(commit) = git
+                        .submodule_at(&change.sha, &item.path)
                         .map_err(SyncError::GitError)?
                     {
-                        let detail = if removed {
-                            format!(
-                                "Git commit {} removes or replaces the submodule '{}' (it pointed at commit {commit}). Submodules do not cross to SVN; nothing was written. Skip this commit to continue",
-                                change.sha, item.path
-                            )
-                        } else {
-                            format!(
-                                "Git commit {} adds or changes the submodule '{}' at commit {commit}. Submodules do not cross to SVN; nothing was written. Skip this commit to continue",
-                                change.sha, item.path
-                            )
-                        };
                         return Err(self.record_history_block(
                             "git_submodule",
-                            &detail,
+                            &format!(
+                                "Git commit {} adds or changes the submodule '{}' at commit {commit}. Submodules do not cross to SVN; nothing was written. Skip this commit to continue",
+                                change.sha, item.path
+                            ),
                             Some(&change.sha),
                             None,
                             None,
@@ -4610,7 +4605,14 @@ impl SyncEngine {
                     if current == Some(0o040000) {
                         folder_paths.insert(path.clone());
                     }
-                    let previous = previous.filter(|mode| *mode != 0o040000);
+                    // A submodule this commit removes never reached SVN: the
+                    // delete finds nothing there and is passed over.
+                    if previous == Some(0o160000) && current.is_none() {
+                        continue;
+                    }
+                    // A submodule that was here before never reached SVN, so for
+                    // SVN this path held nothing.
+                    let previous = previous.filter(|mode| *mode != 0o040000 && *mode != 0o160000);
                     let current = current.filter(|mode| *mode != 0o040000);
                     if (previous.is_none() && current.is_none())
                         || previous
