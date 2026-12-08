@@ -1831,3 +1831,99 @@ async fn a_git_delete_where_svn_holds_a_folder_is_held() {
     assert_eq!(svn_youngest(&pair.svn_repo_root), revision);
     assert_eq!(svn_content_at(&pair, revision)["other.txt"], b"one\n");
 }
+
+/// A Git commit that touches a submodule is held under its own reason, naming the path,
+/// the commit and the commit the submodule points at. Skipping it releases the pair.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_git_submodule_is_held_by_name_and_released_by_a_skip() {
+    use reposync_core::skip_commit::{execute_exact_skip, SkipCommitRequest};
+    let pair = pair("submodule").await;
+    pair.developer_commit("plain.txt", "one\n", "a plain file");
+    developer_push(&pair);
+    sync_to_svn(&pair, 1, "seed").await;
+    let cursor = get_head_sha(&pair.developer);
+
+    let pointed_at = "1".repeat(40);
+    git_cli(
+        &pair.developer,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{pointed_at},vendor/module"),
+        ],
+    );
+    git_cli(
+        &pair.developer,
+        &["commit", "--quiet", "-m", "add a submodule"],
+    );
+    let held = get_head_sha(&pair.developer);
+    std::fs::write(pair.developer.join("plain.txt"), "two\n").unwrap();
+    git_cli(&pair.developer, &["add", "plain.txt"]);
+    git_cli(&pair.developer, &["commit", "--quiet", "-m", "edit after"]);
+    let tip = get_head_sha(&pair.developer);
+    developer_push(&pair);
+    let before = svn_youngest(&pair.svn_repo_root);
+
+    for attempt in ["first", "second"] {
+        let error = pair.engine.run_sync_cycle().await.unwrap_err();
+        assert!(
+            matches!(&error, SyncError::HistoryBlocked { reason, detail }
+                if reason == "git_submodule"
+                    && detail.contains("'vendor/module'")
+                    && detail.contains(&held)
+                    && detail.contains(&pointed_at)),
+            "{attempt} cycle: unexpected error: {error:?}"
+        );
+        assert_eq!(svn_youngest(&pair.svn_repo_root), before, "{attempt} cycle");
+    }
+
+    execute_exact_skip(
+        pair.engine.db(),
+        &pair.repo_id,
+        &pair.bridge,
+        &tip,
+        None,
+        &SkipCommitRequest {
+            pinned_cursor: cursor,
+            selected_commits: vec![held.clone()],
+            expected_remote_tip: tip.clone(),
+            expected_bridge_tip: None,
+            reason: "submodule does not cross".into(),
+        },
+    )
+    .unwrap_or_else(|refusal| panic!("skip refused: {}", refusal.message()));
+    // The sides now differ by the submodule alone, so equality is read by hand.
+    pair.engine
+        .run_sync_cycle()
+        .await
+        .expect("the commit after the skipped one syncs");
+    assert_eq!(svn_youngest(&pair.svn_repo_root), before + 1);
+    pair.engine.run_sync_cycle().await.expect("quiet cycle");
+    assert_eq!(svn_youngest(&pair.svn_repo_root), before + 1);
+    let tree = svn_content_at(&pair, svn_youngest(&pair.svn_repo_root));
+    assert_eq!(tree["plain.txt"], b"two\n");
+    assert!(
+        !tree.keys().any(|path| path.starts_with("vendor")),
+        "SVN does not hold the submodule: {:?}",
+        tree.keys()
+    );
+
+    // Removing the submodule later is held the same way.
+    git_cli(
+        &pair.developer,
+        &["rm", "--quiet", "--cached", "vendor/module"],
+    );
+    git_cli(
+        &pair.developer,
+        &["commit", "--quiet", "-m", "remove the submodule"],
+    );
+    let removal = get_head_sha(&pair.developer);
+    developer_push(&pair);
+    let error = pair.engine.run_sync_cycle().await.unwrap_err();
+    assert!(
+        matches!(&error, SyncError::HistoryBlocked { reason, detail }
+            if reason == "git_submodule" && detail.contains(&removal) && detail.contains("removes")),
+        "unexpected error: {error:?}"
+    );
+}

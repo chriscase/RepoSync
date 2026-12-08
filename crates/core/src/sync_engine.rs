@@ -2127,6 +2127,19 @@ impl SyncEngine {
         if applied_outbound > 0 {
             return Ok(true);
         }
+        // An operator skip moved the cursor here and wrote this receipt in the
+        // same transaction. The receipt names this repository, this commit and
+        // this commit as the frontier the skip stopped at.
+        if crate::skip_commit::load_exclusion_receipt(&self.db, rid, sha)
+            .map_err(SyncError::DatabaseError)?
+            .is_some_and(|receipt| {
+                receipt["repo_id"].as_str() == Some(rid)
+                    && receipt["git_sha"].as_str() == Some(sha)
+                    && receipt["frontier_sha"].as_str() == Some(sha)
+            })
+        {
+            return Ok(true);
+        }
         if applied_inbound > 0 && any_applied_outbound == 0 {
             let conn = self.db.conn();
             if !crate::db::ordinary_writer_windows::OrdinaryWriterWindow::emitted_frontier_needs_retained_history(&conn,rid,sha)
@@ -4420,6 +4433,34 @@ impl SyncEngine {
             }
             {
                 let git = self.git_client.lock().unwrap_or_else(|p| p.into_inner());
+                // A submodule is a pointer to a commit in another repository.
+                // SVN has nothing to hold it, so the commit waits for a skip.
+                for item in &projected.included {
+                    if let Some((commit, removed)) = git
+                        .submodule_change(&change.sha, &item.path)
+                        .map_err(SyncError::GitError)?
+                    {
+                        let detail = if removed {
+                            format!(
+                                "Git commit {} removes or replaces the submodule '{}' (it pointed at commit {commit}). Submodules do not cross to SVN; nothing was written. Skip this commit to continue",
+                                change.sha, item.path
+                            )
+                        } else {
+                            format!(
+                                "Git commit {} adds or changes the submodule '{}' at commit {commit}. Submodules do not cross to SVN; nothing was written. Skip this commit to continue",
+                                change.sha, item.path
+                            )
+                        };
+                        return Err(self.record_history_block(
+                            "git_submodule",
+                            &detail,
+                            Some(&change.sha),
+                            None,
+                            None,
+                            None,
+                        ));
+                    }
+                }
                 for item in &mut projected.included {
                     if item.action == "D" {
                         continue;
