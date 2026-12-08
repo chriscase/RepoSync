@@ -1075,3 +1075,98 @@ async fn a_git_edit_without_a_mode_change_leaves_svns_executable_bit() {
         b"#!/bin/sh\necho two\n"
     );
 }
+
+fn mark_svn_revision_handled(pair: &QualifiedPair, revision: i64) {
+    pair.engine
+        .db()
+        .advance_svn_watermark(&pair.repo_id, revision)
+        .unwrap();
+    pair.engine
+        .db()
+        .set_state(
+            &format!("last_svn_rev_{}", pair.repo_id),
+            &revision.to_string(),
+        )
+        .unwrap();
+}
+
+/// The mirror case: Git holds a file as executable and SVN does not mark it. An SVN
+/// edit of its content is not a mode change and leaves Git's bit alone; an SVN
+/// property change then decides it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_svn_edit_without_a_property_change_leaves_gits_executable_bit() {
+    let pair = pair("mode-preexisting-git").await;
+    put(&pair, "legacy.sh", b"#!/bin/sh\necho one\n");
+    svn(&pair, &["add", "--quiet", "legacy.sh"]);
+    svn(
+        &pair,
+        &["propset", "--quiet", "svn:executable", "*", "legacy.sh"],
+    );
+    commit(&pair, "add an executable script");
+    sync_to_git(&pair, 1, "script add").await;
+    // SVN drops the property in a revision the engine is told it has handled.
+    svn(
+        &pair,
+        &["propdel", "--quiet", "svn:executable", "legacy.sh"],
+    );
+    let revision = commit(&pair, "clear the bit");
+    mark_svn_revision_handled(&pair, revision);
+
+    put(&pair, "legacy.sh", b"#!/bin/sh\necho two\n");
+    commit(&pair, "edit content only");
+    let stats = pair.engine.run_sync_cycle().await.unwrap();
+    assert_eq!((stats.svn_to_git_count, stats.git_to_svn_count), (1, 0));
+    assert_eq!(git_mode(&pair, "legacy.sh"), "100755");
+    assert_eq!(
+        tracked_tree_at(&pair.bare, "refs/heads/main")["legacy.sh"],
+        b"#!/bin/sh\necho two\n"
+    );
+
+    // A property change is SVN deciding the mode.
+    svn(
+        &pair,
+        &[
+            "propset",
+            "--quiet",
+            "svn:mime-type",
+            "text/x-sh",
+            "legacy.sh",
+        ],
+    );
+    commit(&pair, "a property change");
+    sync_to_git(&pair, 1, "property change decides the mode").await;
+    assert_eq!(git_mode(&pair, "legacy.sh"), "100644");
+}
+
+/// A file Git edits that SVN does not have is added to SVN, with Git's bit.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_executable_file_missing_in_svn_is_added_with_its_bit() {
+    let pair = pair("mode-missing-in-svn").await;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = pair.developer.join("run.sh");
+        std::fs::write(&script, "#!/bin/sh\necho one\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git_cli(&pair.developer, &["add", "run.sh"]);
+        git_cli(
+            &pair.developer,
+            &["commit", "--quiet", "-m", "add an executable script"],
+        );
+    }
+    developer_push(&pair);
+    sync_to_svn(&pair, 1, "script add").await;
+    // SVN loses the file in a revision the engine is told it has handled.
+    svn(&pair, &["update", "--quiet"]);
+    svn(&pair, &["rm", "--quiet", "run.sh"]);
+    let revision = commit(&pair, "remove the script");
+    mark_svn_revision_handled(&pair, revision);
+
+    std::fs::write(pair.developer.join("run.sh"), "#!/bin/sh\necho two\n").unwrap();
+    git_cli(
+        &pair.developer,
+        &["commit", "--quiet", "-am", "edit, mode untouched"],
+    );
+    developer_push(&pair);
+    sync_to_svn(&pair, 1, "edit of a file SVN does not have").await;
+    assert!(svn_has_executable(&pair, "run.sh"));
+}

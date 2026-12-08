@@ -4448,7 +4448,7 @@ impl SyncEngine {
             // bit, which is `svn:executable` in SVN. A link, a submodule or a
             // change of type cannot be acknowledged by an empty SVN status or
             // by a no-target receipt.
-            let mut executable_by_path: Vec<(String, bool)> = Vec::new();
+            let mut executable_by_path: Vec<(String, bool, bool)> = Vec::new();
             {
                 let git = self.git_client.lock().unwrap_or_else(|p| p.into_inner());
                 for (_, path, _) in &file_contents {
@@ -4470,9 +4470,11 @@ impl SyncEngine {
                     // SVN's property alone, so a file SVN marked executable before
                     // the bit was carried does not lose it to an unrelated edit.
                     if let Some(mode) = current {
-                        if previous != current {
-                            executable_by_path.push((path.clone(), mode == 0o100755));
-                        }
+                        executable_by_path.push((
+                            path.clone(),
+                            mode == 0o100755,
+                            previous != current,
+                        ));
                     }
                 }
             }
@@ -4709,8 +4711,13 @@ impl SyncEngine {
             // holds now. A commit that changes only the bit becomes a property
             // change here.
             #[cfg(unix)]
-            for (path, executable) in &executable_by_path {
+            for (path, executable, mode_changed) in &executable_by_path {
                 use std::os::unix::fs::PermissionsExt;
+                // A file Git only edited but SVN did not have is new to SVN, and
+                // takes Git's bit like any added file.
+                if !mode_changed && !added_files.contains(&path.as_str()) {
+                    continue;
+                }
                 let Ok(meta) = std::fs::symlink_metadata(svn_wc_dir.path().join(path)) else {
                     continue; // Not written: an override removed it from this commit.
                 };
@@ -4727,7 +4734,10 @@ impl SyncEngine {
                     .map_err(SyncError::SvnError)?;
             }
             #[cfg(not(unix))]
-            if executable_by_path.iter().any(|(_, executable)| *executable) {
+            if executable_by_path
+                .iter()
+                .any(|(_, executable, _)| *executable)
+            {
                 return Err(self.record_history_block(
                     "unsupported_git_semantics",
                     "the executable bit cannot be carried to SVN on this platform",

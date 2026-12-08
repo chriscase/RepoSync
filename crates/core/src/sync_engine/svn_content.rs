@@ -38,6 +38,9 @@ pub(super) struct RevisionContent {
     files: Vec<(String, PathBuf)>,
     /// The written files SVN marks executable (`svn:executable`).
     executable: BTreeSet<String>,
+    /// The written files whose mode this revision decides: it added the file or
+    /// changed its properties. Any other file keeps the mode Git has for it.
+    mode_from_svn: BTreeSet<String>,
     /// Files the revision deleted.
     deleted_files: Vec<String>,
     /// Directories the revision deleted, deepest first.
@@ -142,10 +145,16 @@ pub(super) async fn fetch_revision_content(
             executable.insert(path.clone());
         }
     }
+    let mode_from_svn = entries
+        .iter()
+        .filter(|entry| !entry.is_dir && (entry.added || entry.props_modified))
+        .map(|entry| entry.path.clone())
+        .collect();
     Ok(RevisionContent {
         _export: export,
         files,
         executable,
+        mode_from_svn,
         deleted_files,
         deleted_dirs,
     })
@@ -325,7 +334,7 @@ pub(super) fn write_revision_content(
 
     for (path, node) in &content.files {
         validate(path)?;
-        let executable = content.executable.contains(path);
+        let mut executable = content.executable.contains(path);
         let mut current = repo_path.to_path_buf();
         let components: Vec<&str> = path.split('/').collect();
         let mut already_there = false;
@@ -335,7 +344,12 @@ pub(super) fn write_revision_content(
             match std::fs::symlink_metadata(&current) {
                 Ok(meta) if last && meta.is_file() => {
                     if tracked(&index, path) {
-                        // Replaced below with SVN's bytes and SVN's executable bit.
+                        // Replaced below with SVN's bytes. The executable bit is
+                        // SVN's when this revision decides it, and otherwise stays
+                        // as Git has it: an edit of content is not a mode change.
+                        if !content.mode_from_svn.contains(path) {
+                            executable = unix_mode_matches(&meta, true);
+                        }
                     } else if same_bytes(node, &current)? && unix_mode_matches(&meta, executable) {
                         already_there = true;
                     } else {
@@ -553,14 +567,21 @@ pub(super) fn commit_difference(
         let Ok(entry) = tree.get_path(Path::new(path)) else {
             return Ok(Some(format!("'{path}' is missing from the Git commit")));
         };
-        let expected_mode = if content.executable.contains(path) {
+        let svn_mode = if content.executable.contains(path) {
             0o100755
         } else {
             0o100644
         };
-        if entry.filemode() != expected_mode {
+        // Where the revision decides the mode, Git must hold SVN's. Elsewhere the
+        // file keeps whichever regular-file mode Git already had.
+        let mode_ok = if content.mode_from_svn.contains(path) {
+            entry.filemode() == svn_mode
+        } else {
+            matches!(entry.filemode(), 0o100644 | 0o100755)
+        };
+        if !mode_ok {
             return Ok(Some(format!(
-                "'{path}' is in the Git commit with mode {:o}, and SVN holds it as {expected_mode:o}",
+                "'{path}' is in the Git commit with mode {:o}, and SVN holds it as {svn_mode:o}",
                 entry.filemode()
             )));
         }
@@ -671,13 +692,14 @@ mod tests {
             _export: export,
             files,
             executable: BTreeSet::new(),
+            mode_from_svn: BTreeSet::new(),
             deleted_files: Vec::new(),
             deleted_dirs: Vec::new(),
         }
     }
 
-    /// The executable bit in Git follows SVN's, in both directions, with or without
-    /// a change of content.
+    /// Git's executable bit follows SVN's where the revision adds the file or changes
+    /// its properties, and is left alone by an edit of content.
     #[cfg(unix)]
     #[test]
     fn the_executable_bit_follows_svn() {
@@ -692,15 +714,20 @@ mod tests {
         git(repo.path(), &["commit", "-q", "-m", "seed"]);
         let head = git(repo.path(), &["rev-parse", "HEAD"]);
 
-        // SVN: run.sh loses the bit and changes, plain.sh gains it with the same bytes.
+        // SVN: run.sh changes content only and SVN does not mark it executable;
+        // plain.sh gains the bit by a property change with the same bytes; new.sh
+        // is added without the bit.
         let mut content = content_of(
             tempfile::tempdir().unwrap(),
             &[
                 ("run.sh", b"#!/bin/sh\necho two\n"),
                 ("plain.sh", b"#!/bin/sh\n"),
+                ("new.sh", b"#!/bin/sh\n"),
             ],
         );
         content.executable.insert("plain.sh".to_string());
+        content.mode_from_svn.insert("plain.sh".to_string());
+        content.mode_from_svn.insert("new.sh".to_string());
         let difference = commit_difference(repo.path(), &head, &content, false).unwrap();
         assert!(difference.is_some(), "a mode-only change is a difference");
         let mut created = WrittenPaths::default();
@@ -713,7 +740,10 @@ mod tests {
         let listing = git(repo.path(), &["ls-tree", "HEAD"]);
         assert!(listing
             .lines()
-            .any(|l| l.starts_with("100644 blob") && l.ends_with("\trun.sh")));
+            .any(|l| l.starts_with("100755 blob") && l.ends_with("\trun.sh")));
+        assert!(listing
+            .lines()
+            .any(|l| l.starts_with("100644 blob") && l.ends_with("\tnew.sh")));
         assert!(listing
             .lines()
             .any(|l| l.starts_with("100755 blob") && l.ends_with("\tplain.sh")));
@@ -755,6 +785,7 @@ mod tests {
             _export: export,
             files: vec![("dir/link".to_string(), node)],
             executable: BTreeSet::new(),
+            mode_from_svn: BTreeSet::new(),
             deleted_files: Vec::new(),
             deleted_dirs: Vec::new(),
         };
