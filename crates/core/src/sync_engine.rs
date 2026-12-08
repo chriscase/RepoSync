@@ -4446,7 +4446,7 @@ impl SyncEngine {
                         return Err(self.record_history_block(
                             "git_submodule",
                             &format!(
-                                "Git commit {} adds or changes the submodule '{}' at commit {commit}. Submodules do not cross to SVN; nothing was written. Skip this commit to continue",
+                                "Git commit {} adds the submodule '{}' or moves its pointer, to commit {commit}. Submodules do not cross to SVN; nothing was written. Skipping this commit lets the pair continue",
                                 change.sha, item.path
                             ),
                             Some(&change.sha),
@@ -4605,9 +4605,12 @@ impl SyncEngine {
                     if current == Some(0o040000) {
                         folder_paths.insert(path.clone());
                     }
-                    // A submodule this commit removes never reached SVN: the
-                    // delete finds nothing there and is passed over.
-                    if previous == Some(0o160000) && current.is_none() {
+                    // A submodule this commit removes, or turns into a folder,
+                    // never reached SVN. Nothing is written for this path
+                    // itself; a folder's files are entries of their own.
+                    if previous == Some(0o160000)
+                        && (current.is_none() || current == Some(0o040000))
+                    {
                         continue;
                     }
                     // A submodule that was here before never reached SVN, so for

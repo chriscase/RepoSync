@@ -2021,3 +2021,154 @@ async fn a_skip_of_the_newest_git_commit_keeps_the_pair_running() {
         .expect("quiet at the end");
     assert_eq!(svn_youngest(&pair.svn_repo_root), before + 1);
 }
+
+/// Skip the oldest pending commits exactly as the service lists them for a person.
+fn skip_listed(pair: &QualifiedPair, held: &[&str]) {
+    use reposync_core::skip_commit::{build_skip_context, execute_exact_skip, SkipCommitRequest};
+    let tip = git_output(&pair.bare, &["rev-parse", "refs/heads/main"]);
+    let context = build_skip_context(pair.engine.db(), &pair.repo_id, &pair.bridge, Some(&tip))
+        .unwrap_or_else(|refusal| panic!("no skip context: {}", refusal.message()));
+    let listed: Vec<&str> = context
+        .pending_commits
+        .iter()
+        .map(|commit| commit.sha.as_str())
+        .collect();
+    assert_eq!(
+        &listed[..held.len().min(listed.len())],
+        held,
+        "the held commits are the first ones offered for a skip"
+    );
+    execute_exact_skip(
+        pair.engine.db(),
+        &pair.repo_id,
+        &pair.bridge,
+        &tip,
+        None,
+        &SkipCommitRequest {
+            pinned_cursor: context.pinned_cursor,
+            selected_commits: held.iter().map(|sha| sha.to_string()).collect(),
+            expected_remote_tip: tip.clone(),
+            expected_bridge_tip: None,
+            reason: "submodule does not cross".into(),
+        },
+    )
+    .unwrap_or_else(|refusal| panic!("skip refused: {}", refusal.message()));
+}
+
+/// Commit a submodule entry at `path` in the developer clone, push it, and return the commit.
+fn push_submodule(pair: &QualifiedPair, path: &str, pointed_at: &str) -> String {
+    git_cli(
+        &pair.developer,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{pointed_at},{path}"),
+        ],
+    );
+    git_cli(
+        &pair.developer,
+        &["commit", "--quiet", "-m", "submodule pointer"],
+    );
+    developer_push(pair);
+    get_head_sha(&pair.developer)
+}
+
+async fn assert_held_on_submodule(pair: &QualifiedPair, held: &str) {
+    let error = pair.engine.run_sync_cycle().await.unwrap_err();
+    assert!(
+        matches!(&error, SyncError::HistoryBlocked { reason, detail }
+            if reason == "git_submodule" && detail.contains(held)),
+        "unexpected error: {error:?}"
+    );
+}
+
+/// The pair's latest change came from SVN when the held commit arrives, and again
+/// between two skips. Each skip is accepted and the pair keeps running.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_skip_is_accepted_after_svn_revisions_and_a_second_time() {
+    let mut pair = pair("skip-after-svn").await;
+    pair.developer_commit("plain.txt", "one\n", "a plain file");
+    developer_push(&pair);
+    sync_to_svn(&pair, 1, "seed").await;
+    svn(&pair, &["update", "--quiet"]);
+    put(&pair, "from-svn.txt", b"first\n");
+    commit(&pair, "SVN work before the held commit");
+    sync_to_git(&pair, 1, "SVN before").await;
+
+    developer_pull(&pair);
+    let first = push_submodule(&pair, "module", &"3".repeat(40));
+    assert_held_on_submodule(&pair, &first).await;
+    skip_listed(&pair, &[&first]);
+    pair.engine
+        .run_sync_cycle()
+        .await
+        .expect("quiet after skip");
+
+    svn(&pair, &["update", "--quiet"]);
+    put(&pair, "from-svn.txt", b"second\n");
+    commit(&pair, "SVN work between the skips");
+    pair.engine
+        .run_sync_cycle()
+        .await
+        .expect("the SVN revision crosses");
+    pair.engine = reopen_pair(&pair);
+
+    developer_pull(&pair);
+    let second = push_submodule(&pair, "module", &"4".repeat(40));
+    assert_held_on_submodule(&pair, &second).await;
+    skip_listed(&pair, &[&second]);
+    pair.engine
+        .run_sync_cycle()
+        .await
+        .expect("quiet after the second skip");
+
+    std::fs::write(pair.developer.join("plain.txt"), "two\n").unwrap();
+    git_cli(&pair.developer, &["add", "plain.txt"]);
+    git_cli(&pair.developer, &["commit", "--quiet", "-m", "edit after"]);
+    developer_push(&pair);
+    let before = svn_youngest(&pair.svn_repo_root);
+    pair.engine
+        .run_sync_cycle()
+        .await
+        .expect("the Git commit crosses");
+    assert_eq!(svn_youngest(&pair.svn_repo_root), before + 1);
+    let tree = svn_content_at(&pair, before + 1);
+    assert_eq!(tree["plain.txt"], b"two\n");
+    assert_eq!(tree["from-svn.txt"], b"second\n");
+    assert!(!tree.contains_key("module"));
+    pair.engine = reopen_pair(&pair);
+    pair.engine
+        .run_sync_cycle()
+        .await
+        .expect("quiet at the end");
+    assert_eq!(svn_youngest(&pair.svn_repo_root), before + 1);
+}
+
+/// A skipped submodule later replaced by real files: the files reach SVN and the sides
+/// are equal again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_skipped_submodule_replaced_by_a_folder_brings_the_files_to_svn() {
+    let pair = pair("submodule-to-folder").await;
+    pair.developer_commit("plain.txt", "one\n", "a plain file");
+    developer_push(&pair);
+    sync_to_svn(&pair, 1, "seed").await;
+    let held = push_submodule(&pair, "vendor/mod", &"5".repeat(40));
+    assert_held_on_submodule(&pair, &held).await;
+    skip_listed(&pair, &[&held]);
+
+    git_cli(
+        &pair.developer,
+        &["rm", "--quiet", "--cached", "vendor/mod"],
+    );
+    std::fs::create_dir_all(pair.developer.join("vendor/mod/src")).unwrap();
+    std::fs::write(pair.developer.join("vendor/mod/readme.txt"), "vendored\n").unwrap();
+    std::fs::write(pair.developer.join("vendor/mod/src/lib.txt"), "code\n").unwrap();
+    developer_commit_all(&pair, "vendor the code in");
+    developer_push(&pair);
+    sync_to_svn(&pair, 1, "submodule replaced by a folder").await;
+    let tree = svn_content_at(&pair, svn_youngest(&pair.svn_repo_root));
+    assert_eq!(tree["vendor/mod/readme.txt"], b"vendored\n");
+    assert_eq!(tree["vendor/mod/src/lib.txt"], b"code\n");
+    assert_quiet(&pair, "submodule replaced by a folder").await;
+}
