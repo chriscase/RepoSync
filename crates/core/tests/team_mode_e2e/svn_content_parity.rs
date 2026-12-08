@@ -1687,3 +1687,147 @@ async fn an_executable_git_file_svn_already_holds_needs_no_revision() {
     assert_sides_equal(&pair, "files SVN already holds");
     assert_quiet(&pair, "files SVN already holds").await;
 }
+
+/// A revision Git would not hold exactly is refused, and the checkout is put back as it
+/// was even when the revision swaps a folder with a file or a link.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_revision_that_swaps_a_folder_leaves_the_checkout_as_it_was() {
+    for swap in [
+        "folder to file",
+        "folder to link",
+        "file to folder",
+        "link to folder",
+    ] {
+        let pair = pair(&format!("refused-{}", swap.replace(' ', "-"))).await;
+        put(&pair, ".gitattributes", b"*.txt text eol=lf\n");
+        put(&pair, "folder/leaf.bin", b"leaf\n");
+        put(&pair, "folder/deep/more.bin", b"more\n");
+        put(&pair, "file", b"a file\n");
+        link_at(&pair.wc, "link", "file");
+        commit(&pair, "seed");
+        sync_to_git(&pair, 1, "seed").await;
+
+        match swap {
+            "folder to file" => {
+                svn(&pair, &["rm", "--quiet", "folder"]);
+                put(&pair, "folder", b"now a file\n");
+            }
+            "folder to link" => {
+                svn(&pair, &["rm", "--quiet", "folder"]);
+                link_at(&pair.wc, "folder", "file");
+            }
+            "file to folder" => {
+                svn(&pair, &["rm", "--quiet", "file"]);
+                put(&pair, "file/inside.bin", b"inside\n");
+            }
+            _ => {
+                svn(&pair, &["rm", "--quiet", "link"]);
+                put(&pair, "link/inside.bin", b"inside\n");
+            }
+        }
+        // Git's line-ending rule stores other bytes than SVN holds for this file.
+        put(&pair, "windows.txt", b"one\r\ntwo\r\n");
+        let revision = commit(&pair, swap);
+        let tip = git_output(&pair.bare, &["rev-parse", "refs/heads/main"]);
+        let head = get_head_sha(&pair.bridge);
+        for attempt in ["first", "second"] {
+            let error = pair.engine.run_sync_cycle().await.unwrap_err();
+            assert!(
+                matches!(&error, SyncError::GitError(reposync_core::errors::GitError::ApplyFailed(detail))
+                    if detail.contains(&format!("r{revision}")) && detail.contains("windows.txt")),
+                "{swap}, {attempt} cycle: unexpected error: {error:?}"
+            );
+            assert_eq!(
+                git_output(&pair.bare, &["rev-parse", "refs/heads/main"]),
+                tip,
+                "{swap}, {attempt} cycle: nothing is pushed"
+            );
+            assert_eq!(get_head_sha(&pair.bridge), head, "{swap}, {attempt} cycle");
+            assert_eq!(
+                git_output(&pair.bridge, &["status", "--porcelain"]),
+                "",
+                "{swap}, {attempt} cycle: the checkout is as it was"
+            );
+        }
+        assert_eq!(
+            std::fs::read(pair.bridge.join("folder/deep/more.bin")).unwrap(),
+            b"more\n",
+            "{swap}"
+        );
+        assert_eq!(
+            std::fs::read_link(pair.bridge.join("link")).unwrap(),
+            Path::new("file"),
+            "{swap}"
+        );
+        assert!(
+            std::fs::symlink_metadata(pair.bridge.join("file"))
+                .unwrap()
+                .is_file(),
+            "{swap}"
+        );
+    }
+}
+
+/// Link targets SVN cannot store are held by name before anything is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn git_links_with_targets_svn_cannot_store_are_held() {
+    use std::os::unix::ffi::OsStrExt;
+    let long = "x".repeat(3000);
+    let targets: [&[u8]; 2] = [b"caf\xe9", long.as_bytes()];
+    for target in targets {
+        let pair = pair("link-unstorable-target").await;
+        std::os::unix::fs::symlink(
+            std::ffi::OsStr::from_bytes(target),
+            pair.developer.join("odd"),
+        )
+        .unwrap();
+        developer_commit_all(&pair, "a link SVN cannot store");
+        let sha = get_head_sha(&pair.developer);
+        developer_push(&pair);
+        let before = svn_youngest(&pair.svn_repo_root);
+        let error = pair
+            .engine
+            .run_sync_cycle()
+            .await
+            .expect_err("SVN cannot store this target");
+        let text = error.to_string();
+        assert!(
+            text.contains("'odd'") && text.contains(&sha) && text.contains("cannot store"),
+            "the hold names the path and the commit: {text}"
+        );
+        assert_eq!(svn_youngest(&pair.svn_repo_root), before);
+    }
+}
+
+/// Git deletes a file where SVN holds a folder Git never received: held, SVN untouched.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_git_delete_where_svn_holds_a_folder_is_held() {
+    let pair = pair("delete-over-folder").await;
+    pair.developer_commit("a", "a file\n", "add a file");
+    pair.developer_commit("other.txt", "one\n", "add another");
+    developer_push(&pair);
+    sync_to_svn(&pair, 2, "seed").await;
+    svn(&pair, &["update", "--quiet"]);
+    svn(&pair, &["rm", "--quiet", "a"]);
+    put(&pair, "a/svn-only.txt", b"SVN only\n");
+    let revision = commit(&pair, "a folder Git never receives");
+    mark_svn_revision_handled(&pair, revision);
+
+    git_cli(&pair.developer, &["rm", "--quiet", "a"]);
+    std::fs::write(pair.developer.join("other.txt"), "two\n").unwrap();
+    developer_commit_all(&pair, "delete the file and edit another");
+    let sha = get_head_sha(&pair.developer);
+    developer_push(&pair);
+    let error = pair
+        .engine
+        .run_sync_cycle()
+        .await
+        .expect_err("SVN holds a folder where Git deletes a file");
+    let text = error.to_string();
+    assert!(
+        text.contains("'a'") && text.contains(&sha) && text.contains("folder"),
+        "the hold names the path and the commit: {text}"
+    );
+    assert_eq!(svn_youngest(&pair.svn_repo_root), revision);
+    assert_eq!(svn_content_at(&pair, revision)["other.txt"], b"one\n");
+}

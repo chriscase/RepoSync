@@ -92,14 +92,17 @@ the path and the SVN revision or Git commit.
 - **"is a submodule or another entry that is not a file or a link"**: a Git
   commit adds, changes or removes a submodule. Only files and links cross to
   SVN. Revert that part of the commit in Git, or skip the commit.
-- **"has an empty target or one holding a NUL byte or a line break"**: a Git
-  link whose target SVN cannot store. Change the link in Git, or skip the
-  commit.
+- **"has a target SVN cannot store"**: a Git link whose target is empty,
+  longer than 1024 bytes, not UTF-8, or holds a NUL byte or a line break.
+  Change the link in Git, or skip the commit.
 - **"svn_folder_holds_other_content"**: a Git commit replaces a folder with a
   file or a link, and SVN still holds a file in that folder that the commit
   does not remove (for example one outside the pair's path rules). RepoSync
   does not delete SVN content Git does not have. Move or delete the named file
-  in SVN, then let the next cycle retry. Nothing was written to SVN.
+  in SVN, then let the next cycle retry. Nothing was written to SVN. The same
+  reason is given when a Git commit deletes a file and SVN holds a folder at
+  that path. Empty folders and properties set on the folder itself do not
+  count as content: they go with the folder when it is replaced.
 - **"this Git checkout cannot hold links (core.symlinks is false)"**: an SVN
   revision adds a link and the service's Git checkout is on a file system or
   configuration without links. Nothing was pushed.

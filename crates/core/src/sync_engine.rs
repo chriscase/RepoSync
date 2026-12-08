@@ -390,6 +390,29 @@ fn remaining_until(deadline: Instant) -> Duration {
     deadline.saturating_duration_since(Instant::now())
 }
 
+/// Put the bridge checkout back on `sha`.
+///
+/// Git's own reset is used because it replaces a folder by a file or a link, and
+/// the reverse, where the library's checkout stops half way and leaves the tree
+/// changed.
+/// The longest link target carried to SVN. A longer one cannot be created in a
+/// working copy on every platform.
+const MAX_LINK_TARGET_BYTES: usize = 1024;
+
+fn restore_bridge_checkout(repo_path: &Path, sha: &str) -> Result<(), String> {
+    let output = sync_git_command_output(
+        repo_path,
+        &["reset", "--hard", "--quiet", sha],
+        Duration::from_secs(120),
+        None,
+    )
+    .ok_or_else(|| "git reset could not be run".to_string())?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    Ok(())
+}
+
 fn sync_git_command_output(
     repo_path: &Path,
     args: &[&str],
@@ -892,8 +915,8 @@ impl SyncEngine {
     fn undo_svn_content_write(&self, head_before: &str, created: &svn_content::WrittenPaths) {
         created.remove_created();
         let git = self.git_client.lock().unwrap_or_else(|p| p.into_inner());
-        if let Err(error) = git.reset_hard(head_before) {
-            warn!(%error, "could not restore the Git checkout after a failed SVN revision");
+        if let Err(error) = restore_bridge_checkout(git.repo_path(), head_before) {
+            tracing::error!(%error, "could not restore the Git checkout after a failed SVN revision");
             return;
         }
         // The LFS step may have created the root attributes file. A reset leaves a
@@ -3513,8 +3536,11 @@ impl SyncEngine {
                             engine_attributes,
                         ) {
                             created.remove_created();
-                            if let Err(error) = git.reset_hard(&head_before) {
-                                warn!(%error, "could not remove the unverified local commit");
+                            if let Err(error) = restore_bridge_checkout(&repo_path, &head_before) {
+                                tracing::error!(%error, "could not remove the unverified local commit");
+                                return Err(SvnContentCommitError::Mismatch(format!(
+                                    "{reason}; the Git checkout could not be restored either: {error}"
+                                )));
                             }
                             return Err(SvnContentCommitError::Mismatch(reason));
                         }
@@ -4529,6 +4555,9 @@ impl SyncEngine {
             let mut executable_by_path: Vec<(String, bool, bool)> = Vec::new();
             let mut link_paths: std::collections::BTreeSet<String> =
                 std::collections::BTreeSet::new();
+            // Paths Git holds as a folder after this commit.
+            let mut folder_paths: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
             {
                 let git = self.git_client.lock().unwrap_or_else(|p| p.into_inner());
                 for (_, path, content) in &file_contents {
@@ -4537,6 +4566,9 @@ impl SyncEngine {
                         .map_err(SyncError::GitError)?;
                     // A folder on one side is the other half of a swap between
                     // a file and a folder: this path itself is added or deleted.
+                    if current == Some(0o040000) {
+                        folder_paths.insert(path.clone());
+                    }
                     let previous = previous.filter(|mode| *mode != 0o040000);
                     let current = current.filter(|mode| *mode != 0o040000);
                     if (previous.is_none() && current.is_none())
@@ -4549,15 +4581,33 @@ impl SyncEngine {
                             &format!("'{path}' is a submodule or another entry that is not a file or a link in this Git commit; only files and links cross to SVN"),
                             Some(&change.sha), None, None, None));
                     }
-                    if current == Some(0o120000) {
+                    // A conflict decision replaces the content of this path with
+                    // decided text. That text is a file, not a link target.
+                    let decided = current == Some(0o120000)
+                        && content.as_ref().is_some_and(|decided| {
+                            git.get_file_content_at_commit(&change.sha, path)
+                                .ok()
+                                .flatten()
+                                .is_none_or(|blob| blob != *decided)
+                        });
+                    if current == Some(0o120000) && !decided {
                         if let Some(target) = content {
-                            if target.is_empty() || target.contains(&0) || target.contains(&b'\n') {
+                            if target.is_empty()
+                                || target.len() > MAX_LINK_TARGET_BYTES
+                                || std::str::from_utf8(target).is_err()
+                                || target.contains(&0)
+                                || target.contains(&b'\n')
+                            {
                                 return Err(self.record_history_block("unsupported_git_semantics",
-                                    &format!("the link '{path}' in Git commit {} has an empty target or one holding a NUL byte or a line break; SVN cannot store it", change.sha),
+                                    &format!("the link '{path}' in Git commit {} has a target SVN cannot store: it is empty, longer than {MAX_LINK_TARGET_BYTES} bytes, not UTF-8, or holds a NUL byte or a line break", change.sha),
                                     Some(&change.sha), None, None, None));
                             }
                             link_paths.insert(path.clone());
                         }
+                        continue;
+                    }
+                    if decided {
+                        executable_by_path.push((path.clone(), false, true));
                         continue;
                     }
                     // Only a commit that adds the file or changes its bit decides
@@ -4690,6 +4740,19 @@ impl SyncEngine {
                 }
                 match confined.node_kind(file_path).map_err(wc_io)? {
                     Some(NodeKind::File | NodeKind::Link) => deleted_files.push(file_path.as_str()),
+                    Some(NodeKind::Directory) if !folder_paths.contains(file_path) => {
+                        return Err(self.record_history_block(
+                            "svn_folder_holds_other_content",
+                            &format!(
+                                "Git commit {} deletes the file '{file_path}', and SVN holds a folder at that path; nothing was written to SVN",
+                                change.sha
+                            ),
+                            Some(&change.sha),
+                            None,
+                            None,
+                            None,
+                        ));
+                    }
                     // SVN already holds a folder here, as Git now does.
                     Some(NodeKind::Directory) | None => {
                         debug!(
