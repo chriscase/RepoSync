@@ -7,6 +7,14 @@
 use std::io::{self, Write};
 use std::path::Path;
 
+/// What a working-copy path holds, read without following a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeKind {
+    File,
+    Link,
+    Directory,
+}
+
 #[cfg(unix)]
 pub struct ConfinedWorkingCopy {
     root: std::os::fd::OwnedFd,
@@ -112,6 +120,117 @@ impl ConfinedWorkingCopy {
             Err(rustix::io::Errno::NOENT) => Ok(false),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// What the exact path holds, without following a link at the path or in
+    /// any parent. `None` when nothing is there. Devices, sockets and files
+    /// with more than one name are refused.
+    pub fn node_kind(&self, path: &str) -> io::Result<Option<NodeKind>> {
+        let Some((parent, name)) = self.parent(path, false)? else {
+            return Ok(None);
+        };
+        match rustix::fs::statat(
+            &parent,
+            name.as_str(),
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Ok(stat) => match rustix::fs::FileType::from_raw_mode(stat.st_mode) {
+                rustix::fs::FileType::RegularFile if stat.st_nlink == 1 => Ok(Some(NodeKind::File)),
+                rustix::fs::FileType::Symlink => Ok(Some(NodeKind::Link)),
+                rustix::fs::FileType::Directory => Ok(Some(NodeKind::Directory)),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unsupported SVN destination node: {path:?}"),
+                )),
+            },
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The first path below the directory `path` that is not itself a
+    /// directory, read without following links. `.svn` is not content.
+    pub fn first_entry_below(&self, path: &str) -> io::Result<Option<String>> {
+        let Some((parent, name)) = self.parent(path, false)? else {
+            return Ok(None);
+        };
+        let dir = rustix::fs::openat(
+            &parent,
+            name.as_str(),
+            Self::directory_flags(),
+            rustix::fs::Mode::empty(),
+        )?;
+        Self::first_entry_in(dir, path)
+    }
+
+    fn first_entry_in(dir: std::os::fd::OwnedFd, prefix: &str) -> io::Result<Option<String>> {
+        let mut names = Vec::new();
+        for entry in rustix::fs::Dir::read_from(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name != "." && name != ".." && name != ".svn" {
+                names.push(name);
+            }
+        }
+        names.sort();
+        for name in names {
+            let child = format!("{prefix}/{name}");
+            let stat =
+                rustix::fs::statat(&dir, name.as_str(), rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?;
+            if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Directory
+            {
+                return Ok(Some(child));
+            }
+            let next = rustix::fs::openat(
+                &dir,
+                name.as_str(),
+                Self::directory_flags(),
+                rustix::fs::Mode::empty(),
+            )?;
+            if let Some(found) = Self::first_entry_in(next, &child)? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Put a link holding exactly `target` at `path`. The target is data: it
+    /// is never resolved. Only nothing or another link may be at `path`, and
+    /// no parent may be a link.
+    pub fn write_link(&self, path: &str, target: &[u8]) -> io::Result<()> {
+        if target.is_empty() || target.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a link target cannot be empty or hold a NUL byte",
+            ));
+        }
+        let (parent, name) = self
+            .parent(path, true)?
+            .ok_or_else(|| io::Error::other("missing confined parent"))?;
+        match rustix::fs::statat(
+            &parent,
+            name.as_str(),
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Ok(st)
+                if rustix::fs::FileType::from_raw_mode(st.st_mode)
+                    == rustix::fs::FileType::Symlink => {}
+            Err(rustix::io::Errno::NOENT) => {}
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unsupported SVN destination node for a link: {path:?}"),
+                ))
+            }
+            Err(e) => return Err(e.into()),
+        }
+        let temp = format!(".reposync-write-{}", uuid::Uuid::new_v4());
+        rustix::fs::symlinkat(target, &parent, temp.as_str())?;
+        let result = rustix::fs::renameat(&parent, temp.as_str(), &parent, name.as_str());
+        if result.is_err() {
+            let _ = rustix::fs::unlinkat(&parent, temp.as_str(), rustix::fs::AtFlags::empty());
+        }
+        Ok(result?)
     }
 
     pub fn preflight<'a>(&self, paths: impl IntoIterator<Item = &'a str>) -> io::Result<()> {
@@ -292,6 +411,15 @@ impl ConfinedWorkingCopy {
     pub fn preflight<'a>(&self, _: impl IntoIterator<Item = &'a str>) -> io::Result<()> {
         Self::unsupported()
     }
+    pub fn node_kind(&self, _: &str) -> io::Result<Option<NodeKind>> {
+        Self::unsupported()
+    }
+    pub fn first_entry_below(&self, _: &str) -> io::Result<Option<String>> {
+        Self::unsupported()
+    }
+    pub fn write_link(&self, _: &str, _: &[u8]) -> io::Result<()> {
+        Self::unsupported()
+    }
     pub fn inspect_directory(&self, _: &str) -> io::Result<()> {
         Self::unsupported()
     }
@@ -372,5 +500,54 @@ mod tests {
         );
         wc.remove_file("nested/雪@-name").unwrap();
         assert!(!root.path().join("nested/雪@-name").exists());
+    }
+
+    /// A link is written as data and never resolved, and nothing is written
+    /// through a link in a parent.
+    #[test]
+    fn a_link_is_written_without_resolving_its_target() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("canary"), b"unchanged").unwrap();
+        let wc = ConfinedWorkingCopy::open(root.path()).unwrap();
+        let absolute = outside.path().join("canary");
+        let absolute = absolute.to_str().unwrap();
+        wc.write_link("dir/abs", absolute.as_bytes()).unwrap();
+        wc.write_link("dir/dangling", b"../no such file").unwrap();
+        assert_eq!(wc.node_kind("dir/abs").unwrap(), Some(NodeKind::Link));
+        assert_eq!(
+            std::fs::read_link(root.path().join("dir/abs")).unwrap(),
+            Path::new(absolute)
+        );
+        // Retargeting replaces the link itself.
+        wc.write_link("dir/abs", b"elsewhere").unwrap();
+        assert_eq!(
+            std::fs::read_link(root.path().join("dir/abs")).unwrap(),
+            Path::new("elsewhere")
+        );
+        assert_eq!(
+            std::fs::read(outside.path().join("canary")).unwrap(),
+            b"unchanged"
+        );
+        // A file or a directory is not silently replaced by a link.
+        wc.write_file("plain", b"x").unwrap();
+        assert!(wc.write_link("plain", b"t").is_err());
+        assert!(wc.write_link("dir", b"t").is_err());
+        assert!(wc.write_link("empty", b"").is_err());
+        assert!(wc.write_link("nul", b"a\0b").is_err());
+        // Nothing passes through a link, to write or to look.
+        std::os::unix::fs::symlink(outside.path(), root.path().join("escape")).unwrap();
+        assert!(wc.write_link("escape/planted", b"t").is_err());
+        assert!(wc.node_kind("escape/canary").is_err());
+        assert!(!outside.path().join("planted").exists());
+        assert_eq!(wc.node_kind("escape").unwrap(), Some(NodeKind::Link));
+        assert_eq!(wc.node_kind("dir").unwrap(), Some(NodeKind::Directory));
+        assert_eq!(wc.node_kind("absent/below").unwrap(), None);
+        assert_eq!(
+            wc.first_entry_below("dir").unwrap().as_deref(),
+            Some("dir/abs")
+        );
+        std::fs::create_dir_all(root.path().join("hollow/inner/.svn")).unwrap();
+        assert_eq!(wc.first_entry_below("hollow").unwrap(), None);
     }
 }

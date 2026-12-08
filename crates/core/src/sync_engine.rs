@@ -798,7 +798,9 @@ impl SyncEngine {
 
             for rel_path in &changed_files {
                 let full_path = repo_path.join(rel_path);
-                if let Ok(meta) = std::fs::metadata(&full_path) {
+                // Never through a link: a link is not content, however large
+                // the file it points at.
+                if let Ok(meta) = std::fs::symlink_metadata(&full_path) {
                     if meta.is_file() && meta.len() > self.lfs_threshold_bytes {
                         let pattern = crate::lfs::pattern_for_path(rel_path);
                         if let Err(e) = crate::lfs::ensure_lfs_tracked(repo_path, &pattern) {
@@ -2293,7 +2295,9 @@ impl SyncEngine {
         let snapshot = tempfile::tempdir()
             .map_err(|error| SyncError::SvnError(crate::errors::SvnError::IoError(error)))?;
         let target = snapshot.path().join("target");
-        svn.export("", before.latest_rev, &target)
+        // Every read of this export below is by exact path, never through a link.
+        svn.carrying_links()
+            .export("", before.latest_rev, &target)
             .await
             .map_err(SyncError::SvnError)?;
         let mut paths = serde_json::Map::new();
@@ -2317,13 +2321,16 @@ impl SyncEngine {
             // component before any read or absence decision so the verifier
             // cannot follow an exported link outside the pinned snapshot.
             let mut checked = target.clone();
-            for component in relative.components() {
+            let depth = relative.components().count();
+            for (position, component) in relative.components().enumerate() {
                 checked.push(component.as_os_str());
                 match std::fs::symlink_metadata(&checked) {
-                    Ok(meta) if meta.file_type().is_symlink() => {
+                    // The path itself may be a link, which is compared as a
+                    // link below. Nothing is read through a link in a parent.
+                    Ok(meta) if meta.file_type().is_symlink() && position + 1 < depth => {
                         return Err(self.record_history_block(
                             "unverified_no_target",
-                            "pinned SVN target contains unsupported symlink semantics",
+                            "pinned SVN target reaches the path through a link",
                             Some(sha),
                             None,
                             None,
@@ -2344,8 +2351,18 @@ impl SyncEngine {
                     }
                 }
             }
+            let git_mode = {
+                let git = self.git_client.lock().unwrap_or_else(|p| p.into_inner());
+                git.changed_entry_modes(sha, path)
+                    .map_err(SyncError::GitError)?
+                    .1
+            };
             if action == "D" {
-                if std::fs::symlink_metadata(&actual).is_ok() {
+                // A file Git replaced with a folder is gone as a file when SVN
+                // holds a folder there too.
+                let folder_on_both = git_mode == Some(0o040000)
+                    && std::fs::symlink_metadata(&actual).is_ok_and(|meta| meta.is_dir());
+                if std::fs::symlink_metadata(&actual).is_ok() && !folder_on_both {
                     return Err(self.record_history_block(
                         "unverified_no_target",
                         "deleted Git path still exists at pinned SVN target",
@@ -2367,7 +2384,7 @@ impl SyncEngine {
                         None,
                     ));
                 };
-                if !std::fs::symlink_metadata(&actual)
+                let actual_type = std::fs::symlink_metadata(&actual)
                     .map_err(|_| {
                         self.record_history_block(
                             "unverified_no_target",
@@ -2378,9 +2395,56 @@ impl SyncEngine {
                             None,
                         )
                     })?
-                    .file_type()
-                    .is_file()
-                {
+                    .file_type();
+                if git_mode == Some(0o120000) {
+                    // A Git link is matched by an SVN link with the same
+                    // target and no property but `svn:special`.
+                    #[cfg(unix)]
+                    let same_target = actual_type.is_symlink()
+                        && std::fs::read_link(&actual).is_ok_and(|target| {
+                            use std::os::unix::ffi::OsStrExt;
+                            target.as_os_str().as_bytes() == expected.as_slice()
+                        });
+                    #[cfg(not(unix))]
+                    let same_target = false;
+                    if !same_target {
+                        return Err(self.record_history_block(
+                            "unverified_no_target",
+                            "pinned SVN target is not a link with the Git link's target",
+                            Some(sha),
+                            None,
+                            None,
+                            None,
+                        ));
+                    }
+                    let props = svn
+                        .file_properties_at_rev(path, before.latest_rev)
+                        .await
+                        .map_err(SyncError::SvnError)?;
+                    if !svn_property_names(&props).is_some_and(|names| {
+                        names.iter().any(|name| name == "svn:special")
+                            && !names.iter().any(|name| name == "svn:executable")
+                    }) {
+                        return Err(self.record_history_block(
+                            "unverified_no_target",
+                            "pinned SVN link has properties outside the link projection",
+                            Some(sha),
+                            None,
+                            None,
+                            None,
+                        ));
+                    }
+                    paths.insert(
+                        path.clone(),
+                        serde_json::json!({
+                            "sha256": hex::encode(Sha256::digest(expected)),
+                            "git_mode": 40960,
+                            "svn_special": true,
+                        }),
+                    );
+                    continue;
+                }
+                if !actual_type.is_file() {
                     return Err(self.record_history_block(
                         "unverified_no_target",
                         "pinned SVN target is not a regular file",
@@ -2415,14 +2479,9 @@ impl SyncEngine {
                     .await
                     .map_err(SyncError::SvnError)?;
                 // The Git entry is a regular file with or without the executable
-                // bit. SVN must say the same: `svn:executable` and nothing else
-                // for an executable file, no property at all otherwise.
-                let git_mode = {
-                    let git = self.git_client.lock().unwrap_or_else(|p| p.into_inner());
-                    git.changed_entry_modes(sha, path)
-                        .map_err(SyncError::GitError)?
-                        .1
-                };
+                // bit. SVN must say the same: not a link, and `svn:executable`
+                // exactly where Git has the bit. Other properties do not change
+                // what the file is for Git; the exported bytes were compared above.
                 let git_executable = match git_mode {
                     // No entry in this commit: the content is a conflict decision
                     // written in place of a Git delete. It is a plain file.
@@ -2439,11 +2498,18 @@ impl SyncEngine {
                         ));
                     }
                 };
-                let property_count =
-                    props.matches("<property ").count() + props.matches("<property>").count();
-                let only_executable =
-                    property_count == 1 && props.contains("name=\"svn:executable\"");
-                if property_count != 0 && !(git_executable && only_executable) {
+                let Some(property_names) = svn_property_names(&props) else {
+                    return Err(self.record_history_block(
+                        "unverified_no_target",
+                        "pinned SVN target properties could not be read",
+                        Some(sha),
+                        None,
+                        None,
+                        None,
+                    ));
+                };
+                let only_executable = property_names.iter().any(|name| name == "svn:executable");
+                if property_names.iter().any(|name| name == "svn:special") {
                     return Err(self.record_history_block(
                         "unverified_no_target",
                         "pinned SVN target has file properties outside the regular-file projection",
@@ -4141,7 +4207,9 @@ impl SyncEngine {
         let snapshot = tempfile::tempdir()
             .map_err(|e| SyncError::SvnError(crate::errors::SvnError::IoError(e)))?;
         let exported = snapshot.path().join("pre-write");
-        svn.export("", info.latest_rev, &exported)
+        // Hashed below without following a link.
+        svn.carrying_links()
+            .export("", info.latest_rev, &exported)
             .await
             .map_err(SyncError::SvnError)?;
         let pre_write_tree = hash_regular_file_tree(&exported)
@@ -4354,9 +4422,18 @@ impl SyncEngine {
                     item.content = Some(read.map_err(SyncError::GitError)?.ok_or_else(|| {
                         SyncError::GitError(crate::errors::GitError::RefNotFound(item.path.clone()))
                     })?);
-                    if item.content.as_deref().is_some_and(|bytes| {
-                        bytes.starts_with(b"version https://git-lfs.github.com/spec/v1")
-                    }) {
+                    // A link's blob is its target, not file content: it is never
+                    // an LFS pointer and no attribute filters it.
+                    let is_link = git
+                        .changed_entry_modes(&change.sha, &item.path)
+                        .map_err(SyncError::GitError)?
+                        .1
+                        == Some(0o120000);
+                    if !is_link
+                        && item.content.as_deref().is_some_and(|bytes| {
+                            bytes.starts_with(b"version https://git-lfs.github.com/spec/v1")
+                        })
+                    {
                         // Checkout may intentionally skip smudging. The SVN
                         // writer below consumes committed blobs, not hydrated
                         // worktree bytes, so it must never publish an LFS
@@ -4444,26 +4521,44 @@ impl SyncEngine {
                 ));
             }
 
-            // The bridge maps regular files: their bytes and the executable
-            // bit, which is `svn:executable` in SVN. A link, a submodule or a
-            // change of type cannot be acknowledged by an empty SVN status or
-            // by a no-target receipt.
+            // The bridge maps regular files (their bytes and the executable
+            // bit, which is `svn:executable` in SVN) and links, which are
+            // `svn:special` in SVN. A link's target is data and is never
+            // resolved. A submodule cannot be acknowledged by an empty SVN
+            // status or by a no-target receipt.
             let mut executable_by_path: Vec<(String, bool, bool)> = Vec::new();
+            let mut link_paths: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
             {
                 let git = self.git_client.lock().unwrap_or_else(|p| p.into_inner());
-                for (_, path, _) in &file_contents {
+                for (_, path, content) in &file_contents {
                     let (previous, current) = git
                         .changed_entry_modes(&change.sha, path)
                         .map_err(SyncError::GitError)?;
+                    // A folder on one side is the other half of a swap between
+                    // a file and a folder: this path itself is added or deleted.
+                    let previous = previous.filter(|mode| *mode != 0o040000);
+                    let current = current.filter(|mode| *mode != 0o040000);
                     if (previous.is_none() && current.is_none())
                         || previous
                             .into_iter()
                             .chain(current)
-                            .any(|mode| mode != 0o100644 && mode != 0o100755)
+                            .any(|mode| mode != 0o100644 && mode != 0o100755 && mode != 0o120000)
                     {
                         return Err(self.record_history_block("unsupported_git_semantics",
-                            &format!("'{path}' is a link, a submodule or changes type in this Git commit; only regular files cross to SVN"),
+                            &format!("'{path}' is a submodule or another entry that is not a file or a link in this Git commit; only files and links cross to SVN"),
                             Some(&change.sha), None, None, None));
+                    }
+                    if current == Some(0o120000) {
+                        if let Some(target) = content {
+                            if target.is_empty() || target.contains(&0) || target.contains(&b'\n') {
+                                return Err(self.record_history_block("unsupported_git_semantics",
+                                    &format!("the link '{path}' in Git commit {} has an empty target or one holding a NUL byte or a line break; SVN cannot store it", change.sha),
+                                    Some(&change.sha), None, None, None));
+                            }
+                            link_paths.insert(path.clone());
+                        }
+                        continue;
                     }
                     // Only a commit that adds the file or changes its bit decides
                     // `svn:executable`. An edit that leaves the mode alone leaves
@@ -4477,6 +4572,17 @@ impl SyncEngine {
                         ));
                     }
                 }
+            }
+            #[cfg(not(unix))]
+            if !link_paths.is_empty() {
+                return Err(self.record_history_block(
+                    "unsupported_git_semantics",
+                    "a link cannot be carried to SVN on this platform",
+                    Some(&change.sha),
+                    None,
+                    None,
+                    None,
+                ));
             }
 
             if file_contents.is_empty() {
@@ -4549,11 +4655,13 @@ impl SyncEngine {
                 }
             }
 
+            // Links are carried: the working copy and every export below are
+            // read without following one.
             let svn_write_client = self
                 .svn_client
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .clone();
+                .carrying_links();
             svn_write_client
                 .require_supported_working_copy(svn_wc_dir.path())
                 .await
@@ -4564,73 +4672,125 @@ impl SyncEngine {
             //    exist in the SVN working copy, treat it as an add so that
             //    `svn add` is called.  This handles the case where the SVN
             //    repo has fewer files than Git (e.g. freshly created repo).
+            use crate::svn::working_copy::NodeKind;
             let mut added_files = Vec::new();
             let mut deleted_files = Vec::new();
+            let svn = svn_write_client.clone();
+            let wc_io =
+                |e: std::io::Error| SyncError::GitError(crate::errors::GitError::IoError(e));
 
             let confined = crate::svn::working_copy::ConfinedWorkingCopy::open(svn_wc_dir.path())
-                .map_err(|e| SyncError::GitError(crate::errors::GitError::IoError(e)))?;
-            confined
-                .preflight(file_contents.iter().map(|(_, path, _)| path.as_str()))
-                .map_err(|e| SyncError::GitError(crate::errors::GitError::IoError(e)))?;
+                .map_err(wc_io)?;
+            // 3a. Deletions first. A path that changes between a file and a
+            // folder in one commit is free before what replaces it is written.
+            // Nothing is looked up or removed through a link.
+            for (action, file_path, _) in &file_contents {
+                if action != "D" {
+                    continue;
+                }
+                match confined.node_kind(file_path).map_err(wc_io)? {
+                    Some(NodeKind::File | NodeKind::Link) => deleted_files.push(file_path.as_str()),
+                    // SVN already holds a folder here, as Git now does.
+                    Some(NodeKind::Directory) | None => {
+                        debug!(
+                            file_path = %file_path,
+                            "skipping delete: no file at this path in the SVN working copy"
+                        );
+                    }
+                }
+            }
+            if !deleted_files.is_empty() {
+                debug!(sha = %change.sha, count = deleted_files.len(), "staging deletions");
+                svn.rm(svn_wc_dir.path(), &deleted_files)
+                    .await
+                    .map_err(SyncError::SvnError)?;
+            }
+            // 3b. Look at every path to be written before the first is changed.
+            struct PlannedWrite<'a> {
+                action: &'a str,
+                path: &'a str,
+                content: &'a [u8],
+                is_link: bool,
+                existing: Option<NodeKind>,
+            }
+            let mut writes: Vec<PlannedWrite<'_>> = Vec::new();
             for (action, file_path, content) in &file_contents {
-                let dst = svn_wc_dir.path().join(file_path);
-                let existed = confined
-                    .inspect_file(file_path)
-                    .map_err(|e| SyncError::GitError(crate::errors::GitError::IoError(e)))?;
+                let (false, Some(content)) = (action == "D", content) else {
+                    continue;
+                };
+                let existing = confined.node_kind(file_path).map_err(wc_io)?;
                 debug!(
                     sha = %change.sha,
                     action = %action,
                     file_path = %file_path,
-                    dst = %dst.display(),
-                    dst_exists = existed,
+                    existing = ?existing,
                     "processing file change"
                 );
-                match action.as_str() {
-                    "D" => {
-                        if existed {
-                            deleted_files.push(file_path.as_str());
-                        } else {
-                            debug!(
-                                file_path = %file_path,
-                                "skipping delete: file does not exist in SVN working copy"
-                            );
+                writes.push(PlannedWrite {
+                    action: action.as_str(),
+                    path: file_path.as_str(),
+                    content: content.as_slice(),
+                    is_link: link_paths.contains(file_path),
+                    existing,
+                });
+            }
+            // 3c. Where SVN holds another type of node at a path, remove it so
+            // that the path is replaced in the same revision. A folder is only
+            // removed when this commit emptied it: SVN content Git does not
+            // have is never deleted on Git's behalf.
+            let mut replaced: Vec<&str> = Vec::new();
+            for write in &writes {
+                let (file_path, is_link) = (write.path, write.is_link);
+                match write.existing {
+                    Some(NodeKind::Directory) => {
+                        if let Some(other) = confined.first_entry_below(file_path).map_err(wc_io)? {
+                            return Err(self.record_history_block(
+                                "svn_folder_holds_other_content",
+                                &format!(
+                                    "Git commit {} replaces the folder '{file_path}' with a {}, and SVN still holds '{other}' in that folder, which the commit does not remove; nothing was written to SVN",
+                                    change.sha,
+                                    if is_link { "link" } else { "file" },
+                                ),
+                                Some(&change.sha),
+                                None,
+                                None,
+                                None,
+                            ));
                         }
+                        replaced.push(file_path);
                     }
-                    "A" => {
-                        if let Some(content) = content {
-                            confined.write_file(file_path, content).map_err(|e| {
-                                SyncError::GitError(crate::errors::GitError::IoError(e))
-                            })?;
-                            added_files.push(file_path.as_str());
-                        }
-                    }
-                    _ => {
-                        // Modified: overwrite content.
-                        if let Some(content) = content {
-                            let file_is_new = !existed;
-                            confined.write_file(file_path, content).map_err(|e| {
-                                SyncError::GitError(crate::errors::GitError::IoError(e))
-                            })?;
-                            // If the file didn't exist in the SVN working copy,
-                            // it must be `svn add`ed even though Git says "M".
-                            if file_is_new {
-                                debug!(
-                                    file_path = %file_path,
-                                    "file marked as modified in Git but missing in SVN WC; treating as add"
-                                );
-                                added_files.push(file_path.as_str());
-                            }
-                        }
-                    }
+                    Some(NodeKind::File) if is_link => replaced.push(file_path),
+                    Some(NodeKind::Link) if !is_link => replaced.push(file_path),
+                    _ => {}
+                }
+            }
+            if !replaced.is_empty() {
+                debug!(sha = %change.sha, count = replaced.len(), "replacing nodes of another type");
+                svn.rm(svn_wc_dir.path(), &replaced)
+                    .await
+                    .map_err(SyncError::SvnError)?;
+            }
+            // 3d. Write. A link is written as a link holding Git's target.
+            for write in &writes {
+                let file_path = write.path;
+                if write.is_link {
+                    confined
+                        .write_link(file_path, write.content)
+                        .map_err(wc_io)?;
+                } else {
+                    confined
+                        .write_file(file_path, write.content)
+                        .map_err(wc_io)?;
+                }
+                // A path SVN did not have, or had as another type, must be
+                // `svn add`ed even though Git says "M".
+                if write.action == "A" || write.existing.is_none() || replaced.contains(&file_path)
+                {
+                    added_files.push(file_path);
                 }
             }
 
             // 4. Stage changes in SVN.
-            let svn = self
-                .svn_client
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
 
             // Stage ALL changes at once using `svn add --force .` from the
             // WC root. This recursively adds every unversioned file and
@@ -4747,13 +4907,6 @@ impl SyncEngine {
                     None,
                 ));
             }
-            if !deleted_files.is_empty() {
-                debug!(sha = %change.sha, count = deleted_files.len(), "staging deletions");
-                svn.rm(svn_wc_dir.path(), &deleted_files)
-                    .await
-                    .map_err(SyncError::SvnError)?;
-            }
-
             // 4b. Check `svn status` to verify there are actual pending changes.
             //     If SVN sees no modifications, skip this commit gracefully
             //     instead of failing to parse an empty commit output.
@@ -4881,7 +5034,7 @@ impl SyncEngine {
                             .svn_client
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
-                            .clone();
+                            .carrying_links();
                         svn.update(svn_wc_dir.path())
                             .await
                             .map_err(SyncError::SvnError)?;
@@ -6753,6 +6906,22 @@ pub struct GitChangeSet {
 
 /// Largest file copied into a conflict row as text, per side.
 pub const CONFLICT_EVIDENCE_MAX_BYTES: usize = 1024 * 1024;
+
+/// The names of the properties in `svn proplist --xml` output for one node, or
+/// `None` when the output is not that document.
+fn svn_property_names(xml: &str) -> Option<Vec<String>> {
+    let document = roxmltree::Document::parse(xml).ok()?;
+    if !document.root_element().has_tag_name("properties") {
+        return None;
+    }
+    Some(
+        document
+            .descendants()
+            .filter(|node| node.has_tag_name("property"))
+            .filter_map(|node| node.attribute("name").map(str::to_string))
+            .collect(),
+    )
+}
 
 /// Text suitable for a conflict row: valid UTF-8, no NUL byte, within the cap.
 fn conflict_text(bytes: Vec<u8>) -> Option<String> {

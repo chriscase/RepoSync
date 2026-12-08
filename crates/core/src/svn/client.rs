@@ -108,6 +108,9 @@ pub struct SvnClient {
     password: String,
     cancel: Option<Arc<AtomicBool>>,
     refresh_config: Option<Arc<tempfile::TempDir>>,
+    /// Whether this client's caller carries `svn:special` links as links and
+    /// reads every exported or checked-out tree without following them.
+    carry_links: bool,
 }
 
 // Never log unvalidated userinfo/query text, including unsupported or malformed
@@ -172,8 +175,20 @@ impl SvnClient {
             password: password.into(),
             cancel: None,
             refresh_config: None,
+            carry_links: false,
         };
         info!(url = %diagnostic_url(&client.url), username = %client.username, "created SvnClient");
+        client
+    }
+
+    /// A client for a caller that carries SVN links (`svn:special`) as links.
+    ///
+    /// Every other client refuses a tree that holds one, before any content is
+    /// read. Use this only where the exported or checked-out tree is then read
+    /// without following links. Externals stay refused.
+    pub fn carrying_links(&self) -> Self {
+        let mut client = self.clone();
+        client.carry_links = true;
         client
     }
 
@@ -912,7 +927,12 @@ impl SvnClient {
         }
         let confined = super::working_copy::ConfinedWorkingCopy::open(path)?;
         for file in files {
-            confined.inspect_operand(file, true)?;
+            if self.carry_links {
+                // A file, a link or a directory, never reached through a link.
+                confined.node_kind(file)?;
+            } else {
+                confined.inspect_operand(file, true)?;
+            }
         }
         for file in files {
             self.run_svn_in_dir(
@@ -951,7 +971,12 @@ impl SvnClient {
         }
         let confined = super::working_copy::ConfinedWorkingCopy::open(path)?;
         for file in files {
-            confined.inspect_file(file)?;
+            if self.carry_links {
+                // A file, a link or a directory, never reached through a link.
+                confined.node_kind(file)?;
+            } else {
+                confined.inspect_file(file)?;
+            }
         }
         let encoded = files
             .iter()
@@ -970,7 +995,7 @@ impl SvnClient {
         self.run_svn_in_dir(path, &["status"]).await
     }
 
-    fn require_supported_node_properties(xml: &str) -> Result<(), SvnError> {
+    fn require_supported_node_properties(xml: &str, carry_links: bool) -> Result<(), SvnError> {
         let document =
             roxmltree::Document::parse(xml).map_err(|e| SvnError::XmlParseError(e.to_string()))?;
         if !document.root_element().has_tag_name("properties") {
@@ -982,10 +1007,8 @@ impl SvnClient {
             .descendants()
             .filter(|n| n.has_tag_name("property"))
         {
-            if matches!(
-                node.attribute("name"),
-                Some("svn:externals" | "svn:special")
-            ) {
+            let name = node.attribute("name");
+            if name == Some("svn:externals") || (name == Some("svn:special") && !carry_links) {
                 return Err(SvnError::WorkingCopyError {
                     path: "[SVN node]".into(),
                     detail:
@@ -1016,7 +1039,7 @@ impl SvnClient {
                 &target,
             ])
             .await?;
-        Self::require_supported_node_properties(&xml)
+        Self::require_supported_node_properties(&xml, self.carry_links)
     }
 
     /// Ignoring externals is containment, not proof that omitted work is safe.
@@ -1036,7 +1059,7 @@ impl SvnClient {
                 ],
             )
             .await?;
-        Self::require_supported_node_properties(&xml)
+        Self::require_supported_node_properties(&xml, self.carry_links)
     }
 
     /// Machine-readable paths; line-oriented display is not a write oracle.

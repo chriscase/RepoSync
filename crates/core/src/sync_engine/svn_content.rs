@@ -12,8 +12,9 @@
 //!    that the caller can undo a failure.
 //! 3. [`verify_revision_commit`] reads the new commit and the checkout back before the push.
 //!
-//! The executable bit follows `svn:executable`. File type is not carried here: an SVN
-//! link is written as the regular file SVN stores for it.
+//! The executable bit follows `svn:executable`, and an SVN link (`svn:special`) is a
+//! Git link with the same target. A link's target is data: it is never resolved, and
+//! nothing is read or written through a link.
 
 use std::collections::BTreeSet;
 use std::io::Read;
@@ -176,7 +177,7 @@ fn exported_as_executable(node: &Path) -> std::io::Result<bool> {
     }
 }
 
-/// The bytes SVN stores for an exported node. A link is the text `link <target>`.
+/// What SVN stores for an exported node: a file's bytes, or a link's target.
 enum ExportedNode {
     File(std::fs::File),
     Link(Vec<u8>),
@@ -186,7 +187,7 @@ fn open_exported(node: &Path) -> std::io::Result<ExportedNode> {
     let meta = std::fs::symlink_metadata(node)?;
     if meta.file_type().is_symlink() {
         let target = std::fs::read_link(node)?;
-        let mut bytes = b"link ".to_vec();
+        let mut bytes = Vec::new();
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt;
@@ -205,44 +206,82 @@ fn open_exported(node: &Path) -> std::io::Result<ExportedNode> {
     Ok(ExportedNode::File(std::fs::File::open(node)?))
 }
 
-/// Put the exported bytes at `target` in one step: a complete file under Git's own
-/// directory is renamed into place, so an interrupted run leaves the old file or the
-/// new one and never part of a file.
+/// The target of the link at `path`, or `None` when it is not a link.
+fn link_target(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    if !std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Ok(None);
+    }
+    let target = std::fs::read_link(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(Some(target.as_os_str().as_bytes().to_vec()))
+    }
+    #[cfg(not(unix))]
+    Ok(Some(target.to_string_lossy().into_owned().into_bytes()))
+}
+
+/// Put the exported node at `target` in one step: a complete file or link under Git's
+/// own directory is renamed into place, so an interrupted run leaves the old node or
+/// the new one and never part of a file. A link is recreated with the same target,
+/// which is not resolved.
 fn place_exported(
     node: &Path,
     staging: &Path,
     target: &Path,
     executable: bool,
 ) -> std::io::Result<()> {
-    let mut out = std::fs::File::create(staging)?;
+    match std::fs::remove_file(staging) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
     match open_exported(node)? {
         ExportedNode::File(mut source) => {
+            let mut out = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(staging)?;
             std::io::copy(&mut source, &mut out)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = if executable { 0o755 } else { 0o644 };
+                out.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            }
+            #[cfg(not(unix))]
+            let _ = executable;
+            out.sync_all()?;
         }
-        ExportedNode::Link(bytes) => std::io::Write::write_all(&mut out, &bytes)?,
+        ExportedNode::Link(link) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(&link), staging)?;
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = link;
+                return Err(io_error(
+                    "an SVN link cannot be carried to Git on this platform".into(),
+                ));
+            }
+        }
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = if executable { 0o755 } else { 0o644 };
-        out.set_permissions(std::fs::Permissions::from_mode(mode))?;
-    }
-    #[cfg(not(unix))]
-    let _ = executable;
-    out.sync_all()?;
-    drop(out);
     std::fs::rename(staging, target)
 }
 
+/// Whether `target` holds what the exported node holds, as the same type: a link with
+/// the same target, or a file with the same bytes. Neither side is read through a link.
 fn same_bytes(node: &Path, target: &Path) -> std::io::Result<bool> {
-    let mut written = std::fs::File::open(target)?;
+    let existing_link = link_target(target)?;
     match open_exported(node)? {
-        ExportedNode::Link(bytes) => {
-            let mut actual = Vec::new();
-            written.read_to_end(&mut actual)?;
-            Ok(actual == bytes)
-        }
+        ExportedNode::Link(link) => Ok(existing_link.is_some_and(|actual| actual == link)),
         ExportedNode::File(mut source) => {
+            if existing_link.is_some() || !std::fs::symlink_metadata(target)?.is_file() {
+                return Ok(false);
+            }
+            let mut written = std::fs::File::open(target)?;
             if source.metadata()?.len() != written.metadata()?.len() {
                 return Ok(false);
             }
@@ -259,6 +298,10 @@ fn same_bytes(node: &Path, target: &Path) -> std::io::Result<bool> {
             }
         }
     }
+}
+
+fn is_link(node: &Path) -> std::io::Result<bool> {
+    Ok(std::fs::symlink_metadata(node)?.file_type().is_symlink())
 }
 
 fn unix_mode_matches(meta: &std::fs::Metadata, executable: bool) -> bool {
@@ -295,6 +338,26 @@ pub(super) fn write_revision_content(
         .index()
         .map_err(|error| io_error(format!("cannot read the Git index: {error}")))?;
     let staging = repo.path().join("reposync-svn-content.tmp");
+    for (path, node) in &content.files {
+        if !is_link(node)? {
+            continue;
+        }
+        // Git stores a link as a link only where the checkout can hold one.
+        if repo
+            .config()
+            .and_then(|config| config.get_bool("core.symlinks"))
+            .is_ok_and(|enabled| !enabled)
+        {
+            return Err(io_error(format!(
+                "'{path}' is a link in SVN and this Git checkout cannot hold links (core.symlinks is false)"
+            )));
+        }
+        if path == ROOT_ATTRIBUTES {
+            return Err(io_error(format!(
+                "'{ROOT_ATTRIBUTES}' is a link in SVN; Git attributes are not read through a link"
+            )));
+        }
+    }
     let validate = |path: &str| {
         crate::svn::operand::validate_relative_path(path)
             .map_err(|error| io_error(format!("SVN path '{path}' cannot be written: {error}")))
@@ -342,15 +405,18 @@ pub(super) fn write_revision_content(
             current.push(component);
             let last = position + 1 == components.len();
             match std::fs::symlink_metadata(&current) {
-                Ok(meta) if last && meta.is_file() => {
+                Ok(meta) if last && (meta.is_file() || meta.file_type().is_symlink()) => {
                     if tracked(&index, path) {
-                        // Replaced below with SVN's bytes. The executable bit is
-                        // SVN's when this revision decides it, and otherwise stays
-                        // as Git has it: an edit of content is not a mode change.
-                        if !content.mode_from_svn.contains(path) {
+                        // Replaced below with SVN's node, whether it was a file or
+                        // a link. The executable bit is SVN's when this revision
+                        // decides it, and otherwise stays as Git has it: an edit
+                        // of content is not a mode change.
+                        if meta.is_file() && !content.mode_from_svn.contains(path) {
                             executable = unix_mode_matches(&meta, true);
                         }
-                    } else if same_bytes(node, &current)? && unix_mode_matches(&meta, executable) {
+                    } else if same_bytes(node, &current)?
+                        && (meta.file_type().is_symlink() || unix_mode_matches(&meta, executable))
+                    {
                         already_there = true;
                     } else {
                         return Err(io_error(format!(
@@ -508,7 +574,8 @@ fn blob_holds(blob: &[u8], node: &Path) -> std::io::Result<bool> {
 ///
 /// `None` means every changed file is in the commit as a regular file whose stored bytes
 /// are SVN's (or the Git LFS pointer for them) and whose executable bit is SVN's
-/// `svn:executable`, and every deleted file is absent from it.
+/// `svn:executable`, every changed link is in the commit as a link with SVN's target,
+/// and every deleted file or link is absent from it.
 /// The stored bytes are compared, not the checkout: a Git attribute that rewrites content
 /// when it is staged, such as line-ending conversion, shows up here as a difference.
 ///
@@ -567,6 +634,26 @@ pub(super) fn commit_difference(
         let Ok(entry) = tree.get_path(Path::new(path)) else {
             return Ok(Some(format!("'{path}' is missing from the Git commit")));
         };
+        if let Some(target) =
+            link_target(node).map_err(|error| format!("'{path}' could not be compared: {error}"))?
+        {
+            // An SVN link is a Git link whose blob is the target.
+            if entry.filemode() != 0o120000 {
+                return Ok(Some(format!(
+                    "'{path}' is a link in SVN and is in the Git commit with mode {:o}",
+                    entry.filemode()
+                )));
+            }
+            let blob = repo.find_blob(entry.id()).map_err(|error| {
+                format!("'{path}' could not be read from the Git commit: {error}")
+            })?;
+            if blob.content() != target.as_slice() {
+                return Ok(Some(format!(
+                    "the link '{path}' in the Git commit does not hold the target SVN stores"
+                )));
+            }
+            continue;
+        }
         let svn_mode = if content.executable.contains(path) {
             0o100755
         } else {
@@ -584,6 +671,9 @@ pub(super) fn commit_difference(
                 "'{path}' is in the Git commit with mode {:o}, and SVN holds it as {svn_mode:o}",
                 entry.filemode()
             )));
+        }
+        if entry.kind() != Some(git2::ObjectType::Blob) {
+            return Ok(Some(format!("'{path}' is not a file in the Git commit")));
         }
         let blob = repo
             .find_blob(entry.id())
@@ -768,38 +858,126 @@ mod tests {
         assert!(blob_holds(&bytes, &node).unwrap());
     }
 
-    /// An SVN link is carried as the regular file SVN stores for it.
+    /// An SVN link is a Git link with the same target, whatever the target is, and a
+    /// path can change between a file and a link.
     #[cfg(unix)]
     #[test]
-    fn an_exported_link_is_written_as_its_stored_text() {
+    fn an_exported_link_is_written_as_a_link() {
         let repo = tempfile::tempdir().unwrap();
         git(repo.path(), &["init", "-q", "-b", "main"]);
-        git(
-            repo.path(),
-            &["commit", "-q", "--allow-empty", "-m", "seed"],
-        );
+        std::fs::write(repo.path().join("was-file"), b"text\n").unwrap();
+        std::os::unix::fs::symlink("old target", repo.path().join("was-link")).unwrap();
+        git(repo.path(), &["add", "was-file", "was-link"]);
+        git(repo.path(), &["commit", "-q", "-m", "seed"]);
+        let outside = tempfile::tempdir().unwrap();
+        let canary = outside.path().join("canary");
+        std::fs::write(&canary, b"outside").unwrap();
+
         let export = tempfile::tempdir().unwrap();
-        let node = export.path().join("f0");
-        std::os::unix::fs::symlink("../target file", &node).unwrap();
+        let link = |name: &str, target: &Path| {
+            let node = export.path().join(name);
+            std::os::unix::fs::symlink(target, &node).unwrap();
+            node
+        };
+        let files = vec![
+            (
+                "dir/link".to_string(),
+                link("f0", Path::new("../target file")),
+            ),
+            ("absolute".to_string(), link("f1", &canary)),
+            ("was-file".to_string(), link("f2", Path::new("missing"))),
+            ("was-link".to_string(), {
+                let node = export.path().join("f3");
+                std::fs::write(&node, b"now a file\n").unwrap();
+                node
+            }),
+        ];
         let content = RevisionContent {
             _export: export,
-            files: vec![("dir/link".to_string(), node)],
+            files,
+            executable: BTreeSet::new(),
+            mode_from_svn: ["was-link".to_string()].into(),
+            deleted_files: Vec::new(),
+            deleted_dirs: Vec::new(),
+        };
+        let head = git(repo.path(), &["rev-parse", "HEAD"]);
+        assert!(commit_difference(repo.path(), &head, &content, false)
+            .unwrap()
+            .is_some());
+        let mut created = WrittenPaths::default();
+        write_revision_content(repo.path(), &content, &mut created).unwrap();
+        let written = repo.path().join("dir/link");
+        assert_eq!(
+            std::fs::read_link(&written).unwrap(),
+            Path::new("../target file")
+        );
+        assert_eq!(
+            std::fs::read_link(repo.path().join("absolute")).unwrap(),
+            canary
+        );
+        assert_eq!(
+            std::fs::read_link(repo.path().join("was-file")).unwrap(),
+            Path::new("missing")
+        );
+        assert!(std::fs::symlink_metadata(repo.path().join("was-link"))
+            .unwrap()
+            .is_file());
+        stage_written_paths(repo.path(), &content).unwrap();
+        git(repo.path(), &["commit", "-q", "-m", "links"]);
+        let commit = git(repo.path(), &["rev-parse", "HEAD"]);
+        verify_revision_commit(repo.path(), &commit, &content, false).unwrap();
+        let listing = git(repo.path(), &["ls-tree", "-r", "HEAD"]);
+        for name in ["dir/link", "absolute", "was-file"] {
+            assert!(
+                listing
+                    .lines()
+                    .any(|l| l.starts_with("120000 blob") && l.ends_with(&format!("\t{name}"))),
+                "{name} in {listing}"
+            );
+        }
+        assert!(listing
+            .lines()
+            .any(|l| l.starts_with("100644 blob") && l.ends_with("\twas-link")));
+        assert_eq!(
+            git(repo.path(), &["cat-file", "blob", "HEAD:dir/link"]),
+            "../target file"
+        );
+        assert_eq!(std::fs::read(&canary).unwrap(), b"outside");
+
+        // The same link text as a regular file is not the link.
+        git(repo.path(), &["rm", "-q", "--cached", "dir/link"]);
+        std::fs::remove_file(&written).unwrap();
+        std::fs::write(&written, b"../target file").unwrap();
+        git(repo.path(), &["add", "dir/link"]);
+        git(repo.path(), &["commit", "-q", "-m", "as a file"]);
+        let as_file = git(repo.path(), &["rev-parse", "HEAD"]);
+        assert!(commit_difference(repo.path(), &as_file, &content, false)
+            .unwrap()
+            .is_some_and(|difference| difference.contains("is a link in SVN")));
+    }
+
+    /// A checkout that cannot hold links refuses an SVN link instead of writing text.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_refused_where_the_checkout_cannot_hold_one() {
+        let repo = tempfile::tempdir().unwrap();
+        git(repo.path(), &["init", "-q", "-b", "main"]);
+        git(repo.path(), &["config", "core.symlinks", "false"]);
+        let export = tempfile::tempdir().unwrap();
+        let node = export.path().join("f0");
+        std::os::unix::fs::symlink("target", &node).unwrap();
+        let content = RevisionContent {
+            _export: export,
+            files: vec![("link".to_string(), node)],
             executable: BTreeSet::new(),
             mode_from_svn: BTreeSet::new(),
             deleted_files: Vec::new(),
             deleted_dirs: Vec::new(),
         };
         let mut created = WrittenPaths::default();
-        write_revision_content(repo.path(), &content, &mut created).unwrap();
-        let written = repo.path().join("dir/link");
-        assert!(std::fs::symlink_metadata(&written).unwrap().is_file());
-        assert_eq!(std::fs::read(&written).unwrap(), b"link ../target file");
-        stage_written_paths(repo.path(), &content).unwrap();
-        git(repo.path(), &["commit", "-q", "-m", "link"]);
-        let commit = git(repo.path(), &["rev-parse", "HEAD"]);
-        verify_revision_commit(repo.path(), &commit, &content, false).unwrap();
-        created.remove_created();
-        assert!(!repo.path().join("dir").exists());
+        let error = write_revision_content(repo.path(), &content, &mut created).unwrap_err();
+        assert!(error.to_string().contains("core.symlinks"), "{error}");
+        assert!(std::fs::symlink_metadata(repo.path().join("link")).is_err());
     }
 
     /// Nothing is written through a link in the checkout.
