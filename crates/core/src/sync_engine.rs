@@ -2424,9 +2424,11 @@ impl SyncEngine {
                         .1
                 };
                 let git_executable = match git_mode {
-                    Some(0o100644) => false,
+                    // No entry in this commit: the content is a conflict decision
+                    // written in place of a Git delete. It is a plain file.
+                    Some(0o100644) | None => false,
                     Some(0o100755) => true,
-                    _ => {
+                    Some(_) => {
                         return Err(self.record_history_block(
                             "unverified_no_target",
                             "Git entry at the pinned target is not a regular file",
@@ -4463,8 +4465,14 @@ impl SyncEngine {
                             &format!("'{path}' is a link, a submodule or changes type in this Git commit; only regular files cross to SVN"),
                             Some(&change.sha), None, None, None));
                     }
+                    // Only a commit that adds the file or changes its bit decides
+                    // `svn:executable`. An edit that leaves the mode alone leaves
+                    // SVN's property alone, so a file SVN marked executable before
+                    // the bit was carried does not lose it to an unrelated edit.
                     if let Some(mode) = current {
-                        executable_by_path.push((path.clone(), mode == 0o100755));
+                        if previous != current {
+                            executable_by_path.push((path.clone(), mode == 0o100755));
+                        }
                     }
                 }
             }
@@ -4695,10 +4703,11 @@ impl SyncEngine {
                         .map_err(SyncError::SvnError)?;
                 }
             }
-            // 4a. The executable bit of each written file. SVN keeps the working
-            // file's mode in step with `svn:executable`, so the mode on disk says
-            // what the working copy holds now. A commit that changes only the bit
-            // becomes a property change here.
+            // 4a. The executable bit of each file this commit added or whose mode
+            // it changed. SVN keeps the working file's mode in step with
+            // `svn:executable`, so the mode on disk says what the working copy
+            // holds now. A commit that changes only the bit becomes a property
+            // change here.
             #[cfg(unix)]
             for (path, executable) in &executable_by_path {
                 use std::os::unix::fs::PermissionsExt;

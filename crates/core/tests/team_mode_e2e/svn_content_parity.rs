@@ -1025,3 +1025,53 @@ async fn an_executable_file_is_edited_on_each_side_in_turn() {
     assert_eq!(git_mode(&pair, "run.sh"), "100755");
     assert_quiet(&pair, "last change").await;
 }
+
+/// A file SVN marks executable while Git holds it without the bit, as pairs synced
+/// before the bit was carried have. A Git edit that does not touch the mode must not
+/// take the property away in SVN.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_git_edit_without_a_mode_change_leaves_svns_executable_bit() {
+    let pair = pair("mode-preexisting").await;
+    put(&pair, "legacy.sh", b"#!/bin/sh\necho one\n");
+    commit(&pair, "add a script");
+    sync_to_git(&pair, 1, "script add").await;
+    // Make the sides differ in the bit only, behind the engine's back: SVN gets
+    // the property in a revision the engine is told it has already handled.
+    svn(
+        &pair,
+        &["propset", "--quiet", "svn:executable", "*", "legacy.sh"],
+    );
+    let revision = commit(&pair, "set the bit");
+    pair.engine
+        .db()
+        .advance_svn_watermark(&pair.repo_id, revision)
+        .unwrap();
+    pair.engine
+        .db()
+        .set_state(
+            &format!("last_svn_rev_{}", pair.repo_id),
+            &revision.to_string(),
+        )
+        .unwrap();
+    assert!(svn_has_executable(&pair, "legacy.sh"));
+    assert_eq!(git_mode(&pair, "legacy.sh"), "100644");
+
+    developer_pull(&pair);
+    std::fs::write(pair.developer.join("legacy.sh"), "#!/bin/sh\necho two\n").unwrap();
+    git_cli(
+        &pair.developer,
+        &["commit", "--quiet", "-am", "edit, mode untouched"],
+    );
+    developer_push(&pair);
+    let stats = pair.engine.run_sync_cycle().await.unwrap();
+    assert_eq!((stats.svn_to_git_count, stats.git_to_svn_count), (0, 1));
+    assert!(
+        svn_has_executable(&pair, "legacy.sh"),
+        "an edit that left the mode alone removed svn:executable"
+    );
+    let head = svn_youngest(&pair.svn_repo_root);
+    assert_eq!(
+        svn_content_at(&pair, head)["legacy.sh"],
+        b"#!/bin/sh\necho two\n"
+    );
+}
