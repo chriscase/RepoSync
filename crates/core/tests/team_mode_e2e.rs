@@ -11628,10 +11628,18 @@ async fn candidate_rsc03_success_stores_observed_not_intended_svn_tree() {
         .expect("completed write must record observed SVN tree");
     assert!(!confirmed.is_empty());
     let svn = SvnClient::new(&fixture.svn_url, "", "");
-    let independently_observed =
-        reposync_core::svn_commit::observed_svn_tree_at_revision(&svn, svn_after)
-            .await
-            .unwrap();
+    // Team sync records trees as SVN stores them; the independent read uses
+    // the same form.
+    assert!(latest
+        .intended_svn_tree
+        .starts_with(reposync_core::svn_commit::STORED_TREE_PREFIX));
+    let independently_observed = reposync_core::svn_commit::observed_svn_tree_like(
+        &svn,
+        svn_after,
+        &latest.intended_svn_tree,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         confirmed, independently_observed,
         "checkpoint must store re-read SVN evidence, not substitute intended tree"

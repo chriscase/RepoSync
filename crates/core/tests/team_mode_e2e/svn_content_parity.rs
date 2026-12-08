@@ -2172,3 +2172,126 @@ async fn a_skipped_submodule_replaced_by_a_folder_brings_the_files_to_svn() {
     assert_eq!(tree["vendor/mod/src/lib.txt"], b"code\n");
     assert_quiet(&pair, "submodule replaced by a folder").await;
 }
+
+/// A Git edit to a file with `svn:keywords` lands in SVN and is verified against what
+/// SVN stores, with other keyword files in the tree untouched. The sides stay equal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_git_edit_to_a_keyword_file_is_verified_against_what_svn_stores() {
+    let pair = pair("keywords-git-edit").await;
+    put(&pair, "version.txt", b"$Id$\n$Rev$\nline\n");
+    put(&pair, "other.txt", b"$Id$\nuntouched\n");
+    put(&pair, "native.txt", b"one\ntwo\n");
+    svn(
+        &pair,
+        &["add", "--quiet", "version.txt", "other.txt", "native.txt"],
+    );
+    svn(
+        &pair,
+        &[
+            "propset",
+            "--quiet",
+            "svn:keywords",
+            "Id Rev",
+            "version.txt",
+        ],
+    );
+    svn(
+        &pair,
+        &["propset", "--quiet", "svn:keywords", "Id", "other.txt"],
+    );
+    svn(
+        &pair,
+        &[
+            "propset",
+            "--quiet",
+            "svn:eol-style",
+            "native",
+            "native.txt",
+        ],
+    );
+    commit(&pair, "files with keywords and a native line-ending rule");
+    sync_to_git(&pair, 1, "keyword files").await;
+
+    developer_pull(&pair);
+    std::fs::write(
+        pair.developer.join("version.txt"),
+        "$Id$\n$Rev$\nline edited in Git\n",
+    )
+    .unwrap();
+    std::fs::write(pair.developer.join("native.txt"), "one\ntwo\nthree\n").unwrap();
+    developer_commit_all(&pair, "edit a keyword file and a native file");
+    developer_push(&pair);
+    sync_to_svn(&pair, 1, "Git edit to a keyword file").await;
+    assert_quiet(&pair, "Git edit to a keyword file").await;
+
+    // And back: an SVN edit to the same file still arrives unexpanded.
+    svn(&pair, &["update", "--quiet"]);
+    let expanded = std::fs::read_to_string(pair.wc.join("version.txt")).unwrap();
+    assert!(
+        expanded.contains("$Rev: "),
+        "the working copy expands: {expanded}"
+    );
+    std::fs::write(
+        pair.wc.join("version.txt"),
+        expanded.replace("line edited in Git", "line edited in SVN"),
+    )
+    .unwrap();
+    commit(&pair, "SVN edit to the keyword file");
+    sync_to_git(&pair, 1, "SVN edit to a keyword file").await;
+    assert_eq!(
+        tracked_tree_at(&pair.bare, "refs/heads/main")["version.txt"],
+        b"$Id$\n$Rev$\nline edited in SVN\n"
+    );
+    assert_quiet(&pair, "SVN edit to a keyword file").await;
+}
+
+/// SVN would store other bytes than Git holds (a fixed line-ending rule, or a keyword
+/// Git holds expanded): held by name before anything is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_git_edit_svn_would_store_differently_is_held_before_the_commit() {
+    for (name, property, value, seed, edit) in [
+        (
+            "windows.txt",
+            "svn:eol-style",
+            "CRLF",
+            &b"one\r\ntwo\r\n"[..],
+            &b"one\ntwo\nthree\n"[..],
+        ),
+        (
+            "version.txt",
+            "svn:keywords",
+            "Rev",
+            &b"$Rev$\nline\n"[..],
+            &b"$Rev: 7 $\nline edited\n"[..],
+        ),
+    ] {
+        let pair = pair("stored-differently").await;
+        put(&pair, name, seed);
+        svn(&pair, &["add", "--quiet", name]);
+        svn(&pair, &["propset", "--quiet", property, value, name]);
+        commit(&pair, "a file SVN translates");
+        sync_to_git(&pair, 1, "translated file").await;
+
+        developer_pull(&pair);
+        std::fs::write(pair.developer.join(name), edit).unwrap();
+        developer_commit_all(&pair, "edit it in Git");
+        let sha = get_head_sha(&pair.developer);
+        developer_push(&pair);
+        let before = svn_youngest(&pair.svn_repo_root);
+        for attempt in ["first", "second"] {
+            let error = pair.engine.run_sync_cycle().await.unwrap_err();
+            assert!(
+                matches!(&error, SyncError::HistoryBlocked { reason, detail }
+                    if reason == "svn_would_store_other_bytes"
+                        && detail.contains(&format!("'{name}'"))
+                        && detail.contains(&sha)),
+                "{name}, {attempt} cycle: unexpected error: {error:?}"
+            );
+            assert_eq!(
+                svn_youngest(&pair.svn_repo_root),
+                before,
+                "{name}: SVN untouched"
+            );
+        }
+    }
+}

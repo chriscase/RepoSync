@@ -170,6 +170,34 @@ pub async fn observed_svn_tree_at_revision(
     hash_regular_file_tree(&dest).map_err(SvnError::IoError)
 }
 
+/// Marks a tree hash taken from SVN's stored form: keywords unexpanded and no
+/// line-ending translation. Team sync records these, so that a file with
+/// `svn:keywords` or `svn:eol-style` compares equal before and after a commit.
+pub const STORED_TREE_PREFIX: &str = "stored:";
+
+/// The stored-form tree hash of an exported or working tree.
+pub fn stored_tree_hash(root: &std::path::Path) -> std::io::Result<String> {
+    Ok(format!(
+        "{STORED_TREE_PREFIX}{}",
+        hash_regular_file_tree(root)?
+    ))
+}
+
+/// Re-read the tree hash of a revision in the form `recorded` was taken in.
+pub async fn observed_svn_tree_like(
+    svn: &SvnClient,
+    revision: i64,
+    recorded: &str,
+) -> Result<String, SvnError> {
+    if !recorded.starts_with(STORED_TREE_PREFIX) {
+        return observed_svn_tree_at_revision(svn, revision).await;
+    }
+    let snapshot = tempfile::tempdir().map_err(SvnError::IoError)?;
+    let dest = snapshot.path().join("export");
+    svn.export_exact("", revision, &dest).await?;
+    stored_tree_hash(&dest).map_err(SvnError::IoError)
+}
+
 fn operation_path_identity(
     op: &SvnCommitOperation,
     live_root_url: &str,
@@ -313,7 +341,7 @@ pub async fn inspect_git_to_svn_commit(
         };
     }
     if info.latest_rev == op.pre_write_svn_rev {
-        return match observed_svn_tree_at_revision(svn, info.latest_rev).await {
+        return match observed_svn_tree_like(svn, info.latest_rev, &op.pre_write_svn_tree).await {
             Ok(tree) if tree == op.pre_write_svn_tree => SvnCommitInspect::AbsentUnchanged,
             Ok(_) => SvnCommitInspect::Conflict {
                 reason: "pre-write revision is unchanged but its tree is not".into(),
@@ -395,7 +423,7 @@ pub async fn inspect_git_to_svn_commit(
         })
         .collect();
     observed.sort_by(|a, b| a.path.cmp(&b.path));
-    let tree = match observed_svn_tree_at_revision(svn, info.latest_rev).await {
+    let tree = match observed_svn_tree_like(svn, info.latest_rev, &op.intended_svn_tree).await {
         Ok(tree) => tree,
         Err(error) => {
             return SvnCommitInspect::Unavailable {
