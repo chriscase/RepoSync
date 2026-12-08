@@ -97,10 +97,14 @@ the path and the SVN revision or Git commit.
   moves the submodule's pointer is held the same way; a commit that removes
   the submodule is not. The `.gitmodules` file is an ordinary file: it is
   skipped with the commit that adds it, and a later edit to it crosses to SVN.
-  Known limit: when the submodule arrived through a merged side branch, the
-  skip can be refused ("non_contiguous" or "unproven_ancestry"), because the
-  skip lists pending commits in another order than the service replays a
-  merge. The pair then stays held.
+  Known limit: when the submodule arrived through a side branch that was
+  merged after the main branch moved on, the skip does not work cleanly. If
+  the skip is refused as "non_contiguous", selecting the earlier commits it
+  lists as well is accepted, but those commits then never reach SVN, and the
+  merge commit is held next and needs a second skip. If it is refused as
+  "unproven_ancestry", the pair stays held. A submodule commit made locally
+  and then merged with the service's own commits by `git pull` is not
+  affected.
 - **"has a target SVN cannot store"**: a Git link whose target is empty,
   longer than 1024 bytes, not UTF-8, or holds a NUL byte or a line break.
   Change the link in Git, or skip the commit.
