@@ -1030,9 +1030,11 @@ git -C ${dir} rev-list --reverse ${ancestor}..FETCH_HEAD
     if (response.status !== 200) throw new Error(`svn webhook ${response.status}`);
   }
 
-  async triggerGit(repo: string, forced = false): Promise<number> {
+  // The daemon scopes a push to the pair whose Git branch the ref names, so
+  // a branch pair is only woken by a push event for its own branch.
+  async triggerGit(repo: string, forced = false, branch = "main"): Promise<number> {
     const body = JSON.stringify({
-      ref: "refs/heads/main",
+      ref: `refs/heads/${safe(branch, "ref")}`,
       forced,
       repository: { full_name: repo },
     });
@@ -1310,7 +1312,7 @@ git rev-parse HEAD
   async syncGitChange(pair: Pair, script: string): Promise<Snap> {
     const before = await this.snap(pair);
     await this.commitGit(pair, script);
-    const status = await this.triggerGit(pair.gitRepo, false);
+    const status = await this.triggerGit(pair.gitRepo, false, pair.gitBranch || "main");
     if (status !== 200) throw new Error(`git webhook ${status}`);
     try {
       await this.waitUntil(async () => {
@@ -1877,7 +1879,7 @@ ARCHIVE199_CONFIG
     try {
       const file = `archive199-producer-${randomBytes(5).toString("hex")}.txt`;
       const source = await this.commitGit(pair, `printf '%s' 'owned archive refusal producer' > ${file}\ngit add ${file}\ngit commit -m 'archive199 producer barrier'\n`);
-      const trigger = await this.triggerGit(pair.gitRepo, false);
+      const trigger = await this.triggerGit(pair.gitRepo, false, pair.gitBranch || "main");
       if (trigger !== 200) this.gap("BLOCKED: actual source producer was not triggered");
       try {
         await this.waitUntil(async () => {
