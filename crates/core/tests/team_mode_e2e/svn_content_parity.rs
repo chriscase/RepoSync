@@ -2172,3 +2172,254 @@ async fn a_skipped_submodule_replaced_by_a_folder_brings_the_files_to_svn() {
     assert_eq!(tree["vendor/mod/src/lib.txt"], b"code\n");
     assert_quiet(&pair, "submodule replaced by a folder").await;
 }
+
+/// A Git edit to a file with `svn:keywords` lands in SVN and is verified against what
+/// SVN stores, with other keyword files in the tree untouched. The sides stay equal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_git_edit_to_a_keyword_file_is_verified_against_what_svn_stores() {
+    let pair = pair("keywords-git-edit").await;
+    put(&pair, "version.txt", b"$Id$\n$Rev$\nline\n");
+    put(&pair, "other.txt", b"$Id$\nuntouched\n");
+    put(&pair, "native.txt", b"one\ntwo\n");
+    svn(
+        &pair,
+        &["add", "--quiet", "version.txt", "other.txt", "native.txt"],
+    );
+    svn(
+        &pair,
+        &[
+            "propset",
+            "--quiet",
+            "svn:keywords",
+            "Id Rev",
+            "version.txt",
+        ],
+    );
+    svn(
+        &pair,
+        &["propset", "--quiet", "svn:keywords", "Id", "other.txt"],
+    );
+    svn(
+        &pair,
+        &[
+            "propset",
+            "--quiet",
+            "svn:eol-style",
+            "native",
+            "native.txt",
+        ],
+    );
+    commit(&pair, "files with keywords and a native line-ending rule");
+    sync_to_git(&pair, 1, "keyword files").await;
+
+    developer_pull(&pair);
+    std::fs::write(
+        pair.developer.join("version.txt"),
+        "$Id$\n$Rev$\nline edited in Git\n",
+    )
+    .unwrap();
+    std::fs::write(pair.developer.join("native.txt"), "one\ntwo\nthree\n").unwrap();
+    developer_commit_all(&pair, "edit a keyword file and a native file");
+    developer_push(&pair);
+    sync_to_svn(&pair, 1, "Git edit to a keyword file").await;
+    assert_quiet(&pair, "Git edit to a keyword file").await;
+
+    // And back: an SVN edit to the same file still arrives unexpanded.
+    svn(&pair, &["update", "--quiet"]);
+    let expanded = std::fs::read_to_string(pair.wc.join("version.txt")).unwrap();
+    assert!(
+        expanded.contains("$Rev: "),
+        "the working copy expands: {expanded}"
+    );
+    std::fs::write(
+        pair.wc.join("version.txt"),
+        expanded.replace("line edited in Git", "line edited in SVN"),
+    )
+    .unwrap();
+    commit(&pair, "SVN edit to the keyword file");
+    sync_to_git(&pair, 1, "SVN edit to a keyword file").await;
+    assert_eq!(
+        tracked_tree_at(&pair.bare, "refs/heads/main")["version.txt"],
+        b"$Id$\n$Rev$\nline edited in SVN\n"
+    );
+    assert_quiet(&pair, "SVN edit to a keyword file").await;
+}
+
+/// SVN would store other bytes than Git holds (a fixed line-ending rule, or a keyword
+/// Git holds expanded): held by name before anything is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_git_edit_svn_would_store_differently_is_held_before_the_commit() {
+    for (name, property, value, seed, edit) in [
+        (
+            "windows.txt",
+            "svn:eol-style",
+            "CRLF",
+            &b"one\r\ntwo\r\n"[..],
+            &b"one\ntwo\nthree\n"[..],
+        ),
+        (
+            "version.txt",
+            "svn:keywords",
+            "Rev",
+            &b"$Rev$\nline\n"[..],
+            &b"$Rev: 7 $\nline edited\n"[..],
+        ),
+    ] {
+        let pair = pair("stored-differently").await;
+        put(&pair, name, seed);
+        svn(&pair, &["add", "--quiet", name]);
+        svn(&pair, &["propset", "--quiet", property, value, name]);
+        commit(&pair, "a file SVN translates");
+        sync_to_git(&pair, 1, "translated file").await;
+
+        developer_pull(&pair);
+        std::fs::write(pair.developer.join(name), edit).unwrap();
+        developer_commit_all(&pair, "edit it in Git");
+        let sha = get_head_sha(&pair.developer);
+        developer_push(&pair);
+        let before = svn_youngest(&pair.svn_repo_root);
+        for attempt in ["first", "second"] {
+            let error = pair.engine.run_sync_cycle().await.unwrap_err();
+            assert!(
+                matches!(&error, SyncError::HistoryBlocked { reason, detail }
+                    if reason == "svn_would_store_other_bytes"
+                        && detail.contains(&format!("'{name}'"))
+                        && detail.contains(&sha)),
+                "{name}, {attempt} cycle: unexpected error: {error:?}"
+            );
+            assert_eq!(
+                svn_youngest(&pair.svn_repo_root),
+                before,
+                "{name}: SVN untouched"
+            );
+        }
+    }
+}
+
+/// SVN holds a keyword file whose stored text is already expanded (written by a client
+/// that does not contract keywords). A Git commit that does not touch it still lands
+/// and verifies, and one that edits it without contracting the keyword is held.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_untouched_keyword_file_stored_expanded_does_not_stop_other_commits() {
+    let pair = pair("keywords-stored-expanded").await;
+    let raw = pair.tmp.path().join("raw-keyword.txt");
+    std::fs::write(&raw, "$Id: old stuff $\n$Rev::       $\nline\n").unwrap();
+    let url = format!("{}/kw.txt", pair.svn_url);
+    let status = std::process::Command::new("svnmucc")
+        .args(["-m", "stored expanded", "put"])
+        .arg(&raw)
+        .args([&url, "propset", "svn:keywords", "Id Rev", &url])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    sync_to_git(&pair, 1, "keyword file stored expanded").await;
+
+    developer_pull(&pair);
+    pair.developer_commit("other.txt", "unrelated\n", "an unrelated Git commit");
+    developer_push(&pair);
+    sync_to_svn(&pair, 1, "unrelated Git commit").await;
+    assert_quiet(&pair, "unrelated Git commit").await;
+}
+
+/// A Git-to-SVN operation journalled before trees were recorded in stored form, whose
+/// write never reached SVN, still resumes after the upgrade.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operation_journalled_in_the_older_form_still_resumes() {
+    let pair = pair("resume-older-form").await;
+    let repo_id = pair.repo_id.as_str();
+    pair.developer_commit("feature.txt", "resume me\n", "a Git change");
+    developer_push(&pair);
+    let before = svn_youngest(&pair.svn_repo_root);
+    let fault = SvnCommitFaultGuard::set("REPOSYNC_SVN_COMMIT_CRASH_BEFORE", repo_id);
+    let result = pair.engine.run_sync_cycle().await;
+    assert!(
+        matches!(&result, Err(SyncError::SvnCommitHeld { reason, .. })
+            if reason == "intent_recorded_write_not_issued"),
+        "{result:?}"
+    );
+    drop(fault);
+    // Rewrite the journal as the older build wrote it: unmarked tree hashes.
+    let rewritten = pair
+        .engine
+        .db()
+        .conn()
+        .execute(
+            "UPDATE kv_state SET value = replace(value, 'stored:', '') WHERE key LIKE 'git_to_svn_commit_v1:%' AND value LIKE '%stored:%'",
+            [],
+        )
+        .unwrap();
+    assert!(rewritten > 0);
+    let op = pair
+        .engine
+        .db()
+        .active_svn_commit_operation(repo_id)
+        .unwrap()
+        .unwrap();
+    assert!(!op.intended_svn_tree.starts_with("stored:"));
+    let svn = SvnClient::new(&pair.svn_url, "", "");
+    let reconciled = reposync_core::svn_commit::apply_svn_commit_reconciliation(
+        pair.engine.db(),
+        repo_id,
+        &op.id,
+        &svn,
+        &serde_json::json!({"allowed_paths":Vec::<String>::new(),"blocked_patterns":Vec::<String>::new()})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        reconciled.resume_authorized,
+        "the unwritten operation may resume"
+    );
+    let resumed = pair
+        .engine
+        .run_sync_cycle()
+        .await
+        .expect("the resume lands");
+    assert_eq!(resumed.git_to_svn_count, 1);
+    assert_eq!(svn_youngest(&pair.svn_repo_root), before + 1);
+    assert_sides_equal(&pair, "resumed operation");
+    assert_quiet(&pair, "resumed operation").await;
+}
+
+/// A skip left SVN with a folder where Git had a file. A later Git commit that turns
+/// the file into a folder adds to SVN's folder, and the commit verifies: SVN's other
+/// files in that folder are kept and expected.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_git_folder_over_a_folder_svn_kept_verifies() {
+    let pair = pair("folder-svn-kept").await;
+    pair.developer_commit("x/a", "a\n", "a folder");
+    pair.developer_commit("x/b", "b\n", "more in it");
+    developer_push(&pair);
+    sync_to_svn(&pair, 2, "seed").await;
+
+    // The folder becomes a file in the same commit as a submodule; the commit is skipped.
+    git_cli(&pair.developer, &["rm", "--quiet", "-r", "x"]);
+    std::fs::write(pair.developer.join("x"), "now a file\n").unwrap();
+    git_cli(&pair.developer, &["add", "x"]);
+    let held = push_submodule(&pair, "module", &"7".repeat(40));
+    assert_held_on_submodule(&pair, &held).await;
+    skip_listed(&pair, &[&held]);
+
+    git_cli(&pair.developer, &["rm", "--quiet", "x"]);
+    std::fs::create_dir(pair.developer.join("x")).unwrap();
+    std::fs::write(pair.developer.join("x/c"), "c\n").unwrap();
+    git_cli(&pair.developer, &["add", "x/c"]);
+    git_cli(
+        &pair.developer,
+        &["commit", "--quiet", "-m", "a folder again"],
+    );
+    developer_push(&pair);
+    let before = svn_youngest(&pair.svn_repo_root);
+    pair.engine
+        .run_sync_cycle()
+        .await
+        .expect("the commit lands and verifies");
+    assert_eq!(svn_youngest(&pair.svn_repo_root), before + 1);
+    let tree = svn_content_at(&pair, before + 1);
+    assert_eq!(tree["x/a"], b"a\n");
+    assert_eq!(tree["x/b"], b"b\n");
+    assert_eq!(tree["x/c"], b"c\n");
+    pair.engine.run_sync_cycle().await.expect("quiet after");
+    assert_eq!(svn_youngest(&pair.svn_repo_root), before + 1);
+}

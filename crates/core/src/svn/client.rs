@@ -522,6 +522,29 @@ impl SvnClient {
         Ok(())
     }
 
+    /// Export a working copy, with its local changes, as SVN would store it:
+    /// keywords unexpanded and `svn:eol-style native` files with LF. Files SVN
+    /// does not version are left out.
+    pub async fn export_working_copy_stored(&self, wc: &Path, dest: &Path) -> Result<(), SvnError> {
+        let dest_str = local_destination(dest)?;
+        self.run_svn_in_dir(
+            wc,
+            &[
+                "export",
+                "--force",
+                "--ignore-externals",
+                "--ignore-keywords",
+                "--native-eol",
+                "LF",
+                "--",
+                ".",
+                dest_str,
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Inspect file-content changes without SVN properties when deciding
     /// whether a revision has any Git-representable target delta.
     pub async fn diff_content_only(&self, rev: i64) -> Result<String, SvnError> {

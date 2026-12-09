@@ -89,6 +89,15 @@ the path and the SVN revision or Git commit.
   rewrites the file when it is committed, usually a `text` or `eol` rule on a
   file with CRLF line endings. Remove the rule for that path in Git (or change
   the file in SVN), then let the next cycle retry. Nothing was pushed.
+- **"svn_would_store_other_bytes"**: a Git commit changes a file that has an
+  `svn:eol-style` or `svn:keywords` property in SVN, and SVN would store other
+  bytes than Git holds: for example Git holds LF where the property says CRLF,
+  or Git holds an expanded keyword such as `$Rev: 7 $` where SVN stores
+  `$Rev$`. Nothing was written to SVN. Either remove the property in SVN, or
+  skip the named commit and then commit the file to Git in the form SVN
+  stores (a later fix in Git alone does not release the hold, because the
+  held commit is checked again first). A file whose Git
+  content already matches what SVN stores (keywords unexpanded) syncs normally.
 - **"git_submodule"**: a Git commit adds a submodule or moves its pointer. The
   message names the path, the Git commit, and the commit the submodule points
   at. Submodules do not cross to SVN and nothing was written. Skip the named

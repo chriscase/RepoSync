@@ -74,10 +74,7 @@ use crate::path_projection::{
 };
 use crate::pending_frontier::{pending_frontier_is_merge_dag, GitReplayContinuation};
 use crate::svn::client::SvnClient;
-use crate::svn_commit::{
-    hash_regular_file_tree, intended_paths_from_contents, observed_svn_tree_at_revision,
-    operation_commit_message,
-};
+use crate::svn_commit::{intended_paths_from_contents, operation_commit_message};
 
 // ---------------------------------------------------------------------------
 // Sync state machine
@@ -4246,16 +4243,88 @@ impl SyncEngine {
         let info = svn.info().await.map_err(SyncError::SvnError)?;
         let snapshot = tempfile::tempdir()
             .map_err(|e| SyncError::SvnError(crate::errors::SvnError::IoError(e)))?;
+        let io = |e: std::io::Error| SyncError::SvnError(crate::errors::SvnError::IoError(e));
+        // Both trees are taken as SVN stores them (keywords unexpanded, no
+        // line-ending translation) and hashed without following a link. The
+        // working copy itself holds expanded keywords in files this commit
+        // does not touch, and the revision SVN creates expands them in the
+        // files it does, so the working files cannot be compared directly.
         let exported = snapshot.path().join("pre-write");
-        // Hashed below without following a link.
-        svn.carrying_links()
-            .export("", info.latest_rev, &exported)
+        svn.export_exact("", info.latest_rev, &exported)
             .await
             .map_err(SyncError::SvnError)?;
-        let pre_write_tree = hash_regular_file_tree(&exported)
-            .map_err(|e| SyncError::SvnError(crate::errors::SvnError::IoError(e)))?;
-        let intended_tree = hash_regular_file_tree(svn_wc)
-            .map_err(|e| SyncError::SvnError(crate::errors::SvnError::IoError(e)))?;
+        let pre_write_tree = crate::svn_commit::stored_tree_hash(&exported).map_err(io)?;
+        let intended = snapshot.path().join("intended");
+        svn.export_working_copy_stored(svn_wc, &intended)
+            .await
+            .map_err(SyncError::SvnError)?;
+        // SVN must be about to store the bytes Git holds. An `svn:eol-style`
+        // or `svn:keywords` property on a file can make it store others.
+        for (action, path, content) in file_contents {
+            let (false, Some(content)) = (action == "D", content) else {
+                continue;
+            };
+            // Read without following a link in any component of the path.
+            let same =
+                match crate::svn_commit::node_without_following(&intended, path).map_err(io)? {
+                    #[cfg(unix)]
+                    Some((stored, meta)) if meta.file_type().is_symlink() => {
+                        use std::os::unix::ffi::OsStrExt;
+                        std::fs::read_link(&stored)
+                            .is_ok_and(|target| target.as_os_str().as_bytes() == content.as_slice())
+                    }
+                    Some((stored, meta)) if meta.is_file() => {
+                        std::fs::read(&stored).map_err(io)? == *content
+                    }
+                    _ => false,
+                };
+            if !same {
+                return Err(self.record_history_block(
+                    "svn_would_store_other_bytes",
+                    &format!(
+                        "SVN would not store the bytes Git commit {} holds for '{path}': an svn:eol-style or svn:keywords property on that file changes them, or SVN changed the file while this commit was being prepared. Nothing was written to SVN",
+                        change.sha
+                    ),
+                    Some(&change.sha),
+                    None,
+                    None,
+                    None,
+                ));
+            }
+        }
+        // The intended tree is the pre-write tree with this commit's paths
+        // laid over it, so every other path keeps the bytes SVN holds.
+        crate::svn_commit::overlay_changed_paths(
+            &exported,
+            &intended,
+            file_contents.iter().map(|(_, path, _)| path.as_str()),
+        )
+        .map_err(io)?;
+        let mut intended_tree = crate::svn_commit::stored_tree_hash(&exported).map_err(io)?;
+        // An operation journalled before trees were taken in stored form, and
+        // authorised to resume, is matched in the form it was recorded in.
+        let resumes_older_form = self
+            .db
+            .latest_svn_commit_operation(rid)
+            .map_err(SyncError::DatabaseError)?
+            .is_some_and(|op| {
+                op.resume_authorized
+                    && op.source_git_sha == change.sha
+                    && !op
+                        .intended_svn_tree
+                        .starts_with(crate::svn_commit::STORED_TREE_PREFIX)
+            });
+        let pre_write_tree = if resumes_older_form {
+            let plain = snapshot.path().join("pre-write-plain");
+            svn.carrying_links()
+                .export("", info.latest_rev, &plain)
+                .await
+                .map_err(SyncError::SvnError)?;
+            intended_tree = crate::svn_commit::hash_regular_file_tree(svn_wc).map_err(io)?;
+            crate::svn_commit::hash_regular_file_tree(&plain).map_err(io)?
+        } else {
+            pre_write_tree
+        };
         // `file_contents` is the pre-mutation projected set — the same paths
         // that were staged into this working copy.
         let projection = self.no_target_projection();
@@ -5237,7 +5306,13 @@ impl SyncEngine {
                         detail: "fixture: accepted SVN commit could not be checkpointed".into(),
                     });
                 }
-                let observed_svn_tree = match observed_svn_tree_at_revision(&svn, svn_rev).await {
+                let observed_svn_tree = match crate::svn_commit::observed_svn_tree_like(
+                    &svn,
+                    svn_rev,
+                    &op.intended_svn_tree,
+                )
+                .await
+                {
                     Ok(tree) => tree,
                     Err(error) => {
                         let detail = format!(

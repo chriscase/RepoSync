@@ -170,6 +170,127 @@ pub async fn observed_svn_tree_at_revision(
     hash_regular_file_tree(&dest).map_err(SvnError::IoError)
 }
 
+/// Marks a tree hash taken from SVN's stored form: keywords unexpanded and no
+/// line-ending translation. Team sync records these, so that a file with
+/// `svn:keywords` or `svn:eol-style` compares equal before and after a commit.
+pub const STORED_TREE_PREFIX: &str = "stored:";
+
+/// The stored-form tree hash of an exported or working tree.
+pub fn stored_tree_hash(root: &std::path::Path) -> std::io::Result<String> {
+    Ok(format!(
+        "{STORED_TREE_PREFIX}{}",
+        hash_regular_file_tree(root)?
+    ))
+}
+
+/// What a tree holds at a relative path, found without following a link in any
+/// component. A path below something that is not a real folder holds nothing.
+pub(crate) fn node_without_following(
+    root: &std::path::Path,
+    path: &str,
+) -> std::io::Result<Option<(std::path::PathBuf, std::fs::Metadata)>> {
+    let mut current = root.to_path_buf();
+    let mut components = path.split('/').peekable();
+    while let Some(component) = components.next() {
+        if component.is_empty() || component == "." || component == ".." {
+            return Err(std::io::Error::other("path is not a plain relative path"));
+        }
+        current.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if components.peek().is_none() => return Ok(Some((current, meta))),
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+/// Turn `base`, an export of the revision a commit starts from, into the tree
+/// the commit is meant to produce. At each changed path `base` is made to hold
+/// what `changed`, an export of the staged working copy, holds there: its file
+/// or link, or nothing. Where the working copy holds a folder at a changed
+/// path, the folder's other content in `base` is kept, as SVN keeps it. Paths
+/// the commit does not touch keep the bytes the repository holds, which an
+/// export of a working copy does not promise for a keyword file whose stored
+/// text is expanded.
+///
+/// Both trees are private to the caller. No component of a path is followed
+/// through a link in either tree, so nothing outside them is read, written or
+/// removed whatever links the trees hold.
+pub fn overlay_changed_paths<'a>(
+    base: &std::path::Path,
+    changed: &std::path::Path,
+    paths: impl Iterator<Item = &'a str>,
+) -> std::io::Result<()> {
+    for path in paths {
+        let source = node_without_following(changed, path)?;
+        if source.as_ref().is_some_and(|(_, meta)| meta.is_dir()) {
+            // A folder SVN keeps. A file or link in its place in `base` gives
+            // way to it; the folder's entries are changed paths of their own.
+            if let Some((target, meta)) = node_without_following(base, path)? {
+                if !meta.is_dir() {
+                    std::fs::remove_file(&target)?;
+                }
+            }
+            continue;
+        }
+        if let Some((target, meta)) = node_without_following(base, path)? {
+            if meta.is_dir() {
+                std::fs::remove_dir_all(&target)?;
+            } else {
+                std::fs::remove_file(&target)?;
+            }
+        }
+        let Some((source, meta)) = source else {
+            continue;
+        };
+        // Parents are made real folders one component at a time; a file or
+        // link in the way of one was replaced by the folder.
+        let mut target = base.to_path_buf();
+        let components: Vec<&str> = path.split('/').collect();
+        for component in &components[..components.len() - 1] {
+            target.push(component);
+            match std::fs::symlink_metadata(&target) {
+                Ok(existing) if existing.is_dir() => {}
+                Ok(_) => {
+                    std::fs::remove_file(&target)?;
+                    std::fs::create_dir(&target)?;
+                }
+                Err(_) => std::fs::create_dir(&target)?,
+            }
+        }
+        target.push(components[components.len() - 1]);
+        if meta.file_type().is_symlink() {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(std::fs::read_link(&source)?, &target)?;
+            #[cfg(not(unix))]
+            return Err(std::io::Error::other(
+                "links are not carried on this platform",
+            ));
+        } else if meta.is_file() {
+            std::fs::copy(&source, &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Re-read the tree hash of a revision in the form `recorded` was taken in.
+pub async fn observed_svn_tree_like(
+    svn: &SvnClient,
+    revision: i64,
+    recorded: &str,
+) -> Result<String, SvnError> {
+    if !recorded.starts_with(STORED_TREE_PREFIX) {
+        return observed_svn_tree_at_revision(svn, revision).await;
+    }
+    let snapshot = tempfile::tempdir().map_err(SvnError::IoError)?;
+    let dest = snapshot.path().join("export");
+    svn.export_exact("", revision, &dest).await?;
+    stored_tree_hash(&dest).map_err(SvnError::IoError)
+}
+
 fn operation_path_identity(
     op: &SvnCommitOperation,
     live_root_url: &str,
@@ -313,7 +434,7 @@ pub async fn inspect_git_to_svn_commit(
         };
     }
     if info.latest_rev == op.pre_write_svn_rev {
-        return match observed_svn_tree_at_revision(svn, info.latest_rev).await {
+        return match observed_svn_tree_like(svn, info.latest_rev, &op.pre_write_svn_tree).await {
             Ok(tree) if tree == op.pre_write_svn_tree => SvnCommitInspect::AbsentUnchanged,
             Ok(_) => SvnCommitInspect::Conflict {
                 reason: "pre-write revision is unchanged but its tree is not".into(),
@@ -395,7 +516,7 @@ pub async fn inspect_git_to_svn_commit(
         })
         .collect();
     observed.sort_by(|a, b| a.path.cmp(&b.path));
-    let tree = match observed_svn_tree_at_revision(svn, info.latest_rev).await {
+    let tree = match observed_svn_tree_like(svn, info.latest_rev, &op.intended_svn_tree).await {
         Ok(tree) => tree,
         Err(error) => {
             return SvnCommitInspect::Unavailable {
@@ -693,5 +814,75 @@ mod identity_tests {
             "release notes\n\nRepoSync-Operation: op-decoy\nRepoSync-Git-SHA: decoysha\n\nRepoSync-Operation: op-expected\nRepoSync-Git-SHA: {sha}"
         );
         assert!(message_carries_identity(&message, &op));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_overlay_never_reaches_through_a_link_in_either_tree() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("file"), "outside").unwrap();
+        std::fs::create_dir(outside.path().join("folder")).unwrap();
+        std::fs::write(outside.path().join("folder/inner"), "outside").unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let changed = tempfile::tempdir().unwrap();
+        // A link where the paths expect a folder, in each tree.
+        std::os::unix::fs::symlink(outside.path(), base.path().join("d")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), changed.path().join("e")).unwrap();
+        std::fs::create_dir(changed.path().join("d")).unwrap();
+        std::fs::write(changed.path().join("d/new"), "new").unwrap();
+        super::overlay_changed_paths(
+            base.path(),
+            changed.path(),
+            ["d/file", "d/folder", "d/new", "e/file"].into_iter(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("file")).unwrap(),
+            "outside"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("folder/inner")).unwrap(),
+            "outside"
+        );
+        assert!(!outside.path().join("new").exists());
+        // The link gave way to the folder the written path needs.
+        assert!(std::fs::symlink_metadata(base.path().join("d"))
+            .unwrap()
+            .is_dir());
+        assert_eq!(
+            std::fs::read_to_string(base.path().join("d/new")).unwrap(),
+            "new"
+        );
+        // Nothing is copied from behind the link in the working copy export.
+        assert!(std::fs::symlink_metadata(base.path().join("e")).is_err());
+    }
+
+    #[test]
+    fn the_overlay_keeps_a_folder_the_working_copy_keeps() {
+        let base = tempfile::tempdir().unwrap();
+        let changed = tempfile::tempdir().unwrap();
+        for root in [base.path(), changed.path()] {
+            std::fs::create_dir(root.join("x")).unwrap();
+            std::fs::write(root.join("x/a"), "a").unwrap();
+            std::fs::write(root.join("gone"), "gone").unwrap();
+        }
+        std::fs::write(changed.path().join("x/c"), "c").unwrap();
+        std::fs::remove_file(changed.path().join("gone")).unwrap();
+        // "x" is listed as a delete of a file Git held; SVN holds a folder there.
+        super::overlay_changed_paths(
+            base.path(),
+            changed.path(),
+            ["x", "x/c", "gone"].into_iter(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(base.path().join("x/a")).unwrap(),
+            "a"
+        );
+        assert_eq!(
+            std::fs::read_to_string(base.path().join("x/c")).unwrap(),
+            "c"
+        );
+        assert!(!base.path().join("gone").exists());
     }
 }
