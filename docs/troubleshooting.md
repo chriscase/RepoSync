@@ -95,12 +95,14 @@ the path and the SVN revision or Git commit.
   repository, so RepoSync does not carry such a link. A Team full import
   fails on it and Team sync stops at that revision. Replace the link in SVN
   with an ordinary file, or remove it.
-- **"the Git commit does not hold what SVN stores"** during a Team full
-  import: a `.gitattributes` file held in SVN makes Git rewrite a file when it
-  is committed (usually a `text` or `eol` rule on a file with CRLF line
-  endings). The message names the file. Remove the rule or change the file in
-  SVN, then start the import again. An ignore rule held in SVN does not keep
-  SVN files out of the import.
+- **"Git would not hold what SVN stores"** during a Team full import: a
+  `.gitattributes` file held in SVN, or the service's own Git configuration
+  (for example `core.autocrlf` or an LFS filter), makes Git rewrite a file
+  when it is committed. The message names the revision and the file. A full
+  import replays every revision, so a later fix in SVN does not help: change
+  the service's Git configuration if that is the cause; otherwise that history
+  cannot be imported in full. An ignore rule held in SVN does not keep SVN
+  files out of the import.
 - **"svn_would_store_other_bytes"**: a Git commit changes a file that has an
   `svn:eol-style` or `svn:keywords` property in SVN, and SVN would store other
   bytes than Git holds: for example Git holds LF where the property says CRLF,

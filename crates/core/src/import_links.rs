@@ -35,7 +35,8 @@ fn run_git(checkout: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Vec<u
     let mut child = std::process::Command::new("git")
         .args(args)
         .current_dir(checkout)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
+        // The same Git configuration Team sync runs under, so that what is
+        // clean here is clean to the first sync cycle.
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -72,13 +73,61 @@ pub(crate) fn stage_everything(checkout: &Path) -> Result<()> {
     .map(|_| ())
 }
 
-/// Prove that a commit holds the checkout: every file and link in the
-/// checkout is in the commit with the same type, executable bit and bytes (or
-/// the Git LFS pointer for those bytes), and the commit holds nothing else.
-/// The checkout was verified against the SVN export before, so the commit then
-/// holds what SVN stores. Nothing is read through a link.
+/// Commit exactly what is staged, with Git itself, and return the commit. A
+/// revision that changes nothing Git holds still gets its commit, and the
+/// message is kept as given.
+pub(crate) fn commit_staged(
+    checkout: &Path,
+    message: &str,
+    author: (&str, &str),
+    committer: (&str, &str),
+) -> Result<String> {
+    use std::io::Write;
+    let mut child = std::process::Command::new("git")
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "--no-verify",
+            "--allow-empty",
+            "--allow-empty-message",
+            "--cleanup=verbatim",
+            "--file=-",
+        ])
+        .arg(format!("--author={} <{}>", author.0, author.1))
+        .current_dir(checkout)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_COMMITTER_NAME", committer.0)
+        .env("GIT_COMMITTER_EMAIL", committer.1)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("git commit could not be run")?;
+    if let Some(mut pipe) = child.stdin.take() {
+        pipe.write_all(message.as_bytes())?;
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        bail!(
+            "git commit failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let head = run_git(checkout, &["rev-parse", "HEAD"], None)?;
+    Ok(String::from_utf8_lossy(&head).trim().to_string())
+}
+
+/// Prove that what is staged holds the checkout: every file and link in the
+/// checkout is staged with the same type, executable bit and bytes (or the Git
+/// LFS pointer for those bytes), nothing else is staged, and Git itself sees
+/// no difference between the checkout and what is staged. The checkout was
+/// verified against the SVN export before, so the commit made from this index
+/// holds what SVN stores, and the first sync cycle finds the checkout clean.
+/// Nothing is read through a link.
 #[cfg(unix)]
-pub(crate) fn verify_commit_holds_checkout(checkout: &Path, commit: &str) -> Result<()> {
+pub(crate) fn verify_staged_holds_checkout(checkout: &Path) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
     let untracked = run_git(checkout, &["ls-files", "--others", "-z"], None)?;
@@ -87,20 +136,33 @@ pub(crate) fn verify_commit_holds_checkout(checkout: &Path, commit: &str) -> Res
         .find(|path| !path.is_empty())
     {
         bail!(
-            "'{}' is in SVN and the Git commit does not hold it",
+            "'{}' is in SVN and Git does not hold it",
             String::from_utf8_lossy(path)
         );
     }
-    let listing = run_git(checkout, &["ls-tree", "-r", "-z", commit], None)?;
+    // Git must agree that the checkout is what is staged: a filter or a rule
+    // that leaves the checkout looking changed would stop sync at once.
+    let unstaged = run_git(checkout, &["diff", "--name-only", "-z"], None)?;
+    if let Some(path) = unstaged
+        .split(|byte| *byte == 0)
+        .find(|path| !path.is_empty())
+    {
+        bail!(
+            "Git does not hold the bytes SVN stores for '{}'; a Git attribute or filter rewrites the file",
+            String::from_utf8_lossy(path)
+        );
+    }
+    let listing = run_git(checkout, &["ls-files", "--stage", "-z"], None)?;
     let mut files: Vec<(String, bool, String)> = Vec::new();
     for record in listing.split(|byte| *byte == 0).filter(|r| !r.is_empty()) {
         let record = std::str::from_utf8(record).context("a path in the commit is not UTF-8")?;
         let (meta, path) = record
             .split_once('\t')
-            .context("unexpected git ls-tree output")?;
+            .context("unexpected git ls-files output")?;
         let mut fields = meta.split(' ');
-        let (Some(mode), Some(_), Some(oid)) = (fields.next(), fields.next(), fields.next()) else {
-            bail!("unexpected git ls-tree output");
+        let (Some(mode), Some(oid), Some("0")) = (fields.next(), fields.next(), fields.next())
+        else {
+            bail!("unexpected git ls-files output");
         };
         if path.contains('\n') {
             bail!("'{path}' holds a line break and cannot be verified");
@@ -113,11 +175,11 @@ pub(crate) fn verify_commit_holds_checkout(checkout: &Path, commit: &str) -> Res
             if parts.peek().is_some()
                 && !std::fs::symlink_metadata(&node).is_ok_and(|meta| meta.is_dir())
             {
-                bail!("'{path}' is in the Git commit and not in the checkout");
+                bail!("'{path}' is staged in Git and not in the checkout");
             }
         }
         let on_disk = std::fs::symlink_metadata(&node)
-            .with_context(|| format!("'{path}' is in the Git commit and not in the checkout"))?;
+            .with_context(|| format!("'{path}' is staged in Git and not in the checkout"))?;
         match mode {
             "120000" => {
                 let target = on_disk
@@ -125,27 +187,34 @@ pub(crate) fn verify_commit_holds_checkout(checkout: &Path, commit: &str) -> Res
                     .is_symlink()
                     .then(|| std::fs::read_link(&node))
                     .transpose()?
-                    .with_context(|| format!("'{path}' is a link in the Git commit only"))?;
+                    .with_context(|| format!("'{path}' is a link in Git only"))?;
                 let blob = run_git(checkout, &["cat-file", "blob", oid], None)?;
                 if blob != target.as_os_str().as_bytes() {
-                    bail!("the link '{path}' has another target in the Git commit than in SVN");
+                    bail!("the link '{path}' has another target in Git than in SVN");
                 }
             }
             "100644" | "100755" => {
                 if !on_disk.is_file() {
-                    bail!("'{path}' is a file in the Git commit only");
+                    bail!("'{path}' is a file in Git only");
                 }
                 if (on_disk.permissions().mode() & 0o111 != 0) != (mode == "100755") {
-                    bail!("'{path}' differs in the executable bit between the Git commit and SVN");
+                    bail!("'{path}' differs in the executable bit between Git and SVN");
                 }
                 files.push((path.to_string(), mode == "100755", oid.to_string()));
             }
-            other => bail!("'{path}' has the unsupported type {other} in the Git commit"),
+            other => bail!("'{path}' has the unsupported type {other} in Git"),
         }
     }
     let names: Vec<u8> = files
         .iter()
-        .flat_map(|(path, _, _)| path.bytes().chain(std::iter::once(b'\n')))
+        // "./" keeps Git from reading a name that starts with a quote as quoted.
+        .flat_map(|(path, _, _)| {
+            b"./"
+                .iter()
+                .copied()
+                .chain(path.bytes())
+                .chain(std::iter::once(b'\n'))
+        })
         .collect();
     let hashed = run_git(
         checkout,
@@ -164,7 +233,7 @@ pub(crate) fn verify_commit_holds_checkout(checkout: &Path, commit: &str) -> Res
         let blob = run_git(checkout, &["cat-file", "blob", oid], None)?;
         if !crate::sync_engine::is_lfs_pointer_for(&blob, &checkout.join(path))? {
             bail!(
-                "the Git commit does not hold the bytes SVN stores for '{path}'; a Git attribute in the repository rewrites the file"
+                "Git does not hold the bytes SVN stores for '{path}'; a Git attribute or filter rewrites the file"
             );
         }
     }
@@ -323,7 +392,7 @@ pub(crate) fn lay_links(_checkout: &Path, links: &Links) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn verify_commit_holds_checkout(_checkout: &Path, _commit: &str) -> Result<()> {
+pub(crate) fn verify_staged_holds_checkout(_checkout: &Path) -> Result<()> {
     bail!("a Team full import cannot be verified on this platform")
 }
 

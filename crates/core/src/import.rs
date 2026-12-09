@@ -3924,6 +3924,10 @@ pub async fn run_full_import(
             // step: an ignore rule held in SVN must not keep SVN content out.
             crate::import_links::stage_everything(&repo_path)
                 .with_context(|| format!("r{rev}: import could not stage the revision"))?;
+            // Read what is staged back against the checkout, which was
+            // verified against SVN, before anything is committed.
+            crate::import_links::verify_staged_holds_checkout(&repo_path)
+                .with_context(|| format!("r{rev}: Git would not hold what SVN stores"))?;
         }
 
         // Update file stats — use current file count (not cumulative)
@@ -3977,7 +3981,20 @@ pub async fn run_full_import(
             let git_client_guard = git_client.lock().unwrap_or_else(|p| p.into_inner());
             git_client_guard.repo_workdir()
         };
-        let commit_result: Result<git2::Oid> = if use_cli && operation_id.is_some() {
+        let commit_result: Result<git2::Oid> = if stored_form {
+            // Exactly the staged and verified index, committed by Git itself.
+            // The library's own staging would drop ignored paths again.
+            crate::import_links::commit_staged(
+                &push_repo_path,
+                &message,
+                (&author_name, &author_email),
+                (
+                    &import_config.committer_name,
+                    &import_config.committer_email,
+                ),
+            )
+            .and_then(|sha| Ok(git2::Oid::from_str(&sha)?))
+        } else if use_cli && operation_id.is_some() {
             import_cli_commit(
                 &push_repo_path,
                 &message,
@@ -4015,14 +4032,6 @@ pub async fn run_full_import(
         match commit_result {
             Ok(oid) => {
                 let sha = oid.to_string();
-                if stored_form {
-                    // Read the commit back against the checkout, which was
-                    // verified against SVN, before the revision is recorded.
-                    crate::import_links::verify_commit_holds_checkout(&repo_path, &sha)
-                        .with_context(|| {
-                            format!("r{rev}: the Git commit does not hold what SVN stores")
-                        })?;
-                }
                 if let (Some(repo), Some(op)) = (&repo_id, &operation_id) {
                     db.note_import_local(repo, op, rev, &sha, count + 1, count + 1)
                         .context("failed to persist local import progress")?;

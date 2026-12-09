@@ -1851,12 +1851,13 @@ async fn team_sync_continues_both_ways_after_an_import_with_links_and_keywords()
     );
 }
 
-/// Run a Team full import of a one-revision SVN tree built by `build`, and return the
-/// outcome with the Git checkout.
+/// Run a Team full import of an SVN history and return the outcome with the Git
+/// checkout. `build` makes the first revision and `later`, if given, the second.
 #[cfg(unix)]
 async fn team_import_of(
     repo_id: &'static str,
     build: impl Fn(&Path, &Path),
+    later: Option<&dyn Fn(&Path)>,
 ) -> (TempDir, std::path::PathBuf, anyhow::Result<ImportOutcome>) {
     assert!(toolchain_available(), "svn, svnadmin and git are required");
     let tmp = TempDir::new().unwrap();
@@ -1868,6 +1869,11 @@ async fn team_import_of(
     build(&wc, &outside);
     run_checked("svn", &wc, &["add", "--force", "--quiet", "."]);
     run_checked("svn", &wc, &["commit", "--quiet", "-m", "r1"]);
+    if let Some(later) = later {
+        later(&wc);
+        run_checked("svn", &wc, &["add", "--force", "--quiet", "."]);
+        run_checked("svn", &wc, &["commit", "--quiet", "-m", "r2"]);
+    }
 
     let git_work = tmp.path().join("git_work");
     let bare = tmp.path().join("origin.git");
@@ -1921,13 +1927,18 @@ async fn team_import_of(
 async fn team_full_import_refuses_a_link_named_like_a_git_rules_file() {
     let _guard = managed_import_test_lock().lock().await;
     for name in [".gitignore", ".gitattributes", ".gitmodules"] {
-        let (_tmp, git_work, outcome) = team_import_of("team-control-link", |wc, outside| {
-            std::fs::write(outside.join("rules"), "hidden.txt\n*.crlf text eol=lf\n").unwrap();
-            std::fs::create_dir_all(wc.join("sub")).unwrap();
-            std::os::unix::fs::symlink(outside.join("rules"), wc.join("sub").join(name)).unwrap();
-            std::fs::write(wc.join("sub/hidden.txt"), "must not go missing\n").unwrap();
-            std::fs::write(wc.join("sub/f.crlf"), "x\r\ny\r\n").unwrap();
-        })
+        let (_tmp, git_work, outcome) = team_import_of(
+            "team-control-link",
+            |wc, outside| {
+                std::fs::write(outside.join("rules"), "hidden.txt\n*.crlf text eol=lf\n").unwrap();
+                std::fs::create_dir_all(wc.join("sub")).unwrap();
+                std::os::unix::fs::symlink(outside.join("rules"), wc.join("sub").join(name))
+                    .unwrap();
+                std::fs::write(wc.join("sub/hidden.txt"), "must not go missing\n").unwrap();
+                std::fs::write(wc.join("sub/f.crlf"), "x\r\ny\r\n").unwrap();
+            },
+            None,
+        )
         .await;
         let error = format!("{:#}", outcome.expect_err("the link must be refused"));
         assert!(
@@ -1948,27 +1959,49 @@ async fn team_full_import_refuses_a_link_named_like_a_git_rules_file() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn team_full_import_reads_each_commit_back_against_svn() {
     let _guard = managed_import_test_lock().lock().await;
-    let (_tmp, git_work, outcome) = team_import_of("team-ignored-paths", |wc, _| {
-        std::fs::write(wc.join(".gitignore"), "ign-link\nignored.txt\nbuild/\n").unwrap();
-        std::fs::write(wc.join("a.txt"), "a\n").unwrap();
-        std::fs::write(wc.join("ignored.txt"), "still SVN content\n").unwrap();
-        std::fs::create_dir_all(wc.join("build")).unwrap();
-        std::fs::write(wc.join("build/out.bin"), [0u8, 1, 2]).unwrap();
-        std::os::unix::fs::symlink("a.txt", wc.join("ign-link")).unwrap();
-    })
+    let (_tmp, git_work, outcome) = team_import_of(
+        "team-ignored-paths",
+        |wc, _| {
+            std::fs::write(wc.join(".gitignore"), "ign-link\nignored.txt\nbuild/\n").unwrap();
+            std::fs::write(wc.join("a.txt"), "a\n").unwrap();
+            std::fs::write(wc.join("ignored.txt"), "still SVN content\n").unwrap();
+            std::fs::create_dir_all(wc.join("build")).unwrap();
+            std::fs::write(wc.join("build/out.bin"), [0u8, 1, 2]).unwrap();
+            std::os::unix::fs::symlink("a.txt", wc.join("ign-link")).unwrap();
+            // Names Git would read as quoted if they were passed to it bare.
+            std::fs::write(wc.join("\"quoted\""), "quoted\r\n").unwrap();
+            std::fs::write(wc.join("\"open"), "open\n").unwrap();
+        },
+        Some(&|wc: &Path| {
+            // Ignored paths that first appear after the first revision.
+            std::fs::write(
+                wc.join(".gitignore"),
+                "ign-link\nignored.txt\nbuild/\n*.log\n",
+            )
+            .unwrap();
+            std::fs::write(wc.join("kept.log"), "a log SVN holds\n").unwrap();
+            std::os::unix::fs::symlink("a.txt", wc.join("link.log")).unwrap();
+            std::fs::write(wc.join("build/later.bin"), [3u8, 4]).unwrap();
+        }),
+    )
     .await;
     assert!(
         matches!(outcome, Ok(ImportOutcome::Completed { .. })),
         "{outcome:?}"
     );
-    let tree = checked_git(&git_work, &["ls-tree", "-r", "HEAD"]);
+    let tree = checked_git(&git_work, &["ls-tree", "-r", "-z", "HEAD"]);
     for (mode, path) in [
         ("100644", "ignored.txt"),
         ("100644", "build/out.bin"),
         ("120000", "ign-link"),
+        ("100644", "kept.log"),
+        ("120000", "link.log"),
+        ("100644", "build/later.bin"),
+        ("100644", "\"quoted\""),
+        ("100644", "\"open"),
     ] {
         assert!(
-            tree.lines()
+            tree.split('\0')
                 .any(|line| line.starts_with(mode) && line.ends_with(&format!("\t{path}"))),
             "{path} is missing from the import:\n{tree}"
         );
@@ -1977,12 +2010,25 @@ async fn team_full_import_reads_each_commit_back_against_svn() {
         checked_git(&git_work, &["status", "--porcelain"]).trim(),
         ""
     );
+    assert_eq!(
+        checked_git(&git_work, &["cat-file", "blob", "HEAD:\"quoted\""]),
+        "quoted\r\n",
+        "a name that starts with a quote holds its own bytes"
+    );
+    assert_eq!(
+        checked_git(&git_work, &["rev-list", "--count", "HEAD"]).trim(),
+        "2"
+    );
 
-    let (_tmp, _git_work, outcome) = team_import_of("team-rewriting-attribute", |wc, _| {
-        std::fs::create_dir_all(wc.join("sub")).unwrap();
-        std::fs::write(wc.join("sub/.gitattributes"), "*.crlf text eol=lf\n").unwrap();
-        std::fs::write(wc.join("sub/f.crlf"), "x\r\ny\r\n").unwrap();
-    })
+    let (_tmp, _git_work, outcome) = team_import_of(
+        "team-rewriting-attribute",
+        |wc, _| {
+            std::fs::create_dir_all(wc.join("sub")).unwrap();
+            std::fs::write(wc.join("sub/.gitattributes"), "*.crlf text eol=lf\n").unwrap();
+            std::fs::write(wc.join("sub/f.crlf"), "x\r\ny\r\n").unwrap();
+        },
+        None,
+    )
     .await;
     let error = format!("{:#}", outcome.expect_err("Git would store other bytes"));
     assert!(
