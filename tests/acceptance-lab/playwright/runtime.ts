@@ -46,6 +46,8 @@ export function importOperationId(value: unknown): string | undefined {
 
 export type Snap = { svn: string; git: string; maps: string; records: string; watermark: string; gitWatermark: string; gitColumn: string };
 // RS199-HARNESS-ASTRA-20261117: additive, source-only until qualified execution.
+export type RemoteTips = { svn: string; git: string };
+
 export type Archive199Side = "git" | "svn";
 export type Archive199Observation = {
   pairId: string;
@@ -771,6 +773,11 @@ scope_column=$(sqlite3 -readonly "$db" "SELECT COUNT(*) FROM pragma_table_info('
 case "$scope_column" in
   0) checkpoint_scope='${safe(pair.id, "repo id")}' ;;
   1)
+    # A removed registration and a present registration without a scope are
+    # different facts. Name the first one; removal cases assert it through
+    # removedRegistration(), which never reads a checkpoint.
+    listed=$(sqlite3 -readonly "$db" "SELECT COUNT(*) FROM repositories WHERE id='${safe(pair.id, "repo id")}';")
+    [ "$listed" = 1 ] || { echo "repository registration ${safe(pair.id, "repo id")} is not listed ($listed rows); assert removal with removedRegistration" >&2; exit 1; }
     checkpoint_scope=$(sqlite3 -readonly "$db" "SELECT scope_uuid FROM repositories WHERE id='${safe(pair.id, "repo id")}';")
     printf '%s\\n' "$checkpoint_scope" | grep -Eq '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' || { echo 'missing or invalid repository scope UUID' >&2; exit 1; }
     ;;
@@ -789,6 +796,46 @@ sqlite3 -readonly "$db" "SELECT COUNT(*) FROM commit_map WHERE repo_id='${pair.i
       gitWatermark: counts[3] || "none",
       gitColumn: counts[4] || "none",
     };
+  }
+
+  /// Remote tips of a pair, without any daemon state. This is the only remote
+  /// observation that still means something after the registration is removed.
+  async remoteTips(pair: Pair): Promise<RemoteTips> {
+    const svn = (await this.observer(`
+set -eu
+svn info --non-interactive \
+  --config-dir "$HOME/.svn" --username svc-sync --password "$SVN_PASSWORD" \
+  --show-item revision ${svnTarget(pair)}
+`)).trim();
+    const git = (await this.observer(`
+set -eu
+auth=$(printf '%s:%s' "$GIT_USER" "$GIT_TOKEN" | base64 | tr -d '\\n')
+git -c http.extraHeader="Authorization: Basic $auth" -c http.sslCAInfo=/certs/ca.crt \
+  ls-remote https://gitea:3000/${pair.gitRepo}.git refs/heads/${safe(pair.gitBranch || "main", "ref")} | awk '{print $1}'
+`)).trim();
+    if (!/^[0-9]+$/.test(svn)) throw new Error(`cannot read the SVN revision of ${pair.id}`);
+    if (!/^[0-9a-f]{40,64}$/.test(git)) throw new Error(`cannot read the Git tip of ${pair.id}`);
+    return {svn, git};
+  }
+
+  /// Positive proof that a registration is gone: no repositories row, not in
+  /// the API list, and no owned workdir. A row that is still present fails
+  /// here, whatever its scope UUID says; snap() keeps failing on a present row
+  /// without a valid scope and on an absent row.
+  async removedRegistration(pair: Pair): Promise<{rows: 0; listed: false; workdir: "absent"}> {
+    const id = safe(pair.id, "repo id");
+    const facts = (await this.sh("reposync", `
+set -eu
+db=/var/lib/reposync/reposync.db
+[ -f "$db" ] || { echo 'cannot read the daemon database' >&2; exit 1; }
+rows=$(sqlite3 -readonly "$db" "SELECT COUNT(*) FROM repositories WHERE id='${id}';")
+if [ -e "/var/lib/reposync/repos/${id}" ]; then workdir=present; else workdir=absent; fi
+printf '%s %s\\n' "$rows" "$workdir"
+`, "root")).trim().split(/\s+/);
+    if (facts[0] !== "0") throw new Error(`registration ${pair.id} is still stored (${facts[0] || "unreadable"} rows)`);
+    if (facts[1] !== "absent") throw new Error(`registration ${pair.id} was removed but its owned workdir is ${facts[1] || "unreadable"}`);
+    if ((await this.repos()).some(repo => repo.id === pair.id)) throw new Error(`registration ${pair.id} is still listed by the API`);
+    return {rows: 0, listed: false, workdir: "absent"};
   }
 
   async expectCredentialDenial(pair: Pair, trigger: () => Promise<void>, protocol: "git" | "svn"): Promise<void> {

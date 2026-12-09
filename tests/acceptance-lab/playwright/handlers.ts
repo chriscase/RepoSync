@@ -113,6 +113,32 @@ async function cancelLiveImport(lab: Lab, op: LabOp): Promise<{pair: Pair; opera
   return {pair, operation};
 }
 
+type RemovalBody = {ok?: unknown; action?: unknown; state?: unknown; registration_listed?: unknown; remote_git?: unknown;
+  remote_svn?: unknown; message?: unknown; error?: unknown; review_required?: unknown; retryable?: unknown;
+  remote_deletion?: unknown; review_pin?: unknown; protocol?: unknown; request_id?: unknown};
+
+// Opted-out managed removal. A worker that still holds the repository answers
+// 202 and keeps the registration; only the terminal 200 is a removal.
+export async function removeKeepingRemotes(lab: Lab, pair: Pair, route: "remove" | "branch-pair" = "remove"): Promise<RemovalBody> {
+  const query = "explicit_remote_deletion_opts=true&delete_git=false&delete_svn=false";
+  let last: {status: number; json: unknown; text: string} | undefined;
+  await lab.waitUntil(async () => {
+    last = route === "remove"
+      ? await lab.api("POST", `/api/repos/${pair.id}/remove?${query}`, {})
+      : await lab.api("DELETE", `/api/repos/${pair.id}/branch-pair?${query}`);
+    if (last.status === 202) return false;
+    if (last.status !== 200) throw new Error(`opted-out removal of ${pair.id} returned ${last.status}: ${last.text.slice(0, 240)}`);
+    return true;
+  }, 120_000);
+  const body = (last?.json ?? {}) as RemovalBody;
+  expect(body).toMatchObject({ok: true, action: "managed_remove", state: "completed", registration_listed: false,
+    remote_git: "untouched", remote_svn: "untouched"});
+  if (route === "branch-pair") {
+    expect(body.remote_deletion).toEqual({explicit_opts: true, delete_git_requested: false, delete_svn_requested: false});
+  }
+  return body;
+}
+
 async function remoteDeleteCase(lab: Lab, op: LabOp): Promise<void> {
   const parent = await own(lab, op);
   const suffix = slug(op.id);
@@ -146,22 +172,68 @@ async function remoteDeleteCase(lab: Lab, op: LabOp): Promise<void> {
     expect(before.registrations.find(row => row.id === child.id)).toMatchObject({parent_id: parent.id,
       git_branch: child.gitBranch, svn_branch: child.svnBranch, git_repo: parent.gitRepo, svn_url: parent.svnUrl});
   }
-  const remove = async (pair: Pair, requested: boolean) => {
-    const response = await lab.api("DELETE", `/api/repos/${pair.id}/branch-pair?explicit_remote_deletion_opts=true&delete_git=${requested}&delete_svn=${requested}`);
-    lab.observation(`${parent.name}-delete-response-${requested ? "opted-in" : "opted-out"}`, {pair, requested, response});
-    expect(response.status).toBe(200);
-    expect(response.json).toMatchObject({ok: true, registration_listed: false, warnings: [], remote_deletion: {
-      explicit_opts: true, delete_git_requested: requested, delete_svn_requested: requested,
-      git_ref: requested ? pair.gitBranch : "", svn_path: requested ? pair.svnBranch : "",
-    }});
-  };
-  // First hard-remove one managed registration while explicitly keeping both
-  // remotes. The later opted-in deletion must preserve these orphaned remotes too.
-  await remove(kept, false);
+
+  // 1. Opted out: the registration goes, both remotes stay.
+  const keptResponse = await removeKeepingRemotes(lab, kept, "branch-pair");
+  await lab.removedRegistration(kept);
   const optedOut = await read();
-  lab.observation(`${parent.name}-delete-opted-out`, {parent, kept, target, sibling, before, after: optedOut});
+  lab.observation(`${parent.name}-delete-opted-out`, {parent, kept, target, sibling, response: keptResponse, before, after: optedOut});
   expect(optedOut).toEqual({...before, registrations: before.registrations.filter(row => row.id !== kept.id)});
-  await remove(target, true);
+
+  // 2. The pre-review opt-in spelling deletes nothing. It names the reviewed
+  // route, and the registration, remotes, and checkpoints stay as they were.
+  const legacy = await lab.api("DELETE", `/api/repos/${target.id}/branch-pair?explicit_remote_deletion_opts=true&delete_git=true&delete_svn=true`);
+  lab.observation(`${parent.name}-delete-unreviewed-opt-in`, {target, response: legacy});
+  expect(legacy.status).toBe(409);
+  expect(legacy.json).toMatchObject({ok: false, action: "managed_remove", state: "blocked", remote_git: "untouched",
+    remote_svn: "untouched", registration_listed: true, retryable: false, review_required: true,
+    remote_deletion: {explicit_opts: true, delete_git_requested: true, delete_svn_requested: true}});
+  expect(String((legacy.json as RemovalBody).message)).toContain("/removal/review");
+  expect(await read()).toEqual(optedOut);
+  const targetBefore = await lab.snap(target);
+
+  // 3. Reviewed opt-in: review the exact targets, then approve that review.
+  const choices = {delete_git: true, delete_svn: true};
+  const review = await lab.api("POST", `/api/repos/${target.id}/removal/review`, choices);
+  lab.observation(`${parent.name}-delete-review`, {target, response: review});
+  if (review.status !== 200) throw new Error(`removal review returned ${review.status}: ${review.text.slice(0, 300)}`);
+  const reviewed = review.json as {ok?: unknown; action?: unknown; protocol?: unknown; repo_id?: unknown; review_pin?: unknown;
+    delete_git?: unknown; delete_svn?: unknown; archive_pair?: unknown;
+    git?: {reference?: unknown; expected_sha?: unknown} | null;
+    svn?: {branch_path?: unknown; base_revision?: unknown; expected_present?: unknown; url?: unknown} | null};
+  expect(reviewed).toMatchObject({ok: true, action: "reviewed_removal", protocol: 2, repo_id: target.id,
+    delete_git: true, delete_svn: true, archive_pair: false});
+  expect(typeof reviewed.review_pin === "string" && reviewed.review_pin.length > 0).toBe(true);
+  expect(reviewed.git).toMatchObject({reference: `refs/heads/${target.gitBranch}`, expected_sha: targetBefore.git});
+  expect(reviewed.svn).toMatchObject({url: `${parent.svnUrl}/${target.svnBranch}`, expected_present: true});
+  // A review is read-only.
+  expect(await read()).toEqual(optedOut);
+  expect(await lab.snap(target)).toEqual(targetBefore);
+
+  // A different choice set under that pin is refused before any effect.
+  const mismatched = await lab.api("POST", `/api/repos/${target.id}/removal/approve`, {delete_git: true, delete_svn: false,
+    review_pin: reviewed.review_pin, request_id: `lab-${suffix}-mismatch`});
+  lab.observation(`${parent.name}-delete-mismatched-approval`, {target, response: mismatched});
+  expect(mismatched.status).toBe(409);
+  expect(mismatched.json).toMatchObject({ok: false, state: "blocked", registration_listed: true});
+  expect(await read()).toEqual(optedOut);
+
+  const approval = {...choices, review_pin: reviewed.review_pin, request_id: `lab-${suffix}-approve`};
+  let approved: {status: number; json: unknown; text: string} | undefined;
+  await lab.waitUntil(async () => {
+    approved = await lab.api("POST", `/api/repos/${target.id}/removal/approve`, approval);
+    const body = approved.json as RemovalBody | null;
+    if (approved.status === 200) return true;
+    // A cycle that holds the repository leaves the same request queued.
+    const busy = approved.status === 202 || (approved.status === 409 && /repository is busy/.test(String(body?.message ?? "")));
+    if (!busy) throw new Error(`reviewed removal approval returned ${approved.status}: ${approved.text.slice(0, 300)}`);
+    return false;
+  }, 120_000);
+  lab.observation(`${parent.name}-delete-approval`, {target, response: approved});
+  expect(approved?.json).toMatchObject({ok: true, action: "managed_remove", state: "completed", registration_listed: false,
+    remote_git: "deleted", remote_svn: "deleted", protocol: 2, request_id: approval.request_id, review_pin: reviewed.review_pin});
+  await lab.removedRegistration(target);
+
   const after = await read();
   const revision = String(Number(optedOut.parent.svn) + 1);
   const svnLog = await lab.svnRevisionLog(parent, revision);
@@ -179,7 +251,105 @@ async function remoteDeleteCase(lab: Lab, op: LabOp): Promise<void> {
     action: match[1].match(/\baction="([A-Z])"/)?.[1], path: match[2],
   }));
   expect(changes).toEqual([{action: "D", path: `/${target.svnBranch}`}]);
-  lab.pass("Managed child deletion kept Git/SVN remotes when opted out, then removed exactly the opted-in ref/path; parent, sibling, kept remotes and checkpoints stayed intact");
+
+  // The same approval again is the same finished operation, not a second deletion.
+  const repeat = await lab.api("POST", `/api/repos/${target.id}/removal/approve`, approval);
+  lab.observation(`${parent.name}-delete-approval-repeat`, {target, response: repeat});
+  if (repeat.status === 200) expect(repeat.json).toMatchObject({ok: true, state: "completed", registration_listed: false});
+  else expect([404, 409]).toContain(repeat.status);
+  expect(await read()).toEqual(after);
+  lab.pass("Managed child removal kept both remotes when opted out; the unreviewed opt-in was refused with nothing changed; the reviewed and approved removal deleted exactly the target ref and path in one SVN revision; parent, sibling, kept remotes and checkpoints stayed intact");
+}
+
+// Opted-out managed removal of one registration, observed from outside the
+// daemon. The registration must be gone; the remotes must be what they were.
+async function managedRemoveCase(lab: Lab, op: LabOp): Promise<void> {
+  const root = await own(lab, op);
+  const suffix = slug(op.id);
+  // PAIR-MANAGED-REMOVE and WEB-DELETE-NAV remove a child and keep a parent
+  // and a sibling; the deep-link case removes the pair it was just looking at.
+  const family = op.id !== "WEB-BACK-RELOAD-DEEPLINK";
+  const target = family ? await lab.createChildPair(root, `gone${suffix}`) : root;
+  const sibling = family ? await lab.createChildPair(root, `stay${suffix}`) : undefined;
+  const survivors = family && sibling ? [root, sibling] : [];
+  const read = async () => ({
+    target: await lab.remoteTips(target),
+    targetBytes: {svn: await lab.svnBytes(target, "README.txt"), git: await lab.gitBytes(target, "README.txt")},
+    heads: await lab.gitRemoteHeads(root),
+    survivors: await Promise.all(survivors.map(async pair => ({id: pair.id, snap: await lab.snap(pair)}))),
+    listed: (await lab.repos()).filter(row => row.id === root.id || row.parent_id === root.id).map(row => row.id).sort(),
+  });
+  // The registration is present and scoped before removal: snap() must read it.
+  await lab.snap(target);
+  const before = await read();
+  expect(before.listed).toContain(target.id);
+
+  const web = op.id === "WEB-DELETE-NAV" || op.id === "WEB-BACK-RELOAD-DEEPLINK";
+  const detailPath = `/api/repos/${target.id}`;
+  if (web) {
+    await lab.uiLogin(lab.adminUser, lab.adminPassword);
+    if (op.id === "WEB-BACK-RELOAD-DEEPLINK") await lab.page.goto("/repos");
+    await lab.page.goto(`/repos/${target.id}`);
+    await expect(lab.page.getByTestId("repo-detail-heading")).toBeVisible({timeout: 30_000});
+  }
+
+  const removed = await removeKeepingRemotes(lab, target);
+  await lab.removedRegistration(target);
+  const after = await read();
+  lab.observation(`${root.name}-managed-remove`, {target, response: removed, before, after});
+  expect(after).toEqual({...before, listed: before.listed.filter(id => id !== target.id)});
+  // The scoped snapshot refuses a removed registration instead of inventing checkpoints.
+  await expect(lab.snap(target)).rejects.toThrow(/is not listed/);
+
+  // A repeated request finds the finished removal. It must not touch a remote.
+  const repeat = await lab.api("POST", `/api/repos/${target.id}/remove?explicit_remote_deletion_opts=true&delete_git=false&delete_svn=false`, {});
+  lab.observation(`${root.name}-managed-remove-repeat`, {target, response: repeat});
+  if (repeat.status === 200) {
+    expect(repeat.json).toMatchObject({ok: true, state: "completed", registration_listed: false, remote_git: "untouched", remote_svn: "untouched"});
+  } else expect(repeat.status).toBe(404);
+  await lab.removedRegistration(target);
+  expect(await read()).toEqual(after);
+
+  if (web) {
+    const page = lab.page;
+    const missing = page.getByTestId("repo-not-found");
+    if (op.id === "WEB-DELETE-NAV") {
+      // The page that was showing the pair learns of the removal by itself.
+      await expect(missing).toBeVisible({timeout: 30_000});
+    } else {
+      await page.reload();
+      await expect(missing).toBeVisible({timeout: 30_000});
+      await page.goBack();
+      await expect(page).toHaveURL(/\/repos\/?$/);
+      await expect(missing).toHaveCount(0);
+      await page.goForward();
+      await expect(missing).toBeVisible({timeout: 30_000});
+      // A stale deep link opened fresh.
+      await page.goto(`/repos/${target.id}`);
+      await expect(missing).toBeVisible({timeout: 30_000});
+    }
+    await expect(page.getByRole("heading", {name: "Repository not found"})).toBeVisible();
+    // The detail read stops once the registration is known to be gone. The
+    // live page polls every 5 seconds, so two reads in 12 seconds is polling.
+    let detailReads = 0;
+    const count = (request: {url(): string; method(): string}) => {
+      if (request.method() === "GET" && new URL(request.url()).pathname === detailPath) detailReads += 1;
+    };
+    page.on("request", count);
+    await page.waitForTimeout(12_000);
+    page.off("request", count);
+    lab.observation(`${root.name}-removed-page-polling`, {detailPath, detailReads, windowMs: 12_000});
+    if (detailReads > 1) throw new Error(`the removed pair's page read ${detailPath} ${detailReads} times in 12 seconds after it was known missing`);
+    await page.getByTestId("repo-not-found-repositories").click();
+    await expect(page).toHaveURL(/\/repos\/?$/);
+    await expect(missing).toHaveCount(0);
+    if (family) {
+      await page.goto(`/repos/${root.id}`);
+      await expect(page.getByTestId("repo-detail-heading")).toBeVisible({timeout: 30_000});
+    }
+    expect(await read()).toEqual(after);
+  }
+  lab.pass(`${op.id} removed registration ${target.id} with its owned workdir; SVN stayed at r${after.target.svn} and Git at ${after.target.git}${family ? "; parent and sibling registrations, remotes and checkpoints unchanged" : ""}; a repeated request changed nothing`);
 }
 
 // #199 is a separate disposition: never reuse the legacy remote-delete helper.
@@ -1125,31 +1295,24 @@ rm -f "$body" "$body.err" "$meta"
       lab.pass(`refresh preview returned ${response.status}`);
       return;
     }
-    case "PAIR-DISABLE":
-    case "PAIR-LEGACY-ROOT-DELETE":
     case "PAIR-MANAGED-REMOVE":
     case "WEB-DELETE-NAV":
-    case "WEB-BACK-RELOAD-DEEPLINK": {
+    case "WEB-BACK-RELOAD-DEEPLINK":
+      await managedRemoveCase(lab, op);
+      return;
+    case "PAIR-DISABLE":
+    case "PAIR-LEGACY-ROOT-DELETE": {
       const pair = await own(lab, op);
       const before = await lab.snap(pair);
       if (op.id === "PAIR-DISABLE") {
         const disabled = await lab.api("POST", `/api/repos/${pair.id}/disable`, {});
         if (disabled.status >= 400) throw new Error(`disable ${disabled.status}`);
-      } else if (op.id === "PAIR-LEGACY-ROOT-DELETE") {
+      } else {
         const deleted = await lab.api("DELETE", `/api/repos/${pair.id}`);
         if (deleted.status >= 400) throw new Error(`legacy delete ${deleted.status}`);
-      } else if (op.id === "PAIR-MANAGED-REMOVE" || op.id === "WEB-DELETE-NAV" || op.id === "WEB-BACK-RELOAD-DEEPLINK") {
-        const removed = await lab.api("POST", `/api/repos/${pair.id}/remove?explicit_remote_deletion_opts=true&delete_git=false&delete_svn=false`, {});
-        if (removed.status >= 400) throw new Error(`remove ${removed.status} ${removed.text.slice(0, 200)}`);
       }
       const after = await lab.snap(pair);
       if (after.svn !== before.svn) throw new Error("remote svn revision changed during disable/remove");
-      if (op.id === "WEB-DELETE-NAV" || op.id === "WEB-BACK-RELOAD-DEEPLINK") {
-        await lab.uiLogin(lab.adminUser, lab.adminPassword);
-        await lab.page.goto(`/repos/${pair.id}`);
-        await lab.page.reload();
-        await expect(lab.page.getByText(/not found|removed|unavailable|Repositories/i).first()).toBeVisible();
-      }
       lab.pass(`${op.id} left the SVN revision at ${after.svn}`);
       return;
     }
@@ -1449,21 +1612,34 @@ reposync personal --personal-config /var/lib/reposync/personal-${name}/personal.
     }
     case "LAB_SCOPES": {
       const pair = await own(lab, op);
-      await lab.api("PUT", `/api/repos/${pair.id}`, { blocked_patterns: "secret-*" });
-      await lab.commitGit(pair, "printf 'hidden\\n' > secret-note.txt\nprintf 'open\\n' > open.txt\ngit add secret-note.txt open.txt\ngit commit -m scope\n");
-      await lab.triggerGit(pair.gitRepo);
-      await lab.waitUntil(async () => {
-        try { return (await lab.svnBytes(pair, "open.txt")).includes("open"); } catch { return false; }
-      });
-      let blocked = false;
-      try {
-        const hidden = await lab.svnBytes(pair, "secret-note.txt");
-        blocked = !hidden.includes("hidden");
-      } catch {
-        blocked = true;
+      // The stored rule is a JSON array of patterns, as the settings page
+      // writes it. A bare pattern string is not a rule list: the daemon then
+      // refuses to sync the repository at all.
+      const rules = JSON.stringify(["secret-*"]);
+      const configured = await lab.api("PUT", `/api/repos/${pair.id}`, { blocked_patterns: rules });
+      if (configured.status !== 200) throw new Error(`blocked pattern update returned ${configured.status}: ${configured.text.slice(0, 200)}`);
+      const stored = await lab.sqlRows(`SELECT blocked_patterns FROM repositories WHERE id='${pair.id}';`);
+      if (stored.length !== 1 || stored[0].blocked_patterns !== rules) throw new Error("blocked pattern rule was not stored as sent");
+      const before = await lab.snap(pair);
+      const sha = await lab.commitGit(pair, "printf 'hidden\\n' > secret-note.txt\nprintf 'open\\n' > open.txt\ngit add secret-note.txt open.txt\ngit commit -m scope\n");
+      const status = await lab.triggerGit(pair.gitRepo);
+      if (status !== 200) throw new Error(`Git webhook returned ${status}`);
+      await lab.waitUntil(async () => await lab.svnBytesOrMissing(pair, "open.txt") === "open\n"
+        && await lab.appliedReceiptCount(pair, "git_to_svn", sha) === "1");
+      await requireRepeatIdle(lab, pair);
+      await lab.assertSingleReceipt(pair, "git_to_svn", sha);
+      // Absence is a successful read of the branch that does not list the path.
+      if (await lab.svnBytesOrMissing(pair, "secret-note.txt") !== null) throw new Error("blocked path was published to SVN");
+      if (await lab.svnBytes(pair, "open.txt") !== "open\n") throw new Error("the open path lost its bytes");
+      if (await lab.gitBytes(pair, "secret-note.txt") !== "hidden\n") throw new Error("the Git side lost the blocked file");
+      const after = await lab.snap(pair);
+      if (Number(after.svn) <= Number(before.svn)) throw new Error(`the open path did not produce an SVN revision after r${before.svn}`);
+      const filtered = await lab.sqlRows(`SELECT action,success,details FROM audit_log WHERE git_sha='${sha}' AND action LIKE 'path_violation_%';`);
+      lab.observation(`${pair.name}-blocked-path`, {sha, before, after, filtered});
+      if (filtered.length !== 1 || filtered[0].action !== "path_violation_filtered" || !String(filtered[0].details).includes("secret-note.txt")) {
+        throw new Error(`blocked path has no single filter record naming it: ${JSON.stringify(filtered).slice(0, 300)}`);
       }
-      if (!blocked) throw new Error("blocked path was published");
-      lab.pass("open path published and secret-* did not");
+      lab.pass(`open.txt reached SVN r${after.svn} once; secret-note.txt matched secret-* and is absent from SVN; the filter is recorded for ${sha.slice(0, 12)}; the repeat wrote nothing`);
       return;
     }
     case "WEB-SETUP": {
