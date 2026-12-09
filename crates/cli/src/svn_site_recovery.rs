@@ -1,0 +1,173 @@
+//! Site-level form of `recover-svn-lineage`: every registered pair of one
+//! stopped legacy installation is verified and enrolled together.
+use std::ffi::OsStr;
+use std::path::Path;
+
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use reposync_core::db::legacy_site_enrollment::{
+    prepare_site_cutover, read_offline_site_inputs, LegacySitePins, SiteTransport, REFUSED_PREFIX,
+};
+use reposync_core::errors::DatabaseError;
+use reposync_core::legacy_site_recovery::{SitePairOutcome, SiteRefusal, VerifiedSite};
+
+use crate::svn_recovery_args::{RecoveryInputs, SiteInputs};
+
+fn refusal(reason: SiteRefusal) -> anyhow::Error {
+    anyhow!(
+        "Site verification refused ({}): {} Nothing was written. See docs/troubleshooting.md.",
+        reason.name(),
+        reason.explain()
+    )
+}
+
+fn database_failure(error: DatabaseError) -> anyhow::Error {
+    // Only fixed refusal names cross this boundary. Raw SQLite and VCS
+    // diagnostics can contain private locations.
+    if let DatabaseError::Other(message) = &error {
+        if let Some(reason) = message
+            .strip_prefix(REFUSED_PREFIX)
+            .and_then(SiteRefusal::from_name)
+        {
+            return refusal(reason);
+        }
+        for prefix in [
+            "historical lineage enrollment refused: ",
+            "registered lineage verification refused: ",
+        ] {
+            if let Some(reason) = message.strip_prefix(prefix) {
+                return anyhow!("Site verification refused: {reason} Nothing was written.");
+            }
+        }
+    }
+    anyhow!("Cannot read or claim the stopped installation. Check the database, its schema and that the old service is stopped. Nothing was written.")
+}
+
+fn report(site: &VerifiedSite) -> usize {
+    println!("Known-good original installation before replacement");
+    match site.svn_uuid() {
+        Some(uuid) => println!(
+            "One SVN repository (UUID {}), every pair read at r{}.",
+            uuid.escape_debug(),
+            site.reviewed_svn_floor()
+        ),
+        None => println!("The SVN repository could not be pinned."),
+    }
+    let mut refused = 0;
+    for report in site.reports() {
+        println!(
+            "Pair {}  SVN {}  Git refs/heads/{}",
+            report.repo_id.escape_debug(),
+            report.svn_branch.escape_debug(),
+            report.git_branch.escape_debug()
+        );
+        match &report.outcome {
+            SitePairOutcome::Verified(proof) => {
+                let lineage = &proof.lineage;
+                match (&lineage.copy_from_path, lineage.copy_from_rev) {
+                    (Some(path), Some(revision)) => println!(
+                        "  verified: branch created at r{} as a copy of {}@{} (pair {}), Git fork {}",
+                        lineage.incarnation_created_rev,
+                        path.escape_debug(),
+                        revision,
+                        proof.lineage_parent.as_deref().unwrap_or("-").escape_debug(),
+                        proof.fork_git_sha.as_deref().unwrap_or("-")
+                    ),
+                    _ => println!(
+                        "  verified: branch created at r{}",
+                        lineage.incarnation_created_rev
+                    ),
+                }
+                println!(
+                    "  {} retained records; SVN r{} equals Git commit {}; {} later SVN revisions wait for resumed sync",
+                    proof.record_count,
+                    proof.frontier_svn_rev,
+                    proof.git_tip,
+                    proof.pending_svn_revisions
+                );
+            }
+            SitePairOutcome::NoHistory => {
+                println!("  no retained history: nothing to enroll for this pair")
+            }
+            SitePairOutcome::Refused(reason) => {
+                refused += 1;
+                println!("  REFUSED ({}): {}", reason.name(), reason.explain());
+            }
+        }
+    }
+    refused
+}
+
+pub(crate) async fn run(inputs: SiteInputs, reviewed: Option<(i64, String)>) -> Result<()> {
+    ensure!(
+        inputs.database.file_name() == Some(OsStr::new("reposync.db")),
+        "supply the original data directory's reposync.db"
+    );
+    // The same key placement rules as the single-pair workflow.
+    let key_inputs = RecoveryInputs {
+        database: inputs.database.clone(),
+        pair: String::new(),
+        git_mirror: inputs.git_mirror.clone(),
+        review_key_file: inputs.review_key_file.clone(),
+        svn_backup: None,
+        historical_root_url: None,
+    };
+    let review_key = key_inputs.review_key()?;
+    let (pins, transport) = read_offline_site_inputs(&inputs.database, review_key.as_ref())
+        .map_err(database_failure)?;
+    let floor = reviewed.as_ref().map(|(revision, _)| *revision);
+    let site = transport
+        .verify(&pins, &inputs.git_mirror, floor)
+        .await
+        .map_err(|e| {
+            refusal(SiteRefusal::classify(
+                &e,
+                SiteRefusal::SourceChangedDuringReview,
+            ))
+        })?;
+    let refused = report(&site);
+    let Some(digest) = site.review_sha256() else {
+        bail!(
+            "Site verification refused: {refused} of {} pairs could not be verified. Nothing was written.",
+            site.reports().len()
+        );
+    };
+    let Some((_, reviewed)) = reviewed else {
+        println!("Review digest: r{}.{}", site.reviewed_svn_floor(), digest);
+        println!("Site preview complete. No database or repository change was made.");
+        return Ok(());
+    };
+    ensure!(
+        digest == reviewed,
+        "review digest no longer matches the current evidence; run site-preview again"
+    );
+    let runtime = tokio::runtime::Handle::current();
+    let enrolled = tokio::task::spawn_blocking(move || {
+        let parent = inputs.database.parent().unwrap_or_else(|| Path::new("."));
+        let data_dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let review_key = key_inputs
+            .review_key()
+            .map_err(|_| DatabaseError::Other("cannot reopen the private review key".into()))?;
+        let verify = |pins: &LegacySitePins, transport: &SiteTransport| {
+            runtime
+                .block_on(transport.verify(pins, &inputs.git_mirror, floor))
+                .map_err(|e| {
+                    DatabaseError::Other(format!(
+                        "{REFUSED_PREFIX}{}",
+                        SiteRefusal::classify(&e, SiteRefusal::SourceChangedDuringReview)
+                    ))
+                })
+        };
+        prepare_site_cutover(data_dir, &reviewed, review_key.as_ref(), verify)
+    })
+    .await
+    .context("site verification worker stopped")?
+    .map_err(database_failure)?;
+    println!(
+        "Site enrolled: {enrolled} pairs recorded in one transaction. Every pair remains paused."
+    );
+    Ok(())
+}

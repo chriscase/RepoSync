@@ -676,6 +676,61 @@ impl Site {
         .unwrap();
     }
 
+    /// Every file of the pair's SVN branch at HEAD and of its Git branch tip.
+    pub fn sides(&self, pair: &str) -> [std::collections::BTreeMap<String, Vec<u8>>; 2] {
+        let pair = self.pair(pair);
+        let root = self
+            .tmp
+            .path()
+            .join(format!("sides-{}", uuid::Uuid::new_v4()));
+        let (svn, git) = (root.join("svn"), root.join("git"));
+        std::fs::create_dir_all(&git).unwrap();
+        run(
+            "svn",
+            None,
+            &[
+                "export",
+                "-q",
+                &self.branch_url(&pair.svn_branch),
+                svn.to_str().unwrap(),
+            ],
+        );
+        run(
+            "git",
+            Some(&self.bare),
+            &[
+                &format!("--work-tree={}", git.display()),
+                "checkout",
+                "-q",
+                "-f",
+                &format!("refs/heads/{}", pair.git_branch),
+                "--",
+                ".",
+            ],
+        );
+        fn files(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    files(root, &path, out);
+                } else {
+                    let name = path
+                        .strip_prefix(root)
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .to_owned();
+                    out.insert(name, std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        [svn, git].map(|dir| {
+            let mut out = Default::default();
+            files(&dir, &dir, &mut out);
+            out
+        })
+    }
+
     /// Pause every pair the way an operator does before stopping the service.
     pub fn pause_all(&self) {
         self.conn()
@@ -712,25 +767,35 @@ impl Site {
         site.svn_commit("main", "c.txt", "company main\n");
         site.git_commit("main", "d.txt", "team main\n");
         site.legacy_cycle("main");
-        for (parent, name) in [
-            ("main", "release-1"),
-            ("main", "release-2"),
-            ("release-1", "hotfix-1"),
-            ("main", "feature-x"),
-            ("main", "feature-y"),
+        // Each branch pair ends in a different stored cursor shape.
+        for (parent, name, company, team) in [
+            ("main", "release-1", true, true),
+            ("main", "release-2", true, true),
+            ("release-1", "hotfix-1", true, false),
+            ("main", "feature-x", false, true),
+            ("main", "feature-y", false, false),
         ] {
             site.create_branch_pair(parent, name);
-            site.svn_commit(name, &format!("{name}-svn.txt"), "company branch\n");
-            site.legacy_cycle(name);
-            site.git_commit(name, &format!("{name}-git.txt"), "team branch\n");
-            site.legacy_cycle(name);
+            if company {
+                site.svn_commit(name, &format!("{name}-svn.txt"), "company branch\n");
+                site.legacy_cycle(name);
+            }
+            if team {
+                site.git_commit(name, &format!("{name}-git.txt"), "team branch\n");
+                site.legacy_cycle(name);
+            }
             // Trunk moves on between branches, so each copy has another source revision.
             site.svn_commit("main", "a.txt", &format!("after {name}\n"));
             site.legacy_cycle("main");
         }
-        // The last operation differs by pair: SVN to Git, or Git to SVN.
-        site.svn_commit("feature-x", "late.txt", "company late\n");
-        site.legacy_cycle("feature-x");
+        // release-2 last published from SVN to Git, release-1 from Git to SVN.
+        site.svn_commit("release-2", "late.txt", "company late\n");
+        site.legacy_cycle("release-2");
+        // Trunk had work on both sides in its last cycle. The old engine then
+        // leaves its Git cursor on the team commit, below the branch tip.
+        site.svn_commit("main", "e.txt", "company same cycle\n");
+        site.git_commit("main", "f.txt", "team same cycle\n");
+        site.legacy_cycle("main");
         site.pause_all();
         site.refresh_mirror();
         site

@@ -17,6 +17,7 @@ use crate::db::lineage_checkpoints::{
     observed_svn_identity_from_history, observed_svn_identity_path, CanonicalLineage,
     LiveSvnIdentity,
 };
+use crate::legacy_site_recovery::SiteRefusal;
 use crate::pair_refresh::git_sources::require_historical_git_tip;
 use crate::pair_refresh::publication::require_complete_git_graph;
 use crate::pair_refresh::svn_preparation::{verify_refresh_svn_tree, visible_checkout_properties};
@@ -251,11 +252,11 @@ pub(crate) fn mapped_trees(pair: &LegacyPairPins, mirror: &Path) -> Result<Vec<O
     Ok(trees)
 }
 
-struct SvnEvidence {
-    identity: LiveSvnIdentity,
+pub(crate) struct SvnEvidence {
+    pub identity: LiveSvnIdentity,
     head: i64,
-    log: String,
-    snapshots: String,
+    pub log: String,
+    pub snapshots: String,
     branch_revisions: usize,
 }
 
@@ -283,7 +284,6 @@ pub(crate) async fn branch_log_at(
     svn_branch: &str,
     copied_origin: bool,
 ) -> Result<BranchLog> {
-    use crate::legacy_site_recovery::SiteRefusal;
     let head = info.latest_rev;
     let branch = format!("/{svn_branch}");
     let xml = client.copy_history_xml_at_rev(head, true).await?;
@@ -464,7 +464,7 @@ async fn history_at_head(
     })
 }
 
-async fn observe_svn(
+pub(crate) async fn observe_svn(
     client: &SvnClient,
     root: &str,
     pair: &LegacyPairPins,

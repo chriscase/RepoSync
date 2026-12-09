@@ -12,6 +12,7 @@ mod status;
 mod svn_hook;
 mod svn_recovery;
 mod svn_recovery_args;
+mod svn_site_recovery;
 mod sync_now_guard;
 mod upgrade_preflight;
 

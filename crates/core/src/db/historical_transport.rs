@@ -56,6 +56,30 @@ impl RegisteredTransport {
     }
 }
 
+impl RegisteredTransport {
+    /// An isolated client for this pair's registered SVN branch.
+    pub(crate) fn svn_client(&self) -> anyhow::Result<crate::svn::SvnClient> {
+        let url = crate::legacy_svn_recovery::branch_url(&self.pair)?;
+        Ok(crate::svn::SvnClient::new_isolated_refresh(
+            &url,
+            &self.svn_username,
+            self.svn_password.as_deref(),
+        )?)
+    }
+    pub(crate) fn pair(&self) -> &LegacyPairPins {
+        &self.pair
+    }
+    pub(crate) fn git_url(&self) -> &str {
+        &self.git_url
+    }
+    pub(crate) fn git_token(&self) -> Option<&str> {
+        self.git_token.as_deref()
+    }
+    pub(crate) fn context_digest(&self) -> Option<&str> {
+        self.context_digest.as_deref()
+    }
+}
+
 fn refuse(message: &str) -> DatabaseError {
     DatabaseError::Other(message.to_owned())
 }
@@ -94,14 +118,46 @@ fn root_secret(
     prefix: &str,
     repo_id: &str,
 ) -> Result<Option<Secret>, DatabaseError> {
-    // Only root registrations are eligible. As in the ordinary resolver, a
-    // present per-repository key takes precedence over the installation key.
-    let key = format!("{prefix}_{repo_id}");
-    let selected = conn
+    // As in the ordinary resolver, a present per-repository key takes
+    // precedence, then each ancestor's key for a branch pair, then the
+    // installation key. A root registration has no ancestors.
+    let mut owner = Some(repo_id.to_owned());
+    let mut visited = std::collections::BTreeSet::new();
+    while let Some(id) = owner.filter(|id| visited.insert(id.clone())) {
+        let key = format!("{prefix}_{id}");
+        let selected = conn
+            .query_row(
+                "SELECT key,value,updated_at FROM kv_state WHERE key=?1",
+                [&key],
+                |r| {
+                    Ok(Secret {
+                        key: r.get(0)?,
+                        value: r.get(1)?,
+                        updated: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?;
+        match selected {
+            Some(s) if s.value.is_empty() => {
+                return Err(refuse("registered read credential was explicitly revoked"))
+            }
+            Some(s) => return Ok(Some(s)),
+            None => {}
+        }
+        owner = conn
+            .query_row(
+                "SELECT parent_id FROM repositories WHERE id=?1",
+                [&id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+    }
+    let global = conn
         .query_row(
-            "SELECT key,value,updated_at FROM kv_state WHERE key IN (?1,?2)
-         ORDER BY CASE key WHEN ?1 THEN 0 ELSE 1 END LIMIT 1",
-            [&key, prefix],
+            "SELECT key,value,updated_at FROM kv_state WHERE key=?1",
+            [prefix],
             |r| {
                 Ok(Secret {
                     key: r.get(0)?,
@@ -111,13 +167,7 @@ fn root_secret(
             },
         )
         .optional()?;
-    match selected {
-        Some(s) if s.value.is_empty() && s.key == key => {
-            Err(refuse("registered read credential was explicitly revoked"))
-        }
-        Some(s) if s.value.is_empty() => Ok(None),
-        s => Ok(s),
-    }
+    Ok(global.filter(|s| !s.value.is_empty()))
 }
 
 fn network_context(
@@ -329,6 +379,8 @@ mod tests {
     fn authenticated_review_binds_the_selected_root_secret_and_its_source() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE kv_state(key TEXT PRIMARY KEY,value TEXT,updated_at TEXT);
+            CREATE TABLE repositories(id TEXT PRIMARY KEY,parent_id TEXT);
+            INSERT INTO repositories VALUES('retained',NULL),('child','retained'),('grandchild','child');
             INSERT INTO kv_state VALUES('secret_git_token','test-global','t');
             INSERT INTO kv_state VALUES('encryption_key','0000000000000000000000000000000000000000000000000000000000000000','t');").unwrap();
         let selected = || {
@@ -344,6 +396,19 @@ mod tests {
         )
         .unwrap();
         assert_ne!(global, digest());
+        // A branch pair inherits the nearest ancestor's key, as the ordinary
+        // resolver does, and a revoked ancestor key revokes it too.
+        let inherited = |id| root_secret(&conn, "secret_git_token", id).unwrap().unwrap();
+        assert_eq!(inherited("grandchild").key, "secret_git_token_retained");
+        conn.execute_batch(
+            "INSERT INTO kv_state VALUES('secret_git_token_child','test-child','t')",
+        )
+        .unwrap();
+        assert_eq!(inherited("grandchild").value, "test-child");
+        assert_eq!(inherited("retained").key, "secret_git_token_retained");
+        conn.execute_batch("UPDATE kv_state SET value='' WHERE key='secret_git_token_child'")
+            .unwrap();
+        assert!(root_secret(&conn, "secret_git_token", "grandchild").is_err());
         let scoped = digest();
         conn.execute_batch(
             "UPDATE kv_state SET updated_at='u' WHERE key='secret_git_token_retained'",
