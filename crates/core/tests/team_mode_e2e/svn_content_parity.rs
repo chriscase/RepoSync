@@ -2381,3 +2381,45 @@ async fn an_operation_journalled_in_the_older_form_still_resumes() {
     assert_sides_equal(&pair, "resumed operation");
     assert_quiet(&pair, "resumed operation").await;
 }
+
+/// A skip left SVN with a folder where Git had a file. A later Git commit that turns
+/// the file into a folder adds to SVN's folder, and the commit verifies: SVN's other
+/// files in that folder are kept and expected.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_git_folder_over_a_folder_svn_kept_verifies() {
+    let pair = pair("folder-svn-kept").await;
+    pair.developer_commit("x/a", "a\n", "a folder");
+    pair.developer_commit("x/b", "b\n", "more in it");
+    developer_push(&pair);
+    sync_to_svn(&pair, 2, "seed").await;
+
+    // The folder becomes a file in the same commit as a submodule; the commit is skipped.
+    git_cli(&pair.developer, &["rm", "--quiet", "-r", "x"]);
+    std::fs::write(pair.developer.join("x"), "now a file\n").unwrap();
+    git_cli(&pair.developer, &["add", "x"]);
+    let held = push_submodule(&pair, "module", &"7".repeat(40));
+    assert_held_on_submodule(&pair, &held).await;
+    skip_listed(&pair, &[&held]);
+
+    git_cli(&pair.developer, &["rm", "--quiet", "x"]);
+    std::fs::create_dir(pair.developer.join("x")).unwrap();
+    std::fs::write(pair.developer.join("x/c"), "c\n").unwrap();
+    git_cli(&pair.developer, &["add", "x/c"]);
+    git_cli(
+        &pair.developer,
+        &["commit", "--quiet", "-m", "a folder again"],
+    );
+    developer_push(&pair);
+    let before = svn_youngest(&pair.svn_repo_root);
+    pair.engine
+        .run_sync_cycle()
+        .await
+        .expect("the commit lands and verifies");
+    assert_eq!(svn_youngest(&pair.svn_repo_root), before + 1);
+    let tree = svn_content_at(&pair, before + 1);
+    assert_eq!(tree["x/a"], b"a\n");
+    assert_eq!(tree["x/b"], b"b\n");
+    assert_eq!(tree["x/c"], b"c\n");
+    pair.engine.run_sync_cycle().await.expect("quiet after");
+    assert_eq!(svn_youngest(&pair.svn_repo_root), before + 1);
+}

@@ -4264,17 +4264,20 @@ impl SyncEngine {
             let (false, Some(content)) = (action == "D", content) else {
                 continue;
             };
-            let stored = intended.join(path);
-            let same = match std::fs::symlink_metadata(&stored) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    std::fs::read_link(&stored).is_ok_and(|target| {
+            // Read without following a link in any component of the path.
+            let same =
+                match crate::svn_commit::node_without_following(&intended, path).map_err(io)? {
+                    #[cfg(unix)]
+                    Some((stored, meta)) if meta.file_type().is_symlink() => {
                         use std::os::unix::ffi::OsStrExt;
-                        target.as_os_str().as_bytes() == content.as_slice()
-                    })
-                }
-                Ok(meta) if meta.is_file() => std::fs::read(&stored).map_err(io)? == *content,
-                _ => false,
-            };
+                        std::fs::read_link(&stored)
+                            .is_ok_and(|target| target.as_os_str().as_bytes() == content.as_slice())
+                    }
+                    Some((stored, meta)) if meta.is_file() => {
+                        std::fs::read(&stored).map_err(io)? == *content
+                    }
+                    _ => false,
+                };
             if !same {
                 return Err(self.record_history_block(
                     "svn_would_store_other_bytes",
@@ -4294,9 +4297,7 @@ impl SyncEngine {
         crate::svn_commit::overlay_changed_paths(
             &exported,
             &intended,
-            file_contents
-                .iter()
-                .map(|(action, path, _)| (path.as_str(), action == "D")),
+            file_contents.iter().map(|(_, path, _)| path.as_str()),
         )
         .map_err(io)?;
         let mut intended_tree = crate::svn_commit::stored_tree_hash(&exported).map_err(io)?;
