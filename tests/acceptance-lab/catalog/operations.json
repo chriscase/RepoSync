@@ -1439,7 +1439,7 @@
     },
     {
       "id": "PAIR-REFRESH-EXECUTE",
-      "title": "Executing an update of a child pair from its parent is refused on a network SVN URL, with both remotes unchanged",
+      "title": "Execute history-preserving update of a child pair from its parent",
       "suite": "full",
       "disposition": "execute",
       "supports_workflow": false,
@@ -1447,21 +1447,21 @@
         "R13",
         "R14"
       ],
-      "contract": "SAFE_REFUSAL_REQUIRED",
+      "contract": "NOT_IMPLEMENTED",
       "mode": "team",
       "audit_evidence": "PARTIAL"
     },
     {
       "id": "PAIR-REFRESH-STALE-AND-REPEAT",
-      "title": "Repeated previews agree, a changed remote changes the digest, and execution with an old digest writes nothing",
+      "title": "Stale preview digest, duplicate preview, and idempotency key reuse",
       "suite": "full",
       "disposition": "execute",
-      "supports_workflow": false,
+      "supports_workflow": true,
       "r_criteria": [
         "R13",
         "R24"
       ],
-      "contract": "SAFE_REFUSAL_REQUIRED",
+      "contract": "NOT_IMPLEMENTED",
       "mode": "team",
       "audit_evidence": "PARTIAL"
     },

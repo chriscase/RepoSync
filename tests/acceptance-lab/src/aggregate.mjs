@@ -501,7 +501,7 @@ export async function buildReport(options) {
   // A profile invocation runs only its own cases, so it gates those; the
   // whole-plan result belongs to the aggregation that joins both reports.
   const suiteResult = suite === "full" && !invocationProfile ? accounting.overall : accounting.selected_suite_result;
-  const fullQualification = suite !== "full" ? NOT_RUN : suiteResult === PASS ? PASS : FAIL;
+  const fullQualification = suite !== "full" || invocationProfile ? NOT_RUN : suiteResult === PASS ? PASS : FAIL;
   const inspectedSha = catalog.inspected_sha || "";
   const candidate = options.candidate || "";
   const auditCoversCandidate = Boolean(candidate) && Boolean(inspectedSha) && candidate === inspectedSha;

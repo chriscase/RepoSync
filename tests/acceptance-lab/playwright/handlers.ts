@@ -672,7 +672,9 @@ async function pairRefreshCase(lab: Lab, op: LabOp): Promise<void> {
         lab.observation(`${pair.name}-refresh-v2-review`, {pair: pair.id, error: String(error).slice(0, 300)});
       }
       await unchanged();
-      lab.pass(`update-from-parent execution on this https SVN pair was refused three ways with "${REFRESH_REFUSES_NETWORK_SVN}"; no remote, checkpoint or journal changed. The successful update runs only on a local file:// SVN repository and is not exercised here`);
+      // The row is "execute an update from the parent". A refusal that writes
+      // nothing is safe, but it is not that workflow, so this is never a pass.
+      lab.mark("PARTIAL", `update-from-parent execution on this https SVN pair was refused three ways with "${REFRESH_REFUSES_NETWORK_SVN}"; no remote, checkpoint or journal changed. A successful update was not run: it works only on a local file:// SVN repository, and the v2 prepare and execute route was not driven`, "UNQUALIFIED");
       return;
     }
 
@@ -696,7 +698,9 @@ async function pairRefreshCase(lab: Lab, op: LabOp): Promise<void> {
       await expectRefreshRefusal(lab, pair, stale, REFRESH_REFUSES_NETWORK_SVN);
       await unchanged();
       expect(await lab.svnBytesOrMissing(pair, "moved-tip.txt")).toBeNull();
-      lab.pass(`unchanged pins repeated digest ${plan.plan_digest.slice(0, 12)}; moving the tip to ${moved.slice(0, 12)} changed it to ${next.plan_digest.slice(0, 12)}; the old digest was refused as an update, as a re-anchor and on repeat, and nothing was written. On this https SVN pair the refusal is the local-only one, reached before a digest is compared`);
+      // The old digest met the local-only refusal, which a current digest
+      // meets too, so nothing here shows the daemon compares digests.
+      lab.mark("PARTIAL", `unchanged pins repeated digest ${plan.plan_digest.slice(0, 12)}; moving the tip to ${moved.slice(0, 12)} changed it to ${next.plan_digest.slice(0, 12)}; the old digest was refused as an update, as a re-anchor and on repeat, and nothing was written. On this https SVN pair the refusal is the local-only one, reached before a digest is compared, so the stale-digest refusal itself was not observed`, "UNQUALIFIED");
       return;
     }
 

@@ -302,6 +302,8 @@ test("the profile invocation gates its own four cases and nothing else", async (
   assert.equal(own.report.invocation_profile, "archive199_manual_poll");
   assert.equal(own.report.suite_result, "PASS");
   assert.equal(own.report.overall, "FAIL");
+  // Four cases are not the full plan: only the joined report may say so.
+  assert.equal(own.report.full_qualification, "NOT_RUN");
   assert.deepEqual(own.report.omitted, []);
   const failed = await syntheticReport("full", { playwright: playwrightFor(archive, { id: archive[0].id, actual: "failed" }), profile: "archive199_manual_poll" });
   assert.equal(failed.report.suite_result, "FAIL");
