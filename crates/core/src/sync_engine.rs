@@ -3406,14 +3406,20 @@ impl SyncEngine {
         // Runs of revisions outside the pair's path are recorded in revision order
         // with the content revisions, so a revision that stops the pair also stops
         // the record. While one held push resumes, nothing else is consumed.
-        let mut outside_runs = outside_runs
-            .iter()
-            .filter(|_| resume_svn_rev.is_none())
-            .peekable();
+        let outside_runs: &[OutsidePathRun] = if resume_svn_rev.is_none() {
+            outside_runs
+        } else {
+            &[]
+        };
+        let mut next_outside_run = 0;
 
         for change in svn_changes {
-            while let Some(run) = outside_runs.next_if(|run| run.last < change.revision) {
-                self.record_outside_path_run(run).await?;
+            while next_outside_run < outside_runs.len()
+                && outside_runs[next_outside_run].last < change.revision
+            {
+                self.record_outside_path_run(&outside_runs[next_outside_run])
+                    .await?;
+                next_outside_run += 1;
             }
             if let Some(allowed) = resume_svn_rev {
                 if change.revision != allowed {
@@ -3933,7 +3939,7 @@ impl SyncEngine {
                 &git_sha[..8.min(git_sha.len())]
             );
         }
-        for run in outside_runs {
+        for run in &outside_runs[next_outside_run..] {
             self.record_outside_path_run(run).await?;
         }
 

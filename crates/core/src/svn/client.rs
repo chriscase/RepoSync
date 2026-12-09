@@ -104,6 +104,7 @@ pub(crate) fn parse_externals_declared(base_url: &str, xml: &str) -> Result<Vec<
 }
 
 /// Parse `svn diff --summarize --xml` for `base_url` into relative entries.
+#[cfg(test)]
 pub(crate) fn parse_revision_entries(
     base_url: &str,
     xml: &str,
