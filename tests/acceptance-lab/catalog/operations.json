@@ -1370,7 +1370,7 @@
     },
     {
       "id": "PAIR-LATE-EXISTING-SVN",
-      "title": "Late pair when the SVN branch path already exists and has its own commits",
+      "title": "Late pair when the SVN branch path already exists and has its own commits: the direct publish is refused and nothing changes",
       "suite": "full",
       "disposition": "execute",
       "supports_workflow": false,
@@ -1378,13 +1378,13 @@
         "R07",
         "R06"
       ],
-      "contract": "NOT_IMPLEMENTED",
+      "contract": "SAFE_REFUSAL_REQUIRED",
       "mode": "team",
       "audit_evidence": "PARTIAL"
     },
     {
       "id": "PAIR-PARENT-AHEAD",
-      "title": "Parent has new SVN or Git commits; the child pair does not",
+      "title": "Parent has new commits and the child pair does not: the preview reports them and execution on a network SVN URL is refused",
       "suite": "full",
       "disposition": "execute",
       "supports_workflow": false,
@@ -1392,7 +1392,7 @@
         "R07",
         "R13"
       ],
-      "contract": "NOT_IMPLEMENTED",
+      "contract": "SAFE_REFUSAL_REQUIRED",
       "mode": "team",
       "audit_evidence": "PARTIAL"
     },
@@ -1412,7 +1412,7 @@
     },
     {
       "id": "PAIR-BOTH-DIVERGED",
-      "title": "Parent and child each have unsynced work since the mapping",
+      "title": "Parent and child each have unsynced work: the preview reports the conflict and execution on a network SVN URL is refused",
       "suite": "full",
       "disposition": "execute",
       "supports_workflow": false,
@@ -1420,7 +1420,7 @@
         "R07",
         "R13"
       ],
-      "contract": "NOT_IMPLEMENTED",
+      "contract": "SAFE_REFUSAL_REQUIRED",
       "mode": "team",
       "audit_evidence": "PARTIAL"
     },
@@ -1439,7 +1439,7 @@
     },
     {
       "id": "PAIR-REFRESH-EXECUTE",
-      "title": "Execute history-preserving update of a child pair from its parent",
+      "title": "Executing an update of a child pair from its parent is refused on a network SVN URL, with both remotes unchanged",
       "suite": "full",
       "disposition": "execute",
       "supports_workflow": false,
@@ -1447,16 +1447,16 @@
         "R13",
         "R14"
       ],
-      "contract": "NOT_IMPLEMENTED",
+      "contract": "SAFE_REFUSAL_REQUIRED",
       "mode": "team",
       "audit_evidence": "PARTIAL"
     },
     {
       "id": "PAIR-REFRESH-STALE-AND-REPEAT",
-      "title": "Stale preview digest, duplicate preview, and idempotency key reuse",
+      "title": "Repeated previews agree, a changed remote changes the digest, and execution with an old digest writes nothing",
       "suite": "full",
       "disposition": "execute",
-      "supports_workflow": true,
+      "supports_workflow": false,
       "r_criteria": [
         "R13",
         "R24"
@@ -1467,7 +1467,7 @@
     },
     {
       "id": "PAIR-REANCHOR",
-      "title": "Re-anchor or recreate a pair, retiring a generation without pretending it is an ordinary refresh",
+      "title": "Re-anchor is previewed only: execution needs an approval digest and is refused on a network SVN URL, with both remotes unchanged",
       "suite": "full",
       "disposition": "execute",
       "supports_workflow": false,
@@ -1475,7 +1475,7 @@
         "R14",
         "R13"
       ],
-      "contract": "NOT_IMPLEMENTED",
+      "contract": "SAFE_REFUSAL_REQUIRED",
       "mode": "team",
       "audit_evidence": "PARTIAL"
     },
@@ -1553,6 +1553,7 @@
       "title": "Archive a browser-created pair after Git-only deletion; preserve SVN history across actual restart",
       "suite": "full",
       "disposition": "execute",
+      "profile": "archive199_manual_poll",
       "supports_workflow": true,
       "r_criteria": [
         "R02",
@@ -1567,6 +1568,7 @@
       "title": "Archive a browser-created pair after SVN-only deletion; preserve Git history across actual restart",
       "suite": "full",
       "disposition": "execute",
+      "profile": "archive199_manual_poll",
       "supports_workflow": true,
       "r_criteria": [
         "R02",
@@ -1581,6 +1583,7 @@
       "title": "Refuse archive under separately witnessed active writer and durable ownership hold",
       "suite": "full",
       "disposition": "execute",
+      "profile": "archive199_manual_poll",
       "supports_workflow": true,
       "r_criteria": [
         "R04",
@@ -1595,6 +1598,7 @@
       "title": "Refuse archive for verified synthetic LDAP non-administrator",
       "suite": "full",
       "disposition": "execute",
+      "profile": "archive199_manual_poll",
       "supports_workflow": true,
       "r_criteria": [
         "R18",
@@ -1890,15 +1894,15 @@
     },
     {
       "id": "WEB-PAIR-AND-REFRESH",
-      "title": "Pair a branch from the repo page and request refresh",
+      "title": "Pair a branch from the repo page and preview a refresh there; the page offers no execution",
       "suite": "full",
       "disposition": "execute",
-      "supports_workflow": false,
+      "supports_workflow": true,
       "r_criteria": [
         "R06",
         "R13"
       ],
-      "contract": "NOT_IMPLEMENTED",
+      "contract": "SUPPORTED",
       "mode": "team",
       "audit_evidence": "NOT_RUN"
     },

@@ -665,3 +665,95 @@ test("login error locator excludes the LDAP domain and requires an actual form e
   await expect(loginError(page)).toHaveCount(0);
   await expect(page.getByText("(lab.invalid)", {exact: true})).toBeVisible();
 });
+
+// Pair refresh: the harness accepts only the documented refusal, and only a
+// complete read-only preview bound to the observed remote tips.
+test("refresh refusal oracle accepts the exact documented 400 and nothing else", async () => {
+  const {expectRefreshRefusal, REFRESH_REFUSES_NETWORK_SVN, REANCHOR_NEEDS_APPROVAL} = await import("../../playwright/handlers.ts");
+  expect(REFRESH_REFUSES_NETWORK_SVN).toBe("refresh refuses a non-local SVN URL");
+  expect(REANCHOR_NEEDS_APPROVAL).toBe("reanchor requires an explicit approval digest");
+  const child: Pair = {...pair, id: "child", parentId: pair.id, gitBranch: "feature", svnBranch: "branches/feature"};
+  const lab = (status: number, json: unknown) => ({
+    observation: () => undefined,
+    api: async (method: string, path: string) => {
+      expect(`${method} ${path}`).toBe("POST /api/repos/child/refresh");
+      return {status, json, text: JSON.stringify(json)};
+    },
+  }) as unknown as Lab;
+  const body = {operation: "update_pair_from_parent", execute: true};
+  await expectRefreshRefusal(lab(400, {error: REFRESH_REFUSES_NETWORK_SVN}), child, body, REFRESH_REFUSES_NETWORK_SVN);
+  await expectRefreshRefusal(lab(400, {error: "unknown_refresh_operation: merge"}), child, body, /^unknown_refresh_operation: /);
+  for (const [status, json] of [
+    [200, {mode: "executed"}], [202, {error: REFRESH_REFUSES_NETWORK_SVN}], [500, {error: REFRESH_REFUSES_NETWORK_SVN}],
+    [400, {error: "some other refusal"}], [400, {}], [400, null], [409, {error: REFRESH_REFUSES_NETWORK_SVN}],
+  ] as Array<[number, unknown]>) {
+    await expect(expectRefreshRefusal(lab(status, json), child, body, REFRESH_REFUSES_NETWORK_SVN), `${status} ${JSON.stringify(json)}`).rejects.toThrow();
+  }
+});
+
+test("refresh preview oracle rejects an executed, unpinned or misdirected plan", async () => {
+  const {assertRefreshPreview} = await import("../../playwright/handlers.ts");
+  const parent: Pair = {...pair, id: "parent", svnUrl: "https://svn/svn/fixture"};
+  const child: Pair = {...parent, id: "child", parentId: parent.id, gitBranch: "feature", svnBranch: "branches/feature"};
+  const heads = {"refs/heads/main": "a".repeat(40), "refs/heads/feature": "b".repeat(40)};
+  const digest = "d".repeat(64);
+  const plan = () => ({
+    mode: "preview", operation: "update_pair_from_parent", executed: false, published: false, durable_job_started: false,
+    pair_id: "child", parent_id: "parent", plan_digest: digest, plan_id: digest,
+    approval: {eligible: false, reason: "preview_is_not_an_approval", binds_to: "plan_digest"},
+    git: {pair_branch: "feature", parent_branch: "main", pair_tip: heads["refs/heads/feature"], parent_tip: heads["refs/heads/main"]},
+    svn: {pair_path: "branches/feature", parent_path: "trunk", pair_url: "https://svn/svn/fixture/branches/feature",
+      parent_url: "https://svn/svn/fixture/trunk", uuid: "uuid-1", pair_uuid: "uuid-1"},
+    intended_result: {operation: "update_pair_from_parent", executed: false, preserves_published_git_commits: true,
+      preserves_published_svn_revisions: true, discards_unsynced_work: false, rewrites_svn_revisions: false, force_push_auto_rebase: false},
+    inspection: {external_git_writes: false, external_svn_writes: false, checkpoint_mutation: false, durable_job_started: false},
+    execute_status: "refresh_service", reanchor_status: "refresh_service",
+  });
+  assertRefreshPreview(plan(), child, parent, heads);
+  const faults: Array<[string, (value: any) => void]> = [
+    ["executed", value => { value.executed = true; }],
+    ["published", value => { value.published = true; }],
+    ["job-started", value => { value.durable_job_started = true; }],
+    ["approval-eligible", value => { value.approval.eligible = true; }],
+    ["other-pair", value => { value.pair_id = "parent"; }],
+    ["stale-pair-tip", value => { value.git.pair_tip = "c".repeat(40); }],
+    ["stale-parent-tip", value => { value.git.parent_tip = "c".repeat(40); }],
+    ["wrong-svn-path", value => { value.svn.pair_url = "https://svn/svn/fixture/trunk"; }],
+    ["short-digest", value => { value.plan_digest = "d".repeat(40); value.plan_id = value.plan_digest; }],
+    ["id-not-digest", value => { value.plan_id = "e".repeat(64); }],
+    ["no-uuid", value => { value.svn.uuid = ""; value.svn.pair_uuid = ""; }],
+    ["foreign-uuid", value => { value.svn.pair_uuid = "uuid-2"; }],
+    ["git-write", value => { value.inspection.external_git_writes = true; }],
+    ["svn-write", value => { value.inspection.external_svn_writes = true; }],
+    ["checkpoint-write", value => { value.inspection.checkpoint_mutation = true; }],
+    ["discards-work", value => { value.intended_result.discards_unsynced_work = true; }],
+    ["rewrites-svn", value => { value.intended_result.rewrites_svn_revisions = true; }],
+    ["force-push", value => { value.intended_result.force_push_auto_rebase = true; }],
+  ];
+  for (const [name, change] of faults) {
+    const value = plan(); change(value);
+    expect(() => assertRefreshPreview(value, child, parent, heads), name).toThrow();
+  }
+});
+
+test("profile rows are run by the profile invocation only, and the catalog marks exactly the archive cases", async () => {
+  const {readFileSync} = await import("node:fs");
+  const lab = join(process.cwd(), "tests/acceptance-lab");
+  const catalog = JSON.parse(readFileSync(join(lab, "catalog/operations.json"), "utf8"));
+  const marked = catalog.operations.filter((op: any) => op.profile !== undefined);
+  expect(marked.map((op: any) => op.id).sort()).toEqual(["LAB_PAIR_DELETE_GIT_SIDE_ONLY", "LAB_PAIR_DELETE_SIDE_REFUSED_DURING_SYNC",
+    "LAB_PAIR_DELETE_SIDE_UNAUTHORIZED", "LAB_PAIR_DELETE_SVN_SIDE_ONLY"]);
+  expect(marked.every((op: any) => op.profile === "archive199_manual_poll" && op.suite === "full" && op.disposition === "execute")).toBe(true);
+  const spec = readFileSync(join(lab, "specs/catalog.spec.ts"), "utf8");
+  expect(spec).toContain('const profile = process.env.ACCEPTANCE_LAB_ARCHIVE199_MANUAL_POLL === "1" ? "archive199_manual_poll" : "";');
+  expect(spec).toContain('&& ((operation as { profile?: string }).profile ?? "") === profile);');
+  const launcher = readFileSync(join(process.cwd(), "scripts/acceptance-lab.sh"), "utf8");
+  expect(launcher).toContain('if [ "${ACCEPTANCE_LAB_ARCHIVE199_MANUAL_POLL:-}" = "1" ]; then\n    args+=(--profile archive199_manual_poll)\n  fi');
+  const workflow = readFileSync(join(process.cwd(), ".github/workflows/acceptance-lab.yml"), "utf8");
+  expect(workflow.match(/ACCEPTANCE_LAB_ARCHIVE199_MANUAL_POLL: "1"/g)).toHaveLength(1);
+  expect(workflow.match(/--profile-evidence profile-evidence/g)).toHaveLength(2);
+  expect(workflow).toMatch(/^on:\n  workflow_dispatch:\n/m);
+  expect(workflow).toMatch(/^permissions:\n  contents: read\n\n/m);
+  expect(workflow).not.toMatch(/^\s*(push|pull_request|pull_request_target|schedule):/m);
+  expect(workflow).not.toMatch(/\$\{\{\s*secrets\./);
+});

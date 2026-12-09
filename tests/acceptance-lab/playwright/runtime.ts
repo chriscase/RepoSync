@@ -46,6 +46,8 @@ export function importOperationId(value: unknown): string | undefined {
 
 export type Snap = { svn: string; git: string; maps: string; records: string; watermark: string; gitWatermark: string; gitColumn: string };
 // RS199-HARNESS-ASTRA-20261117: additive, source-only until qualified execution.
+export type RemoteTips = { svn: string; git: string };
+
 export type Archive199Side = "git" | "svn";
 export type Archive199Observation = {
   pairId: string;
@@ -608,6 +610,81 @@ fi
     return child;
   }
 
+  /// Stop or resume the scheduler for one registration, and read it back. A
+  /// stopped registration is skipped by the timer and by webhooks.
+  async setScheduling(pair: Pair, enabled: boolean): Promise<void> {
+    const saved = await this.api("PUT", `/api/repos/${pair.id}`, {enabled});
+    const readback = await this.api("GET", `/api/repos/${pair.id}`);
+    const row = readback.json as {id?: string; enabled?: boolean} | null;
+    if (saved.status !== 200 || readback.status !== 200 || row?.id !== pair.id || row.enabled !== enabled) {
+      throw new Error(`scheduling of ${pair.id} was not ${enabled ? "resumed" : "stopped"} (${saved.status}/${readback.status})`);
+    }
+  }
+
+  /// Pair an SVN-derived Git branch on the parent's repository page: preview,
+  /// publish the reviewed result, and follow that one operation to the end.
+  /// Nothing here publishes through the API behind the page's back.
+  async createChildPairUi(parent: Pair, branchName: string): Promise<Pair> {
+    const branch = safe(branchName, "branch");
+    if ((await this.repos()).some(row => row.parent_id === parent.id && row.git_branch === branch)) {
+      throw new Error(`child ${branch} already exists; pairing through the page was not exercised`);
+    }
+    const parentBefore = await this.snap(parent);
+    await this.commitGit(parent, `git branch ${branch}\ngit push origin refs/heads/${branch}:refs/heads/${branch}\n`);
+    const heads = await this.gitRemoteHeads(parent);
+    if (heads[`refs/heads/${branch}`] !== parentBefore.git) throw new Error("child Git seed is not the observed SVN-derived parent tip");
+    const login = await this.uiLogin(this.adminUser, this.adminPassword);
+    if (login.status !== 200) throw new Error("administrator browser login failed");
+    await expect(this.page).toHaveURL(/\/$/);
+    await this.page.goto(`/repos/${parent.id}?section=branches`);
+    await this.page.getByRole("button", {name: "Add Branch Pair", exact: true}).click();
+    const dialog = this.page.getByRole("dialog", {name: "Review Branch Pair", exact: true});
+    await dialog.getByLabel(/Branch Name/).fill(branch);
+    await dialog.getByLabel(/SVN Branch Path/).fill(`branches/${branch}`);
+    const endpoint = `/api/repos/${parent.id}/branches`;
+    const reply = (action: string) => this.page.waitForResponse(response => {
+      if (new URL(response.url()).pathname !== endpoint || response.request().method() !== "POST") return false;
+      return response.request().postDataJSON()?.action === action;
+    });
+    const previewResponse = reply("preview");
+    await dialog.getByRole("button", {name: "Preview Pair", exact: true}).click();
+    const preview = await previewResponse; const plan = await preview.json();
+    if (preview.status() !== 200 || !plan.admitted || !plan.review_pin || plan.conflicts?.length || plan.git_branch !== branch || plan.svn_branch !== `branches/${branch}`) {
+      this.observation(`${parent.name}-page-pair-preview-refused`, {status: preview.status(), plan});
+      throw new Error(`the page's pair preview did not admit ${branch} (${preview.status()}): ${JSON.stringify(plan).slice(0, 300)}`);
+    }
+    const publishResponse = reply("publish");
+    await dialog.getByRole("button", {name: "Publish reviewed result", exact: true}).click();
+    const published = await publishResponse; let result = await published.json();
+    if (published.status() !== 200 || result.review_pin !== plan.review_pin || !result.operation_id) {
+      this.observation(`${parent.name}-page-pair-publish-refused`, {status: published.status(), result});
+      throw new Error(`the page's publish did not keep the reviewed operation (${published.status()}): ${JSON.stringify(result).slice(0, 300)}`);
+    }
+    // Follow only the admitted operation. No resume and no replacement.
+    await this.waitUntil(async () => {
+      if (result.published === true && result.scheduler_active === true) return true;
+      if (["failed", "reconciliation_required", "cancelled"].includes(result.pair_state)) {
+        throw new Error(`pair publication ended ${result.pair_state}: ${JSON.stringify(result).slice(0, 300)}`);
+      }
+      const response = reply("status");
+      await dialog.getByRole("button", {name: "Inspect operation", exact: true}).click();
+      const observed = await response;
+      if (observed.status() !== 200) throw new Error("pair operation inspection failed");
+      const next = await observed.json();
+      if (next.operation_id !== result.operation_id) throw new Error("pair operation identity changed");
+      result = next; return result.published === true && result.scheduler_active === true;
+    }, 120_000);
+    const rows = (await this.repos()).filter(row => row.parent_id === parent.id && row.git_branch === branch);
+    if (rows.length !== 1 || rows[0].svn_url !== parent.svnUrl || rows[0].svn_branch !== `branches/${branch}` || rows[0].git_repo !== parent.gitRepo) {
+      throw new Error("the pair published from the page has different remotes than the reviewed request");
+    }
+    const pair: Pair = {id: rows[0].id, name: parent.name, svnUrl: parent.svnUrl, gitRepo: parent.gitRepo, parentId: parent.id, gitBranch: branch, svnBranch: `branches/${branch}`};
+    const head = await this.snap(pair);
+    if (head.git !== parentBefore.git || !/^[0-9]+$/.test(head.svn)) throw new Error("the pair published from the page has no remote pins");
+    this.observation(`${parent.name}-page-pair`, {parentBefore, seedTip: heads[`refs/heads/${branch}`], plan, published: result, pair});
+    return pair;
+  }
+
   async gitRemoteHeads(pair: Pair): Promise<Record<string, string>> {
     if (!/^lab\/[A-Za-z0-9_.-]+$/.test(pair.gitRepo)) throw new Error("unsafe fixture Git repository");
     const output = await this.observer(`set -eu\nauth=$(printf '%s:%s' "$GIT_USER" "$GIT_TOKEN" | base64 | tr -d '\\n')\ngit -c http.extraHeader="Authorization: Basic $auth" -c http.sslCAInfo=/certs/ca.crt ls-remote --heads https://gitea:3000/${pair.gitRepo}.git\n`);
@@ -771,6 +848,11 @@ scope_column=$(sqlite3 -readonly "$db" "SELECT COUNT(*) FROM pragma_table_info('
 case "$scope_column" in
   0) checkpoint_scope='${safe(pair.id, "repo id")}' ;;
   1)
+    # A removed registration and a present registration without a scope are
+    # different facts. Name the first one; removal cases assert it through
+    # removedRegistration(), which never reads a checkpoint.
+    listed=$(sqlite3 -readonly "$db" "SELECT COUNT(*) FROM repositories WHERE id='${safe(pair.id, "repo id")}';")
+    [ "$listed" = 1 ] || { echo "repository registration ${safe(pair.id, "repo id")} is not listed ($listed rows); assert removal with removedRegistration" >&2; exit 1; }
     checkpoint_scope=$(sqlite3 -readonly "$db" "SELECT scope_uuid FROM repositories WHERE id='${safe(pair.id, "repo id")}';")
     printf '%s\\n' "$checkpoint_scope" | grep -Eq '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' || { echo 'missing or invalid repository scope UUID' >&2; exit 1; }
     ;;
@@ -789,6 +871,46 @@ sqlite3 -readonly "$db" "SELECT COUNT(*) FROM commit_map WHERE repo_id='${pair.i
       gitWatermark: counts[3] || "none",
       gitColumn: counts[4] || "none",
     };
+  }
+
+  /// Remote tips of a pair, without any daemon state. This is the only remote
+  /// observation that still means something after the registration is removed.
+  async remoteTips(pair: Pair): Promise<RemoteTips> {
+    const svn = (await this.observer(`
+set -eu
+svn info --non-interactive \
+  --config-dir "$HOME/.svn" --username svc-sync --password "$SVN_PASSWORD" \
+  --show-item revision ${svnTarget(pair)}
+`)).trim();
+    const git = (await this.observer(`
+set -eu
+auth=$(printf '%s:%s' "$GIT_USER" "$GIT_TOKEN" | base64 | tr -d '\\n')
+git -c http.extraHeader="Authorization: Basic $auth" -c http.sslCAInfo=/certs/ca.crt \
+  ls-remote https://gitea:3000/${pair.gitRepo}.git refs/heads/${safe(pair.gitBranch || "main", "ref")} | awk '{print $1}'
+`)).trim();
+    if (!/^[0-9]+$/.test(svn)) throw new Error(`cannot read the SVN revision of ${pair.id}`);
+    if (!/^[0-9a-f]{40,64}$/.test(git)) throw new Error(`cannot read the Git tip of ${pair.id}`);
+    return {svn, git};
+  }
+
+  /// Positive proof that a registration is gone: no repositories row, not in
+  /// the API list, and no owned workdir. A row that is still present fails
+  /// here, whatever its scope UUID says; snap() keeps failing on a present row
+  /// without a valid scope and on an absent row.
+  async removedRegistration(pair: Pair): Promise<{rows: 0; listed: false; workdir: "absent"}> {
+    const id = safe(pair.id, "repo id");
+    const facts = (await this.sh("reposync", `
+set -eu
+db=/var/lib/reposync/reposync.db
+[ -f "$db" ] || { echo 'cannot read the daemon database' >&2; exit 1; }
+rows=$(sqlite3 -readonly "$db" "SELECT COUNT(*) FROM repositories WHERE id='${id}';")
+if [ -e "/var/lib/reposync/repos/${id}" ]; then workdir=present; else workdir=absent; fi
+printf '%s %s\\n' "$rows" "$workdir"
+`, "root")).trim().split(/\s+/);
+    if (facts[0] !== "0") throw new Error(`registration ${pair.id} is still stored (${facts[0] || "unreadable"} rows)`);
+    if (facts[1] !== "absent") throw new Error(`registration ${pair.id} was removed but its owned workdir is ${facts[1] || "unreadable"}`);
+    if ((await this.repos()).some(repo => repo.id === pair.id)) throw new Error(`registration ${pair.id} is still listed by the API`);
+    return {rows: 0, listed: false, workdir: "absent"};
   }
 
   async expectCredentialDenial(pair: Pair, trigger: () => Promise<void>, protocol: "git" | "svn"): Promise<void> {

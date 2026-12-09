@@ -9,12 +9,13 @@ import {runCase} from "../../playwright/handlers.ts";
 const parent: Pair = {id: "delete-parent", name: "deletefixture", svnUrl: "https://svn:8443/svn/fixture", gitRepo: "lab/fixture"};
 const pin = "a".repeat(40);
 const baseline: Snap = {svn: "4", git: pin, maps: "1", records: "1", watermark: "1", gitWatermark: pin, gitColumn: pin};
-const faults = ["none", "root", "missing-git", "missing-svn", "opt-out-ref-delete", "opt-out-path-delete", "refusal", "warnings", "response-flags", "git-retained", "svn-retained", "parent-ref-changed", "sibling-ref-deleted", "parent-checkpoint-changed", "sibling-byte-changed", "registration-retained", "extra-svn-revision", "wrong-svn-delete"];
+const faults = ["none", "busy-once", "root", "missing-git", "missing-svn", "opt-out-ref-delete", "opt-out-path-delete", "refusal", "remote-not-deleted", "response-flags", "unreviewed-accepted", "mismatch-accepted", "no-pin", "review-wrong-target", "git-retained", "svn-retained", "parent-ref-changed", "sibling-ref-deleted", "parent-checkpoint-changed", "sibling-byte-changed", "registration-retained", "extra-svn-revision", "wrong-svn-delete"];
 
 for (const fault of faults) {
   test(`actual remote-delete oracle rejects false success and collateral changes: ${fault}`, async () => {
-    const children: Pair[] = []; let stage = 0, disposition = "";
-    const calls: Array<{id: string; requested: boolean}> = []; const observations: any[] = [];
+    const children: Pair[] = []; let stage = 0, disposition = "", busySeen = false;
+    const calls: string[] = []; const observations: any[] = [];
+    const reply = (status: number, json: any) => ({status, json, text: JSON.stringify(json)});
     const fake: any = {
       createPair: async () => parent,
       createChildPair: async (_parent: Pair, name: string) => {
@@ -33,24 +34,65 @@ for (const fault of faults) {
       svnBytes: async (p: Pair) => stage === 2 && fault === "sibling-byte-changed" && p.id === children[2].id ? "changed\n" : "seed\n",
       gitBytes: async () => "seed\n",
       repos: async () => [parent, ...children.filter((_c, i) => !(i === 0 && stage > 0 || i === 1 && stage === 2 && fault !== "registration-retained"))].map(p => ({id: p.id, parent_id: p.parentId, git_repo: p.gitRepo, svn_url: p.svnUrl, git_branch: p.gitBranch, svn_branch: p.svnBranch})),
-      api: async (method: string, path: string) => {
-        expect(method).toBe("DELETE"); const url = new URL(path, "http://lab.invalid");
-        expect(url.searchParams.get("explicit_remote_deletion_opts")).toBe("true");
-        const requested = url.searchParams.get("delete_git") === "true";
-        expect(url.searchParams.get("delete_svn")).toBe(String(requested));
-        const child = children[requested ? 1 : 0]; expect(url.pathname).toBe(`/api/repos/${child.id}/branch-pair`);
-        calls.push({id: child.id, requested}); stage = requested ? 2 : 1;
-        return {status: requested && fault === "refusal" ? 400 : 200, json: {ok: true, registration_listed: false,
-          warnings: requested && fault === "warnings" ? ["failed to delete SVN"] : [], remote_deletion: {
-            explicit_opts: true, delete_git_requested: requested && fault !== "response-flags", delete_svn_requested: requested,
-            git_ref: requested ? child.gitBranch : "", svn_path: requested ? child.svnBranch : "",
-          }}};
+      waitUntil: async (read: () => Promise<boolean>) => {for (let i = 0; i < 4; i += 1) if (await read()) return; throw new Error("wait timed out");},
+      // Absence is its own observation: the row is gone, or this throws.
+      removedRegistration: async (p: Pair) => {
+        const index = children.findIndex(c => c.id === p.id);
+        if (index === 0 && stage < 1 || index === 1 && (stage < 2 || fault === "registration-retained") || index > 1) throw new Error("registration is still stored");
+      },
+      api: async (method: string, path: string, body?: any) => {
+        const url = new URL(path, "http://lab.invalid"); calls.push(`${method} ${url.pathname}`);
+        const target = children[1];
+        const done = (request: any) => ({ok: true, action: "managed_remove", state: "completed", registration_listed: false, remote_git: "deleted",
+          remote_svn: fault === "remote-not-deleted" ? "untouched" : "deleted", protocol: 2, request_id: request?.request_id, review_pin: request?.review_pin});
+        if (method === "DELETE") {
+          expect(url.searchParams.get("explicit_remote_deletion_opts")).toBe("true");
+          const requested = url.searchParams.get("delete_git") === "true";
+          expect(url.searchParams.get("delete_svn")).toBe(String(requested));
+          expect(url.pathname).toBe(`/api/repos/${children[requested ? 1 : 0].id}/branch-pair`);
+          if (!requested) {
+            stage = 1;
+            return reply(200, {ok: true, action: "managed_remove", state: "completed", registration_listed: false, remote_git: "untouched", remote_svn: "untouched",
+              remote_deletion: {explicit_opts: true, delete_git_requested: fault === "response-flags", delete_svn_requested: false}});
+          }
+          // The product refuses the unreviewed opt-in. A daemon that deleted here is the fault.
+          if (fault === "unreviewed-accepted") {stage = 2; return reply(200, done({}));}
+          return reply(409, {ok: false, action: "managed_remove", state: "blocked", remote_git: "untouched", remote_svn: "untouched", registration_listed: true,
+            retryable: false, review_required: true, message: "Remote deletion requires an exact-target review and explicit approval through /removal/review and /removal/approve.",
+            remote_deletion: {explicit_opts: true, delete_git_requested: true, delete_svn_requested: true}});
+        }
+        expect(method).toBe("POST");
+        if (url.pathname === `/api/repos/${target.id}/removal/review`) {
+          expect(body).toEqual({delete_git: true, delete_svn: true});
+          return reply(200, {ok: true, action: "reviewed_removal", protocol: 2, repo_id: target.id, review_pin: fault === "no-pin" ? "" : "review-pin",
+            delete_git: true, delete_svn: true, archive_pair: false,
+            git: {reference: `refs/heads/${target.gitBranch}`, expected_sha: fault === "review-wrong-target" ? "b".repeat(40) : pin},
+            svn: {url: `${parent.svnUrl}/${target.svnBranch}`, expected_present: true}});
+        }
+        expect(url.pathname).toBe(`/api/repos/${target.id}/removal/approve`);
+        expect(body.review_pin).toBe("review-pin");
+        if (body.delete_svn === false) {
+          if (fault === "mismatch-accepted") {stage = 2; return reply(200, done(body));}
+          return reply(409, {ok: false, action: "managed_remove", state: "blocked", request_rejected: true, registration_listed: true});
+        }
+        if (fault === "refusal") return reply(400, {error: "refused"});
+        if (fault === "busy-once" && !busySeen) {
+          busySeen = true;
+          return reply(409, {ok: false, action: "managed_remove", state: "queued", registration_listed: true, message: "repository is busy; operation remains queued"});
+        }
+        stage = 2; return reply(200, done(body));
       },
       svnRevisionLog: async (_parent: Pair, revision: string) => {expect(revision).toBe("5"); return `<log><logentry revision="5"><paths><path action="D" kind="dir">/${fault === "wrong-svn-delete" ? children[2].svnBranch : children[1].svnBranch}</path></paths></logentry></log>`;},
       observation: (_name: string, value: any) => observations.push(value), pass: () => disposition = "PASS",
     };
     const run = runCase(fake, {id: "PAIR-REMOTE-DELETE-EXPLICIT", title: "delete", suite: "full"});
-    if (fault === "none") {await run; expect(disposition).toBe("PASS"); expect(calls).toEqual([{id: "child-0", requested: false}, {id: "child-1", requested: true}]); expect(observations).toHaveLength(4);}
+    if (fault === "none" || fault === "busy-once") {
+      await run; expect(disposition).toBe("PASS");
+      const approve = "POST /api/repos/child-1/removal/approve";
+      expect(calls).toEqual(["DELETE /api/repos/child-0/branch-pair", "DELETE /api/repos/child-1/branch-pair", "POST /api/repos/child-1/removal/review",
+        approve, approve, ...(fault === "busy-once" ? [approve] : []), approve]);
+      expect(observations).toHaveLength(7);
+    }
     else {await expect(run).rejects.toThrow(); expect(disposition).toBe("");}
     if (["root", "missing-git", "missing-svn"].includes(fault)) expect(calls).toHaveLength(0);
   });

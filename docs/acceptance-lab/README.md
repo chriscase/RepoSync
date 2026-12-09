@@ -86,9 +86,21 @@ gh api -X POST repos/OWNER/REPO/actions/workflows/acceptance-lab.yml/dispatches 
   -f ref=BRANCH -f 'inputs[suite]=full' -f 'inputs[seed]=1'
 ```
 
-A full run takes about 50 minutes. Its jobs are the harness regressions, the daemon image build, the real-engine suite (full and soak only), the browser and stack run, and the candidate report. The report job prints the totals and every executed row to its log and uploads `report.json` and `report.md`. The run is red while any selected row is not a clean `PASS`, so a red run on a branch is the lab reporting, and is not by itself a broken workflow. On a pull request those red checks appear on the commit the run was started on.
+A full run takes about 50 minutes. Its jobs are the harness regressions, the daemon image build, the real-engine suite (full and soak only), the browser and stack run, the manual-poll profile run (full only), and the candidate report. The report job prints the totals and every executed row to its log and uploads `report.json` and `report.md`. The run is red while any selected row is not a clean `PASS`, so a red run on a branch is the lab reporting, and is not by itself a broken workflow. On a pull request those red checks appear on the commit the run was started on.
 
 Soak, native, live and GitHub Enterprise qualification stay **NOT_RUN**.
+
+### The manual-poll profile
+
+`LAB_PAIR_DELETE_GIT_SIDE_ONLY`, `LAB_PAIR_DELETE_SVN_SIDE_ONLY`, `LAB_PAIR_DELETE_SIDE_REFUSED_DURING_SYNC` and `LAB_PAIR_DELETE_SIDE_UNAUTHORIZED` carry `"profile": "archive199_manual_poll"` in `catalog/operations.json`. They need a daemon whose global `[daemon] poll_interval_secs` is 3600 instead of 30, so that the only cycle that runs is the one their webhook starts, and they need that daemon to be less than 30 minutes old with one browser worker. `ACCEPTANCE_LAB_ARCHIVE199_MANUAL_POLL=1` makes the launcher render that timer for the whole stack. The default cases wait on the 30 second timer and a full default run outlives the 30 minute budget, so the two sets cannot share a stack.
+
+The workflow therefore starts the lab twice on a full run. The `browser` job runs every row without a profile. The `browser-archive199` job sets the variable and runs only the four profile rows on a stack of its own. Locally:
+
+```bash
+ACCEPTANCE_LAB_ARCHIVE199_MANUAL_POLL=1 scripts/acceptance-lab.sh test --suite full --candidate "$(git rev-parse HEAD)" --seed 1
+```
+
+The report job joins the two (`ci-gate.mjs aggregate --profile-evidence`). The profile evidence must name the same candidate, suite and seed, must come from a profile stack, and must be a different run from the main evidence. A profile row counts only from the profile report, and any other row only from the main report. A case that appears in both, or in the wrong one, is a `FAIL`. Without the profile report the four rows are `NOT_RUN`. The launcher's own report in a profile run gates the four rows only (`aggregate.mjs --profile`).
 
 ### Baseline on the reliability epic, 2026-12-09
 
@@ -111,6 +123,19 @@ The 35 failing rows of the second run, by cause as read from the job log:
 | The harness snapshot reads the registration after it was deleted and stops on its missing scope UUID. | `PAIR-MANAGED-REMOVE`, `WEB-DELETE-NAV`, `WEB-BACK-RELOAD-DEEPLINK` |
 | The daemon answered `database is locked` while the fixture was being set up. | `PAIR-REFRESH-PREVIEW` |
 | Not diagnosed. | `LAB_SCOPES`, `GIT-CONCURRENT-TIP`, `PAIR-REMOTE-DELETE-EXPLICIT` |
+
+Follow-up on the same day, not yet confirmed by a hosted run:
+
+| Rows | Finding | Change |
+| --- | --- | --- |
+| `PAIR-MANAGED-REMOVE`, `WEB-DELETE-NAV`, `WEB-BACK-RELOAD-DEEPLINK` | Harness. | Absence is asserted with `removedRegistration` (no stored row, no working directory, not listed by the API). The snapshot still fails on a stored row without a scope UUID. `WEB-DELETE-NAV` removes the pair through the page. |
+| `LAB_PAIR_DELETE_*` | Harness and workflow. | Run by the manual-poll profile job, described above. |
+| `PAIR-REFRESH-PREVIEW`, `PAIR-REFRESH-EXECUTE`, `PAIR-REFRESH-STALE-AND-REPEAT`, `PAIR-REANCHOR`, `PAIR-PARENT-AHEAD`, `PAIR-BOTH-DIVERGED` | Harness out of date. The preview is read-only and answers 200. Executing an update or a re-anchor through `POST /api/repos/:id/refresh` works only on a local `file://` SVN URL (`docs/coworker/refresh.md`); on the lab's https SVN it answers 400 `refresh refuses a non-local SVN URL` before any claim or journal. | The handlers assert the preview's pins, pending commits, conflicts and digest, then the exact refusal with both remotes, the checkpoints and the refresh journals unchanged. The contract of the five rows that end in the refusal is `SAFE_REFUSAL_REQUIRED` and they do not claim the workflow. The successful update is not exercised by the lab. |
+| `PAIR-LATE-EXISTING-SVN` | Harness out of date. The direct preview answers 200 and reports the existing target; the direct publish answers 400 `existing_svn_target_blocks_publish`. | The handler asserts both, with both branches unchanged. Contract `SAFE_REFUSAL_REQUIRED`. The reviewed reconciliation of an existing target is recorded and not judged. |
+| `WEB-PAIR-AND-REFRESH` | Harness out of date. | The pair is created through the page's reviewed dialog and the page's preview and re-anchor buttons are used. The page sends only `execute: false`; the row claims no more than that. |
+| `PAIR-REMOTE-DELETE-EXPLICIT` | Harness out of date. Opt-in remote deletion now needs `/removal/review` and `/removal/approve`. | See the remote-delete paragraph below. |
+| `LAB_SCOPES` | Harness. The fixture stored a bare pattern where the daemon needs a JSON list, so the daemon skipped the repository. The daemon accepts such a value when it is saved, which is a product weakness. | The fixture stores a list and asserts the filter's audit row. |
+| `GIT-CONCURRENT-TIP` | Harness. The lab cannot place a push between the daemon's `ls-remote` and its fetch, and the old handler expected two ordinary commits to be refused. | The handler proves that two commits pushed around a webhook publish once each and in order, and reports `PARTIAL`: the refusal `remote_changed_during_inspection` is not staged. |
 
 The two runs did not fail the same rows. `GIT-MERGE-DAG` failed only in the first run and `PAIR-REFRESH-PREVIEW` only in the second. In the first run `database is locked` stopped two other cases (`PAIR-REFRESH-STALE-AND-REPEAT`, and an import inside `LAB_PAIR_DELETE_SVN_SIDE_ONLY` before that case reached its profile check). That answer comes from the daemon under the lab's load and is a product observation, not a harness fault. The evidence scan also reports failure because it withholds every Playwright `trace.zip`, as described below.
 
@@ -159,12 +184,15 @@ after deletion or recreation at HEAD. Observer errors remain fatal.
 
 The remote-delete oracle uses three real managed child pairs. Explicit false
 flags remove only one registration and must preserve its Git ref and SVN path.
-Explicit true flags must return a successful, warning-free response and remove
-exactly the selected child ref/path and registration. Full remote head and SVN
+Explicit true flags on the plain route must be refused with `review_required`
+and leave everything in place. The case then reviews the exact targets
+(`/removal/review`), requires an approval that differs from the review to be
+refused, approves with the review pin (`/removal/approve`), and requires the
+removal of exactly the selected child ref/path and registration. Full remote head and SVN
 branch inventories, retained parent/sibling/kept bytes, directional checkpoints
 and the exact SVN deletion revision prove preservation. Provider read errors,
 root/busy refusals, missing preconditions and retained targets are failures.
-The case retains both API responses and before/after observations; a refusal
+The case retains every API response and before/after observations; a refusal
 or an unchanged SVN tip alone cannot qualify remote deletion.
 SVN-read and outbound Git checkpoints remain separate;
 a verified Git-to-SVN echo does not have to advance the SVN-read cursor.

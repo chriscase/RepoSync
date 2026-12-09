@@ -1400,6 +1400,11 @@ run_aggregate() {
   if [ -s "$EVIDENCE/playwright.json" ]; then
     args+=(--playwright "$EVIDENCE/playwright.json")
   fi
+  # The manual-poll profile runs only the cases that need its stack, so this
+  # invocation's own report gates those cases and no others.
+  if [ "${ACCEPTANCE_LAB_ARCHIVE199_MANUAL_POLL:-}" = "1" ]; then
+    args+=(--profile archive199_manual_poll)
+  fi
   if [ -s "$EVIDENCE/self-test.json" ]; then
     args+=(--self-test "$EVIDENCE/self-test.json")
   fi

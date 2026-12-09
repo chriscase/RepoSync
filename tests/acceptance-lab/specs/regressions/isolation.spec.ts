@@ -109,3 +109,47 @@ for (const layout of ['legacy', 'scoped', 'missing-scoped', 'invalid-scope', 'mi
     } finally { rmSync(root, {recursive: true, force: true}); }
   });
 }
+
+// A removed registration is asserted by removedRegistration. snap() refuses it
+// and names that method, and still refuses a stored row without a scope UUID.
+for (const state of ['removed', 'stored', 'stored-without-scope', 'workdir-left', 'still-listed', 'missing-database']) {
+  test(`removal proof and snapshot stay distinct: ${state}`, async () => {
+    const root = mkdtempSync(join(tmpdir(), 'lab-removed-'));
+    const database = join(root, 'state.db'), repos = join(root, 'repos');
+    const scope = '11111111-2222-3333-4444-555555555555';
+    try {
+      if (state !== 'missing-database') {
+        const row = state === 'stored' ? `INSERT INTO repositories VALUES ('isob', 'x', '${scope}');`
+          : state === 'stored-without-scope' ? `INSERT INTO repositories VALUES ('isob', 'x', '');` : '';
+        execFileSync('sqlite3', [database, `
+          CREATE TABLE repositories (id TEXT, last_git_sha TEXT, scope_uuid TEXT);
+          CREATE TABLE kv_state (key TEXT, value TEXT);
+          CREATE TABLE commit_map (repo_id TEXT);
+          CREATE TABLE sync_records (repo_id TEXT);
+          INSERT INTO repositories VALUES ('other', 'x', '${scope}');
+          ${row}
+        `]);
+      }
+      if (state === 'workdir-left') execFileSync('mkdir', ['-p', join(repos, 'isob')]);
+      let observation = 0;
+      const fake = {
+        observer: async () => ++observation === 1 ? '5' : 'c'.repeat(40),
+        repos: async () => state === 'still-listed' ? [{id: 'isob'}] : [{id: 'other'}],
+        sh: async (_service: string, script: string) => execFileSync('sh', ['-c', script
+          .replaceAll('/var/lib/reposync/reposync.db', database).replaceAll('/var/lib/reposync/repos', repos)], {encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe']}),
+      };
+      const removed = Lab.prototype.removedRegistration.call(fake as unknown as Lab, pair);
+      if (state === 'removed') expect(await removed).toEqual({rows: 0, listed: false, workdir: 'absent'});
+      else if (state === 'workdir-left') await expect(removed).rejects.toThrow(/owned workdir is present/);
+      else if (state === 'still-listed') await expect(removed).rejects.toThrow(/still listed by the API/);
+      else if (state === 'missing-database') await expect(removed).rejects.toThrow();
+      else await expect(removed).rejects.toThrow(/is still stored \(1 rows\)/);
+
+      const snapshot = Lab.prototype.snap.call(fake as unknown as Lab, pair);
+      if (state === 'stored') expect((await snapshot).svn).toBe('5');
+      else if (state === 'stored-without-scope') await expect(snapshot).rejects.toThrow(/missing or invalid repository scope UUID/);
+      else if (state === 'missing-database') await expect(snapshot).rejects.toThrow();
+      else await expect(snapshot).rejects.toThrow(/is not listed .*assert removal with removedRegistration/);
+    } finally { rmSync(root, {recursive: true, force: true}); }
+  });
+}
