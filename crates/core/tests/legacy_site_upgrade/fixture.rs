@@ -42,6 +42,17 @@ pub fn run(tool: &str, dir: Option<&Path>, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
+/// Stage the whole work tree from its bytes. Git's index remembers each
+/// file's size and modification time and does not read a file again while
+/// they look unchanged. A fixture rewrites a file with content of the same
+/// size within the same second, on an inode the file system reuses, so the
+/// index would take a changed file for an unchanged one. An empty index
+/// remembers nothing and every file is read.
+pub fn stage_all(work: &Path) {
+    run("git", Some(work), &["read-tree", "--empty"]);
+    run("git", Some(work), &["add", "-A"]);
+}
+
 pub struct Pair {
     pub id: String,
     pub svn_branch: String,
@@ -299,7 +310,7 @@ impl Site {
         let mut last = String::new();
         for rev in 1..=head {
             self.export_into(&trunk, rev, &work);
-            run("git", Some(&work), &["add", "-A"]);
+            stage_all(&work);
             run(
                 "git",
                 Some(&work),
@@ -512,6 +523,12 @@ impl Site {
             &["pull", "-q", "--ff-only", "origin", &pair.git_branch],
         );
         std::fs::write(pair.clone.join(file), body).unwrap();
+        // Staged from its bytes: see `stage_all`.
+        run(
+            "git",
+            Some(&pair.clone),
+            &["rm", "-q", "--cached", "--ignore-unmatch", "--", file],
+        );
         run("git", Some(&pair.clone), &["add", "--", file]);
         run(
             "git",
@@ -650,7 +667,7 @@ impl Site {
                     ],
                 );
             }
-            run("git", Some(&pair.bridge), &["add", "-A"]);
+            stage_all(&pair.bridge);
             if run("git", Some(&pair.bridge), &["status", "--porcelain"]).is_empty() {
                 // The installed engine recorded a revision that changed nothing
                 // in Git as applied at the unchanged Git head.
@@ -669,7 +686,6 @@ impl Site {
                 .unwrap();
                 continue;
             }
-            run("git", Some(&pair.bridge), &["add", "-A"]);
             run(
                 "git",
                 Some(&pair.bridge),
