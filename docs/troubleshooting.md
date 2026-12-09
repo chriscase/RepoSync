@@ -112,6 +112,16 @@ the path and the SVN revision or Git commit.
   stores (a later fix in Git alone does not release the hold, because the
   held commit is checked again first). A file whose Git
   content already matches what SVN stores (keywords unexpanded) syncs normally.
+- **"svn_externals"**: an SVN revision sets the `svn:externals` property on a
+  folder in the pair's SVN path. An external points at content that lives
+  somewhere else, and Git cannot hold that, so RepoSync does not carry the
+  revision and keeps the revisions after it pending. Nothing was written to
+  Git. The message names the folder and the revision. Remove the property in
+  SVN (`svn propdel svn:externals FOLDER`, then commit) from every folder in
+  the pair's path that has one. The next cycle then carries the file changes
+  of the held revision and of the revisions after it. A folder that already
+  had the property before this behaviour is not checked until a revision
+  sets the property again.
 - **"git_submodule"**: a Git commit adds a submodule or moves its pointer. The
   message names the path, the Git commit, and the commit the submodule points
   at. Submodules do not cross to SVN and nothing was written. Skip the named
