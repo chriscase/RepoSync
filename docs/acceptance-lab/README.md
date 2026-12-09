@@ -37,7 +37,7 @@ These are different commits. A passing smoke test on one of them does not qualif
 | PR 194 head | `6c84adf858a8a2e5d7ac3a9f618bee1834f4d297` | Open Codex production lane. Not the candidate and not edited |
 | Candidate | `git rev-parse HEAD` at launch | The tree the command actually tests |
 
-The frozen catalog is `tests/acceptance-lab/catalog/operation-catalog.json`, SHA-256 `427f264e613486379eaaabf0d51bd7a3d79fb0297f6ee3654caf3342b80c4223`, 117 operations. The report field `audit_covers_candidate` is true only when the candidate SHA equals the audited SHA. A pull request workflow checks out GitHub's merge commit. That merge can contain the `af394285` product delta. The report records the candidate, the audited SHA, and the pull request head separately, and it does not treat the merge as the frozen audit.
+The frozen catalog is `tests/acceptance-lab/catalog/operation-catalog.json`, SHA-256 `427f264e613486379eaaabf0d51bd7a3d79fb0297f6ee3654caf3342b80c4223`, 117 operations. The report field `audit_covers_candidate` is true only when the candidate SHA equals the audited SHA. The workflow is started by hand, so the candidate is the head of the branch it was started on. The report records the candidate and the audited SHA separately; the pull request head field stays empty.
 
 The lab package lock is separate from `web-ui/package-lock.json`. Playwright `1.55.1`, TypeScript `5.8.3`, `@types/node` `22.14.0`. Lock SHA-256 `dac7b710a1408e7e09222325b3ef6d24572986c075f69f3c4db063dc9c2d606f`. `npm ci --ignore-scripts` does not download browsers; the Chromium install is a separate command. There is no root `Cargo.lock` and no root `rust-toolchain.toml` in this change. The daemon image builds with `CARGO_BUILD_JOBS=2`.
 
@@ -114,6 +114,8 @@ The 35 failing rows of the second run, by cause as read from the job log:
 
 The two runs did not fail the same rows. `GIT-MERGE-DAG` failed only in the first run and `PAIR-REFRESH-PREVIEW` only in the second. In the first run `database is locked` stopped two other cases (`PAIR-REFRESH-STALE-AND-REPEAT`, and an import inside `LAB_PAIR_DELETE_SVN_SIDE_ONLY` before that case reached its profile check). That answer comes from the daemon under the lab's load and is a product observation, not a harness fault. The evidence scan also reports failure because it withholds every Playwright `trace.zip`, as described below.
 
+The recorded checksum of the frozen catalog (`427f264e…`, in `operation-catalog.sha256`, `operations.json` and above) does not match the file, which hashes to `8d6301bf64898253e8bcdf6a24adfbbd2334f32d606119488c70ec3e248d2a6b` on the epic as well. Nothing enforces it and neither file is changed here; the report states the live hash.
+
 The engine `PARTIAL` row is `R01_SVNSERVE_POST_WRITE_RECOVERY`. The artifacts of these runs expire after 14 days. The job logs hold the totals.
 
 Publication withholds compressed archives, including `trace.zip`, until they are unpacked, sanitized, and scanned. The publisher emits only verified extracted diagnostics. A compressed entry that contains a secret fails the scan. Readable diagnostics that do not contain the secret can remain after the archive itself is withheld.
@@ -144,7 +146,7 @@ qualification additionally requires an explicit no-target receipt and cursor;
 quietly omitting the outside revision does not qualify that catalog row.
 SVN refusal checks allow the operator's intentional source revision, require
 unchanged destination/mappings/checkpoints, and require an exact daemon failure
-audit row. `SVN-PROP-ONLY-REV` sets only `svn:eol-style` on an existing file.
+audit row. `SVN-PROP-ONLY-REV` sets only `svn:eol-style` on an existing file; since the 2026-12-09 baseline it asserts that the revision is consumed, and no catalog handler uses the refusal check.
 
 The remaining branch-admission cases seed real SVN-derived Git refs and verify
 preview pins, no-copy/no-child/no-journal behavior, copyfrom provenance, replay

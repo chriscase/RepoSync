@@ -670,7 +670,7 @@ rm -f "$body" "$body.err" "$meta"
       if (await lab.svnProperty(pair, "keyword.txt", "svn:keywords") !== "Id") throw new Error("svn:keywords was lost");
       if (await lab.gitBytes(pair, "keyword.txt") !== "$Id$\nbody\nmore\n") throw new Error("Git keyword file changed after the round trip");
       await requireRepeatIdle(lab, pair);
-      lab.pass("svn:executable and an svn:keywords file reached Git in stored form; a Git edit to the keyword file returned to SVN; repeat trigger was idle. svn:eol-style is not exercised here");
+      lab.pass("svn:executable and an svn:keywords file reached Git in stored form; a Git edit to the keyword file produced an SVN revision with svn:keywords kept (its SVN bytes are not read); repeat trigger was idle. svn:eol-style is not exercised here");
       return;
     }
     case "SVN-SYMLINK": {
@@ -735,8 +735,9 @@ rm -f "$body" "$body.err" "$meta"
       const readme = await lab.gitBytes(pair, "README.txt");
       const revision = await lab.commitSvn(pair, "svn propset svn:eol-style LF README.txt\n");
       await lab.triggerSvn(revision);
-      // The stored bytes do not change, so Git has nothing to receive. The
-      // revision must still be consumed, with no failure recorded for it.
+      // The stored bytes do not change. The revision must still be consumed,
+      // with no failure recorded for it. Whether Git receives a commit for it
+      // is not asserted.
       await lab.waitUntil(async () => (await lab.snap(pair)).watermark === revision);
       const failures = await lab.sqlRows(`SELECT action FROM audit_log WHERE repo_id='${pair.id}' AND svn_rev=${revision} AND success=0;`);
       if (failures.length > 0) throw new Error(`property-only revision recorded a failure: ${JSON.stringify(failures)}`);
