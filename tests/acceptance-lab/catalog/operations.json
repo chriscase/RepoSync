@@ -517,14 +517,14 @@
     },
     {
       "id": "GIT-EOL",
-      "title": "Line-ending conversion, svn:eol-style, or core.autocrlf rewriting",
+      "title": "Git files with CRLF or mixed line endings, and a Git edit to an svn:eol-style native file: both sides hold the same bytes",
       "suite": "full",
       "disposition": "execute",
-      "supports_workflow": false,
+      "supports_workflow": true,
       "r_criteria": [
         "R19"
       ],
-      "contract": "NOT_IMPLEMENTED",
+      "contract": "SUPPORTED",
       "mode": "team",
       "audit_evidence": "NOT_RUN"
     },
@@ -1017,42 +1017,42 @@
     },
     {
       "id": "SVN-MOVE",
-      "title": "svn move (copy plus delete) of a file or directory inside the paired path",
+      "title": "svn move of a file or directory inside the paired path: Git receives the old path removed and the new path added",
       "suite": "full",
       "disposition": "execute",
-      "supports_workflow": false,
+      "supports_workflow": true,
       "r_criteria": [
         "R15",
         "R19"
       ],
-      "contract": "NEEDS_PRODUCT_DECISION",
+      "contract": "SUPPORTED",
       "mode": "team",
       "audit_evidence": "NOT_RUN"
     },
     {
       "id": "SVN-COPY",
-      "title": "svn copy of a file or subtree, including copy-from a prior revision",
+      "title": "svn copy of a file or subtree, from inside or outside the paired path, including copy-from a prior revision: the copy reaches Git as new files",
       "suite": "full",
       "disposition": "execute",
-      "supports_workflow": false,
+      "supports_workflow": true,
       "r_criteria": [
         "R15",
         "R06"
       ],
-      "contract": "NOT_IMPLEMENTED",
+      "contract": "SUPPORTED",
       "mode": "team",
       "audit_evidence": "NOT_RUN"
     },
     {
       "id": "SVN-REPLACE",
-      "title": "svn delete and add of the same path in one revision (replace)",
+      "title": "svn delete and add of the same path in one revision (replace), as a file or a directory: Git receives the new content",
       "suite": "full",
       "disposition": "execute",
-      "supports_workflow": false,
+      "supports_workflow": true,
       "r_criteria": [
         "R15"
       ],
-      "contract": "NOT_IMPLEMENTED",
+      "contract": "SUPPORTED",
       "mode": "team",
       "audit_evidence": "NOT_RUN"
     },
@@ -1085,20 +1085,20 @@
     },
     {
       "id": "SVN-EXTERNALS",
-      "title": "svn:externals definitions or external contents",
+      "title": "svn:externals set on the paired path: the pair stops with the named hold svn_externals until the property is removed; external content is never carried",
       "suite": "full",
       "disposition": "execute",
       "supports_workflow": false,
       "r_criteria": [
         "R19"
       ],
-      "contract": "NOT_IMPLEMENTED",
+      "contract": "SAFE_REFUSAL_REQUIRED",
       "mode": "personal+team",
       "audit_evidence": "NOT_RUN"
     },
     {
       "id": "SVN-EMPTY-REV",
-      "title": "An SVN revision that changes nothing inside the paired path (empty relative to the project)",
+      "title": "An SVN revision that changes nothing inside the paired path: nothing is written to Git and one no-target audit row records it",
       "suite": "full",
       "disposition": "execute",
       "supports_workflow": true,
@@ -1140,67 +1140,67 @@
     },
     {
       "id": "SVN-TAG-COPY",
-      "title": "svn copy of a tag path as a release mirror",
+      "title": "svn copy of the paired path to a tag path: nothing is written to Git and one no-target audit row records the revision",
       "suite": "full",
       "disposition": "execute",
-      "supports_workflow": false,
+      "supports_workflow": true,
       "r_criteria": [
         "R11"
       ],
-      "contract": "NOT_IMPLEMENTED",
+      "contract": "SUPPORTED",
       "mode": "team",
       "audit_evidence": "NOT_RUN"
     },
     {
       "id": "SVN-MERGE-NORMAL",
-      "title": "A normal svn merge from a parent path that commits new content plus mergeinfo",
+      "title": "A normal svn merge from a branch that commits new content plus mergeinfo: Git receives the merged file changes",
       "suite": "full",
       "disposition": "execute",
-      "supports_workflow": false,
+      "supports_workflow": true,
       "r_criteria": [
         "R15",
         "R13"
       ],
-      "contract": "NOT_IMPLEMENTED",
+      "contract": "SUPPORTED",
       "mode": "team",
       "audit_evidence": "NOT_RUN"
     },
     {
       "id": "SVN-MERGE-REVERSE",
-      "title": "Reverse merge (svn merge -c -N) recorded as a new revision",
+      "title": "Reverse merge (svn merge -c -N) recorded as a new revision: Git receives the reversed file changes",
       "suite": "full",
       "disposition": "execute",
-      "supports_workflow": false,
+      "supports_workflow": true,
       "r_criteria": [
         "R15"
       ],
-      "contract": "NOT_IMPLEMENTED",
+      "contract": "SUPPORTED",
       "mode": "team",
       "audit_evidence": "NOT_RUN"
     },
     {
       "id": "SVN-MERGE-CHERRY",
-      "title": "svn merge -c of a single parent revision (cherry-pick merge)",
+      "title": "svn merge -c of a single branch revision (cherry-pick merge): Git receives that revision's file changes alone",
       "suite": "full",
       "disposition": "execute",
-      "supports_workflow": false,
+      "supports_workflow": true,
       "r_criteria": [
         "R15"
       ],
-      "contract": "NOT_IMPLEMENTED",
+      "contract": "SUPPORTED",
       "mode": "team",
       "audit_evidence": "NOT_RUN"
     },
     {
       "id": "SVN-MERGEINFO-ONLY",
-      "title": "A commit that changes only svn:mergeinfo",
+      "title": "A commit that changes only svn:mergeinfo: consumed with no Git commit and one no-target audit row",
       "suite": "full",
       "disposition": "execute",
-      "supports_workflow": false,
+      "supports_workflow": true,
       "r_criteria": [
         "R15"
       ],
-      "contract": "NOT_IMPLEMENTED",
+      "contract": "SUPPORTED",
       "mode": "team",
       "audit_evidence": "NOT_RUN"
     },
