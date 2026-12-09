@@ -78,6 +78,30 @@ Sources: [scheduler tick loop][scheduler-loop], [config example][config-example]
 [full-import first batch][import-full], [un-journaled `--force`][import-legacy],
 [setup reset & reimport][reset-reimport].
 
+## Which kinds of files sync
+
+**In tree, sandbox-tested.** On a Team pair, both sides hold the same bytes for
+every file, in the form SVN stores them.
+
+| What you commit | What happens |
+|---|---|
+| Text, binary and empty files, any line endings | Carried both ways, byte for byte. |
+| Executable bit (`chmod +x`, `svn:executable`) | Carried both ways. |
+| Symbolic links | Carried both ways as links (`svn:special` in SVN). A target longer than 1024 bytes, or one SVN cannot store, holds the pair. |
+| A file, folder or link replaced by another kind | Carried both ways. Replacing a folder that still holds SVN content your commit did not delete holds the pair. |
+| Files with `svn:keywords` | Git holds the unexpanded form (`$Id$`), which is what SVN stores. Do not commit expanded keywords. |
+| Files with `svn:eol-style` | Git holds SVN's stored line endings. A Git commit that SVN would store differently is held before anything is written to SVN. |
+| Git submodules | Not carried. A commit that adds a submodule or moves its pointer holds the pair until an operator skips it. |
+| `svn:externals` | Not carried. The import refuses them. |
+| A link named `.gitignore`, `.gitattributes` or `.gitmodules` | Refused. |
+
+A Git `.gitattributes` rule or a `core.autocrlf` setting that rewrites line
+endings stops the pair instead of syncing different bytes. Pairs imported before
+this behaviour hold expanded keywords in Git, and an edit to such a file is
+held. Personal mode, snapshot import, pair refresh and late pairing still refuse
+links. The hold names are explained in
+[Troubleshooting](../troubleshooting.md#a-pair-stops-with-could-not-be-applied-or-unsupported_git_semantics).
+
 ## Can I make it sync now?
 
 `POST /api/repos/{repo_id}/sync` exists and any signed-in user may call it. Read
