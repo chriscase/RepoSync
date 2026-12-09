@@ -161,6 +161,51 @@ pub(super) async fn fetch_revision_content(
     })
 }
 
+/// The directories on which `revision` may have set `svn:externals` and that declare
+/// one at that revision, relative to the client URL (`""` is the URL itself).
+///
+/// Only directories the revision added or whose properties it changed are read: a
+/// directory it added is read with everything below it, in one request.
+pub(super) async fn externals_set_by_revision(
+    svn: &SvnClient,
+    revision: i64,
+    changes: &crate::svn::client::SvnRevisionChanges,
+) -> Result<Vec<String>, SvnError> {
+    let mut declared = BTreeSet::new();
+    if changes.root_props_modified {
+        declared.extend(svn.externals_declared("", Some(revision), false).await?);
+    }
+    let mut added: Vec<&str> = changes
+        .entries
+        .iter()
+        .filter(|entry| entry.is_dir && entry.added && !entry.deleted)
+        .map(|entry| entry.path.as_str())
+        .collect();
+    added.sort_unstable();
+    let mut topmost: Vec<&str> = Vec::new();
+    for dir in added {
+        let below = |top: &&str| {
+            dir.strip_prefix(*top)
+                .is_some_and(|rest| rest.starts_with('/'))
+        };
+        if !topmost.iter().any(below) {
+            topmost.push(dir);
+        }
+    }
+    for dir in &topmost {
+        declared.extend(svn.externals_declared(dir, Some(revision), true).await?);
+    }
+    for entry in &changes.entries {
+        if entry.is_dir && entry.props_modified && !entry.added && !entry.deleted {
+            declared.extend(
+                svn.externals_declared(&entry.path, Some(revision), false)
+                    .await?,
+            );
+        }
+    }
+    Ok(declared.into_iter().collect())
+}
+
 /// Whether SVN marks the exported file executable. An export sets the file's mode
 /// from `svn:executable`. A link has no such bit of its own.
 fn exported_as_executable(node: &Path) -> std::io::Result<bool> {

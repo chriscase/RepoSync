@@ -59,11 +59,63 @@ fn decoded_url_segments(url: &str) -> Result<Vec<String>, SvnError> {
         .collect()
 }
 
+/// What a revision changed below the client URL.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SvnRevisionChanges {
+    /// Every changed node below the URL.
+    pub entries: Vec<SvnRevisionEntry>,
+    /// The revision changed the properties of the URL's own directory.
+    pub root_props_modified: bool,
+}
+
+/// Parse `svn propget svn:externals --xml` into the directories, relative to
+/// `base_url`, that declare a definition. A property that is empty or holds only
+/// comment lines declares nothing.
+pub(crate) fn parse_externals_declared(base_url: &str, xml: &str) -> Result<Vec<String>, SvnError> {
+    let document =
+        roxmltree::Document::parse(xml).map_err(|e| SvnError::XmlParseError(e.to_string()))?;
+    if !document.root_element().has_tag_name("properties") {
+        return Err(SvnError::XmlParseError("expected SVN properties".into()));
+    }
+    let base = decoded_url_segments(base_url)?;
+    let mut declared = Vec::new();
+    for target in document.descendants().filter(|n| n.has_tag_name("target")) {
+        let declares = target
+            .children()
+            .filter(|n| n.has_tag_name("property") && n.attribute("name") == Some("svn:externals"))
+            .any(|property| {
+                property.text().unwrap_or("").lines().any(|line| {
+                    let line = line.trim();
+                    !line.is_empty() && !line.starts_with('#')
+                })
+            });
+        if !declares {
+            continue;
+        }
+        let segments = decoded_url_segments(target.attribute("path").unwrap_or(""))?;
+        if segments.len() < base.len() || segments[..base.len()] != base[..] {
+            return Err(SvnError::XmlParseError(
+                "SVN property target is outside the synced URL".into(),
+            ));
+        }
+        declared.push(segments[base.len()..].join("/"));
+    }
+    Ok(declared)
+}
+
 /// Parse `svn diff --summarize --xml` for `base_url` into relative entries.
 pub(crate) fn parse_revision_entries(
     base_url: &str,
     xml: &str,
 ) -> Result<Vec<SvnRevisionEntry>, SvnError> {
+    Ok(parse_revision_changes(base_url, xml)?.entries)
+}
+
+/// Parse `svn diff --summarize --xml` for `base_url`.
+pub(crate) fn parse_revision_changes(
+    base_url: &str,
+    xml: &str,
+) -> Result<SvnRevisionChanges, SvnError> {
     let document =
         roxmltree::Document::parse(xml).map_err(|e| SvnError::XmlParseError(e.to_string()))?;
     if !document.root_element().has_tag_name("diff") {
@@ -71,6 +123,7 @@ pub(crate) fn parse_revision_entries(
     }
     let base = decoded_url_segments(base_url)?;
     let mut entries = Vec::new();
+    let mut root_props_modified = false;
     for node in document.descendants().filter(|n| n.has_tag_name("path")) {
         let segments = decoded_url_segments(node.text().unwrap_or(""))?;
         if segments.len() < base.len() || segments[..base.len()] != base[..] {
@@ -80,7 +133,9 @@ pub(crate) fn parse_revision_entries(
         }
         let relative = segments[base.len()..].join("/");
         if relative.is_empty() {
-            continue; // The synced root itself has no Git path.
+            // The synced root itself has no Git path.
+            root_props_modified |= node.attribute("props") == Some("modified");
+            continue;
         }
         super::operand::validate_relative_path(&relative)?;
         let kind = node.attribute("kind").unwrap_or("");
@@ -97,7 +152,10 @@ pub(crate) fn parse_revision_entries(
             props_modified: node.attribute("props") == Some("modified"),
         });
     }
-    Ok(entries)
+    Ok(SvnRevisionChanges {
+        entries,
+        root_props_modified,
+    })
 }
 
 /// Asynchronous client for interacting with an SVN repository via the CLI.
@@ -520,7 +578,21 @@ impl SvnClient {
         if rev < 1 {
             return Err(SvnError::RevisionNotFound(rev));
         }
-        let rev_range = format!("{}:{}", rev - 1, rev);
+        Ok(self.revision_changes(rev - 1, rev).await?.entries)
+    }
+
+    /// What differs below this client's URL between revision `from` and the later
+    /// revision `to`, with the URL resolved as it exists at `to`.
+    #[instrument(skip(self), fields(url = %diagnostic_url(&self.url), from, to))]
+    pub async fn revision_changes(
+        &self,
+        from: i64,
+        to: i64,
+    ) -> Result<SvnRevisionChanges, SvnError> {
+        if from < 0 || to <= from {
+            return Err(SvnError::RevisionNotFound(to));
+        }
+        let rev_range = format!("{from}:{to}");
         let output = self
             .run_svn(&[
                 "diff",
@@ -529,10 +601,41 @@ impl SvnClient {
                 "-r",
                 &rev_range,
                 "--",
-                &literal_url(&self.url, Some(rev))?,
+                &literal_url(&self.url, Some(to))?,
             ])
             .await?;
-        parse_revision_entries(&self.url, &output)
+        parse_revision_changes(&self.url, &output)
+    }
+
+    /// The directories at or below `path` that declare `svn:externals` at `rev`,
+    /// relative to this client's URL (the URL itself is `""`). With `recursive`
+    /// unset only `path` itself is read. `rev` of `None` reads the newest revision.
+    #[instrument(skip(self, path), fields(url = %diagnostic_url(&self.url), rev))]
+    pub async fn externals_declared(
+        &self,
+        path: &str,
+        rev: Option<i64>,
+        recursive: bool,
+    ) -> Result<Vec<String>, SvnError> {
+        let target = repository_url(&self.url, path)?;
+        let peg_url = literal_url(&target, rev)?;
+        // `propget` on one directory fails when the property is absent, so a
+        // single directory is read with `proplist`, which lists what is there.
+        let mut args = if recursive {
+            vec!["propget", "--xml", "--depth", "infinity"]
+        } else {
+            vec!["proplist", "--verbose", "--xml", "--depth", "empty"]
+        };
+        let rev_text = rev.map(|rev| rev.to_string());
+        if let Some(rev_text) = rev_text.as_deref() {
+            args.extend(["-r", rev_text]);
+        }
+        if recursive {
+            args.push("svn:externals");
+        }
+        args.extend(["--", &peg_url]);
+        let output = self.run_svn(&args).await?;
+        parse_externals_declared(&self.url, &output)
     }
 
     /// Export one file or directory exactly as the repository stores it at
@@ -1515,6 +1618,51 @@ mod tests {
                 entry("props-only.txt", false, false, false, true),
             ]
         );
+    }
+
+    #[test]
+    fn a_property_change_on_the_synced_root_is_reported() {
+        let xml = r#"<diff><paths>
+<path item="none" props="modified" kind="dir">file:///srv/repo/trunk</path>
+<path item="added" props="none" kind="file">file:///srv/repo/trunk/a.txt</path>
+</paths></diff>"#;
+        let changes = parse_revision_changes("file:///srv/repo/trunk", xml).unwrap();
+        assert!(changes.root_props_modified);
+        assert_eq!(changes.entries.len(), 1);
+        let none = parse_revision_changes("file:///srv/repo/trunk", "<diff><paths/></diff>");
+        assert_eq!(none.unwrap(), SvnRevisionChanges::default());
+    }
+
+    #[test]
+    fn externals_are_reported_per_directory_and_comments_declare_nothing() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<properties>
+<target path="file:///srv/repo%20one/trunk">
+<property name="svn:externals">^/shared/lib ext
+</property>
+</target>
+<target path="file:///srv/repo%20one/trunk/a%20dir/sub">
+<property name="svn:externals"># nothing here
+
+</property>
+</target>
+<target path="file:///srv/repo%20one/trunk/vendor">
+<property name="svn:externals">-r 5 https://svn.example.invalid/x x</property>
+</target>
+</properties>"#;
+        assert_eq!(
+            parse_externals_declared("file:///srv/repo one/trunk", xml).unwrap(),
+            ["", "vendor"]
+        );
+        assert!(
+            parse_externals_declared("file:///srv/repo/trunk", "<properties/>")
+                .unwrap()
+                .is_empty()
+        );
+        let outside = r#"<properties><target path="file:///srv/repo/other">
+<property name="svn:externals">x y</property></target></properties>"#;
+        assert!(parse_externals_declared("file:///srv/repo/trunk", outside).is_err());
+        assert!(parse_externals_declared("file:///srv/repo/trunk", "<diff/>").is_err());
     }
 
     #[test]

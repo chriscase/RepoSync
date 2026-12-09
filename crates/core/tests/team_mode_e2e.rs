@@ -306,13 +306,18 @@ mod svn_trunk_projection_196 {
         assert!(!tree.keys().any(|path| path.contains("outside.txt")));
         let checkpoint = pair.engine.db().get_repo_watermark(&pair.repo_id).unwrap();
         write(&root_wc, "trunk-other/outside.txt", "later outside\n");
-        commit_all(&root_wc, &pair.svn_repo_root);
+        let outside = commit_all(&root_wc, &pair.svn_repo_root);
         let (result, events) = cycle(&pair).await;
         let stats = result.unwrap();
         assert_eq!((stats.svn_to_git_count, stats.git_to_svn_count), (0, 0));
+        // Git is not written. The SVN position moves past the outside revision.
         assert_eq!(
             pair.engine.db().get_repo_watermark(&pair.repo_id).unwrap(),
-            checkpoint
+            (outside, checkpoint.1.clone())
+        );
+        assert_eq!(
+            git_output(&pair.bare, &["rev-parse", "refs/heads/main"]),
+            checkpoint.1
         );
         assert_no_path_warnings(&events);
     }
@@ -17006,3 +17011,6 @@ async fn rs113_engine_encoded_branch_does_not_drop_changes_or_select_decoy() {
 
 #[path = "team_mode_e2e/svn_content_parity.rs"]
 mod svn_content_parity;
+
+#[path = "team_mode_e2e/svn_operations_parity.rs"]
+mod svn_operations_parity;
