@@ -83,10 +83,29 @@ pub(crate) fn commit_staged(
     committer: (&str, &str),
 ) -> Result<String> {
     use std::io::Write;
+    // Git drops angle brackets and line breaks from a name instead of
+    // refusing it, which would leave the commit and the stored commit map
+    // naming different people.
+    for (role, value) in [
+        ("author name", author.0),
+        ("author email", author.1),
+        ("committer name", committer.0),
+        ("committer email", committer.1),
+    ] {
+        if value.contains(['<', '>', '\n', '\r', '\0']) {
+            bail!("the {role} {value:?} holds a character Git cannot keep in an identity");
+        }
+    }
     let mut child = std::process::Command::new("git")
         .args([
             "-c",
             "commit.gpgsign=false",
+            // No hook may change the message or the checkout, and the message
+            // is stored as the UTF-8 it is.
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "i18n.commitEncoding=UTF-8",
             "commit",
             "--quiet",
             "--no-verify",
@@ -95,9 +114,12 @@ pub(crate) fn commit_staged(
             "--cleanup=verbatim",
             "--file=-",
         ])
-        .arg(format!("--author={} <{}>", author.0, author.1))
         .current_dir(checkout)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_AUTHOR_NAME", author.0)
+        .env("GIT_AUTHOR_EMAIL", author.1)
+        .env_remove("GIT_AUTHOR_DATE")
+        .env_remove("GIT_COMMITTER_DATE")
         .env("GIT_COMMITTER_NAME", committer.0)
         .env("GIT_COMMITTER_EMAIL", committer.1)
         .stdin(std::process::Stdio::piped())
@@ -106,7 +128,9 @@ pub(crate) fn commit_staged(
         .spawn()
         .context("git commit could not be run")?;
     if let Some(mut pipe) = child.stdin.take() {
-        pipe.write_all(message.as_bytes())?;
+        // If Git stops before it reads the message, its own error below
+        // says why.
+        let _ = pipe.write_all(message.as_bytes());
     }
     let output = child.wait_with_output()?;
     if !output.status.success() {
@@ -399,6 +423,45 @@ pub(crate) fn verify_staged_holds_checkout(_checkout: &Path) -> Result<()> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_commit_keeps_the_identity_and_message_and_runs_no_hook() {
+        let checkout = tempfile::tempdir().unwrap();
+        let dir = checkout.path();
+        run_git(dir, &["init", "--quiet"], None).unwrap();
+        let hooks = dir.join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        for hook in ["prepare-commit-msg", "post-commit"] {
+            let path = hooks.join(hook);
+            std::fs::write(&path, "#!/bin/sh\necho hook >> \"${1:-hook-ran}\"\n").unwrap();
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+        }
+        run_git(dir, &["config", "i18n.commitEncoding", "ISO-8859-1"], None).unwrap();
+        std::fs::write(dir.join("file"), "content").unwrap();
+        stage_everything(dir).unwrap();
+
+        let message = "# kept\n\ngr\u{fc}n";
+        let sha =
+            commit_staged(dir, message, ("Jane Doe", "jane@svn"), ("Sync", "sync@svn")).unwrap();
+        let raw = run_git(dir, &["cat-file", "commit", &sha], None).unwrap();
+        let raw = String::from_utf8(raw).unwrap();
+        assert!(raw.contains("\nauthor Jane Doe <jane@svn> "), "{raw}");
+        assert!(raw.contains("\ncommitter Sync <sync@svn> "), "{raw}");
+        assert!(!raw.contains("\nencoding "), "{raw}");
+        assert!(raw.ends_with(&format!("\n\n{message}")), "{raw}");
+        assert!(!dir.join("hook-ran").exists());
+        assert!(run_git(dir, &["status", "--porcelain"], None)
+            .unwrap()
+            .is_empty());
+
+        for name in ["a>b", "a<b", "Jane <jane@x.org>", "two\nlines"] {
+            let refused = commit_staged(dir, "next", (name, "x@svn"), ("Sync", "sync@svn"));
+            assert!(refused.is_err(), "{name}");
+        }
+        let head = run_git(dir, &["rev-parse", "HEAD"], None).unwrap();
+        assert_eq!(String::from_utf8_lossy(&head).trim(), sha);
+    }
 
     #[test]
     fn links_are_taken_laid_and_never_followed() {
