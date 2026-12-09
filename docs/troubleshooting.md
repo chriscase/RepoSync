@@ -140,8 +140,20 @@ What crosses, in both directions:
 - A path that changes between a file, a link and a folder in one commit or
   revision arrives as one revision or commit on the other side.
 
-Full import, pair refresh and Personal mode still refuse an SVN tree that holds
-a link.
+A Team full import (the import that brings every SVN revision into Git) holds
+the same form: each imported commit has the files as SVN stores them (keywords
+unexpanded, `svn:eol-style native` files with LF) and each SVN link as a Git
+link with the same target, at the revision where it appears, changes or goes
+away. Sync then continues in both directions with no rewrite of those files.
+SVN externals are still refused.
+
+A pair imported before this change keeps what that import wrote: Git holds
+keywords in expanded form there. An SVN edit to such a file arrives with the
+keyword lines changed to the stored form, and a Git edit to it is held as
+"svn_would_store_other_bytes" as described above.
+
+Snapshot import, pair refresh, late pair publish and Personal mode still refuse
+an SVN tree that holds a link, and still write keywords in expanded form.
 
 ### Webhook not received
 

@@ -1970,7 +1970,8 @@ async fn spawn_import_task(
         let result = match import_db.start_import_operation(&worker_repo_id, &worker_operation_id) {
             Ok(_) => {
                 import::run_full_import(
-                    &svn_client,
+                    // Team sync holds SVN content as SVN stores it, links included.
+                    &svn_client.for_team_import(),
                     &git_client,
                     &identity_mapper,
                     import_db,

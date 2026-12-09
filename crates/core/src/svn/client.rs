@@ -111,6 +111,9 @@ pub struct SvnClient {
     /// Whether this client's caller carries `svn:special` links as links and
     /// reads every exported or checked-out tree without following them.
     carry_links: bool,
+    /// Whether this client imports history as SVN stores it. See
+    /// [`SvnClient::for_team_import`].
+    stored_form: bool,
 }
 
 // Never log unvalidated userinfo/query text, including unsupported or malformed
@@ -176,6 +179,7 @@ impl SvnClient {
             cancel: None,
             refresh_config: None,
             carry_links: false,
+            stored_form: false,
         };
         info!(url = %diagnostic_url(&client.url), username = %client.username, "created SvnClient");
         client
@@ -190,6 +194,42 @@ impl SvnClient {
         let mut client = self.clone();
         client.carry_links = true;
         client
+    }
+
+    /// A client for the full import of a Team pair.
+    ///
+    /// Team sync holds SVN content in Git as SVN stores it: keywords
+    /// unexpanded, `svn:eol-style native` files with LF, and links as links.
+    /// An import through this client produces the same, so that the pair starts
+    /// with the two sides equal. Every other import refuses a tree that holds a
+    /// link and exports with keywords expanded, as before.
+    pub fn for_team_import(&self) -> Self {
+        let mut client = self.clone();
+        client.carry_links = true;
+        client.stored_form = true;
+        client
+    }
+
+    /// Whether this client was made by [`SvnClient::for_team_import`].
+    pub fn imports_stored_form(&self) -> bool {
+        self.stored_form
+    }
+
+    /// Export a revision for an import: in stored form for a Team import,
+    /// otherwise exactly as [`SvnClient::export`]. Externals are refused
+    /// before anything is exported either way.
+    pub async fn export_for_import(
+        &self,
+        path: &str,
+        rev: i64,
+        dest: &Path,
+    ) -> Result<(), SvnError> {
+        if !self.stored_form {
+            return self.export(path, rev, dest).await;
+        }
+        let src_url = repository_url(&self.url, path)?;
+        self.require_supported_export_nodes(&src_url, rev).await?;
+        self.export_exact(path, rev, dest).await
     }
 
     /// Refresh clients never read the daemon user's SVN configuration, cached

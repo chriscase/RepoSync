@@ -1370,3 +1370,483 @@ fn managed_import_test_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     &LOCK
 }
+
+/// What a tree holds, without following links: path to Git mode and bytes (a
+/// link's bytes are its target).
+type TypedTree = std::collections::BTreeMap<String, (&'static str, Vec<u8>)>;
+
+/// SVN's tree at `revision` as SVN stores it: keywords unexpanded, links as links.
+#[cfg(unix)]
+fn svn_stored_tree(scratch: &Path, svn_url: &str, revision: i64) -> TypedTree {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    let export = scratch.join(format!("stored-export-{revision}-{}", uuid::Uuid::new_v4()));
+    run_checked(
+        "svn",
+        scratch,
+        &[
+            "export",
+            "--quiet",
+            "--ignore-keywords",
+            "--native-eol",
+            "LF",
+            "-r",
+            &revision.to_string(),
+            &format!("{svn_url}@{revision}"),
+            export.to_str().unwrap(),
+        ],
+    );
+    fn walk(root: &Path, dir: &Path, tree: &mut TypedTree) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            if meta.file_type().is_symlink() {
+                let target = std::fs::read_link(&path).unwrap();
+                tree.insert(rel, ("120000", target.as_os_str().as_bytes().to_vec()));
+            } else if meta.is_dir() {
+                walk(root, &path, tree);
+            } else {
+                let mode = if meta.permissions().mode() & 0o111 != 0 {
+                    "100755"
+                } else {
+                    "100644"
+                };
+                tree.insert(rel, (mode, std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut tree = TypedTree::new();
+    walk(&export, &export, &mut tree);
+    tree
+}
+
+/// What a Git commit holds, read from the object store.
+fn git_typed_tree(repo: &Path, commit: &str) -> TypedTree {
+    let listing = run_checked("git", repo, &["ls-tree", "-r", "-z", commit]);
+    let mut tree = TypedTree::new();
+    for record in listing.split(|byte| *byte == 0).filter(|r| !r.is_empty()) {
+        let record = std::str::from_utf8(record).unwrap();
+        let (meta, path) = record.split_once('\t').unwrap();
+        let mode = match meta.split(' ').next().unwrap() {
+            "120000" => "120000",
+            "100755" => "100755",
+            "100644" => "100644",
+            other => panic!("unexpected Git mode {other} at {path}"),
+        };
+        let bytes = run_checked(
+            "git",
+            repo,
+            &["cat-file", "blob", &format!("{commit}:{path}")],
+        );
+        tree.insert(path.to_string(), (mode, bytes));
+    }
+    tree
+}
+
+#[cfg(unix)]
+fn assert_same_typed_tree(git: &TypedTree, svn: &TypedTree, what: &str) {
+    assert_eq!(
+        git.keys().collect::<Vec<_>>(),
+        svn.keys().collect::<Vec<_>>(),
+        "{what}: paths"
+    );
+    for (path, (mode, bytes)) in svn {
+        assert_eq!(git[path].0, *mode, "{what}: type of {path}");
+        assert!(
+            git[path].1 == *bytes,
+            "{what}: {path} differs: Git holds {:?}, SVN holds {:?}",
+            String::from_utf8_lossy(&git[path].1),
+            String::from_utf8_lossy(bytes)
+        );
+    }
+}
+
+#[cfg(unix)]
+struct TeamLinkImport {
+    tmp: TempDir,
+    svn_url: String,
+    wc: std::path::PathBuf,
+    git_work: std::path::PathBuf,
+    bare: std::path::PathBuf,
+    data_dir: std::path::PathBuf,
+    db_path: std::path::PathBuf,
+    sentinel: std::path::PathBuf,
+    repo_id: &'static str,
+    revisions: i64,
+    /// Held for the life of the fixture, as a running service holds it.
+    _fence: Box<dyn std::any::Any>,
+}
+
+/// An SVN history with links, keywords and an executable file, imported by the
+/// Team full import and completed.
+#[cfg(unix)]
+async fn team_link_import(repo_id: &'static str) -> TeamLinkImport {
+    assert!(toolchain_available(), "svn, svnadmin and git are required");
+    let tmp = TempDir::new().unwrap();
+    let svn_url = create_svn_repo(tmp.path());
+    let wc = tmp.path().join("svn_wc");
+    svn_checkout(&svn_url, &wc);
+    let sentinel = tmp.path().join("outside-sentinel.txt");
+    std::fs::write(&sentinel, "SENTINEL-OUTSIDE-THE-REPOSITORY\n").unwrap();
+    let svn = |args: &[&str]| {
+        run_checked("svn", &wc, args);
+    };
+    let commit = |message: &str| {
+        run_checked("svn", &wc, &["add", "--force", "--quiet", "."]);
+        run_checked(
+            "svn",
+            &wc,
+            &[
+                "commit",
+                "--quiet",
+                "-m",
+                message,
+                "--username",
+                "fixture",
+                "--non-interactive",
+            ],
+        );
+        run_checked("svn", &wc, &["update", "--quiet"]);
+    };
+    let link = |path: &str, target: &str| {
+        let full = wc.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(target, full).unwrap();
+    };
+
+    // r1: plain, executable, keyword (one fixed-width) and native line-ending files.
+    std::fs::write(wc.join("plain.txt"), "plain\n").unwrap();
+    std::fs::write(wc.join("tool.sh"), "#!/bin/sh\necho tool\n").unwrap();
+    std::fs::write(
+        wc.join("version.txt"),
+        "$Id$\n$Rev::          $\n$Author$\nline one\n",
+    )
+    .unwrap();
+    std::fs::write(wc.join("native.txt"), "one\ntwo\n").unwrap();
+    svn(&[
+        "add",
+        "--quiet",
+        "plain.txt",
+        "tool.sh",
+        "version.txt",
+        "native.txt",
+    ]);
+    svn(&["propset", "--quiet", "svn:executable", "*", "tool.sh"]);
+    svn(&[
+        "propset",
+        "--quiet",
+        "svn:keywords",
+        "Id Rev Author",
+        "version.txt",
+    ]);
+    svn(&[
+        "propset",
+        "--quiet",
+        "svn:eol-style",
+        "native",
+        "native.txt",
+    ]);
+    commit("r1 files");
+    // r2: links, among them dangling, absolute and upward ones.
+    link("link", "plain.txt");
+    link("dangling", "no-such-target");
+    link("absolute", sentinel.to_str().unwrap());
+    link("nested/dir/upward", "../../../outside-sentinel.txt");
+    link("to-folder", "nested");
+    commit("r2 links");
+    // r3: retarget a link and edit the keyword file.
+    std::fs::remove_file(wc.join("link")).unwrap();
+    link("link", "tool.sh");
+    let version = std::fs::read_to_string(wc.join("version.txt")).unwrap();
+    std::fs::write(wc.join("version.txt"), format!("{version}line two\n")).unwrap();
+    commit("r3 retarget and keyword edit");
+    // r4: a link becomes a file and a file becomes a link, in one revision.
+    svn(&["rm", "--quiet", "link", "plain.txt"]);
+    std::fs::write(wc.join("link"), "now a file\n").unwrap();
+    link("plain.txt", "tool.sh");
+    commit("r4 swap file and link");
+    // r5: links are deleted, and a folder becomes a link.
+    svn(&["rm", "--quiet", "dangling", "absolute", "nested"]);
+    link("nested", "tool.sh");
+    commit("r5 delete links, folder to link");
+    // r6: an ordinary text edit after all that.
+    std::fs::write(wc.join("native.txt"), "one\ntwo\nthree\n").unwrap();
+    commit("r6 text edit");
+
+    let git_work = tmp.path().join("git_work");
+    let bare = tmp.path().join("origin.git");
+    let git_client = setup_git_with_bare_origin(&git_work, &bare);
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let db_path = data_dir.join("state.db");
+    let db = Database::new(&db_path).unwrap();
+    db.initialize().unwrap();
+    let fence = writer_fence::claim(&db, &data_dir).unwrap();
+    let mut repo = insert_managed_repo(&db, repo_id, &svn_url, &git_work);
+    repo.git_api_url = format!("file://{}", tmp.path().display());
+    repo.git_repo = "origin".into();
+    db.update_repository(&repo).unwrap();
+    checked_git(
+        &git_work,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &format!("file://{}", bare.display()),
+        ],
+    );
+    let op = db
+        .create_import_operation(
+            repo_id,
+            "fixture",
+            "team-link-import",
+            &import_target_fingerprint(&repo, &git_work),
+        )
+        .unwrap();
+    db.start_import_operation(repo_id, &op.id).unwrap();
+    let identity_mapper =
+        IdentityMapper::new(&reposync_core::config::IdentityConfig::default()).unwrap();
+    let outcome = reposync_core::import::run_full_import(
+        &SvnClient::new(&svn_url, "", "").for_team_import(),
+        &git_client,
+        &identity_mapper,
+        &db,
+        &FilePolicy::new(0, Vec::new()),
+        &import_config(),
+        import_run_state(repo_id, &op.id),
+    )
+    .await
+    .expect("the Team import of a history with links must succeed");
+    let ImportOutcome::Completed {
+        commits,
+        svn_rev,
+        git_sha,
+    } = outcome
+    else {
+        panic!("the import must complete: {outcome:?}");
+    };
+    assert_eq!((commits, svn_rev), (6, 6));
+    db.complete_import_operation(repo_id, &op.id, svn_rev, &git_sha)
+        .unwrap();
+    drop(git_client);
+    drop(db);
+    TeamLinkImport {
+        tmp,
+        svn_url,
+        wc,
+        git_work,
+        bare,
+        data_dir,
+        db_path,
+        sentinel,
+        repo_id,
+        revisions: 6,
+        _fence: Box::new(fence),
+    }
+}
+
+/// A Team full import carries links as links and files as SVN stores them. Every
+/// imported commit equals SVN's stored tree at its revision in bytes, type, link
+/// target and executable bit, and nothing outside the repository is read or touched.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn team_full_import_holds_links_and_stored_keywords_at_every_revision() {
+    let _guard = managed_import_test_lock().lock().await;
+    let import = team_link_import("team-link-import").await;
+    let db = Database::new(&import.db_path).unwrap();
+    let mut rows: Vec<(i64, String)> = {
+        let conn = db.conn();
+        let mut statement = conn
+            .prepare(
+                "SELECT svn_rev, git_sha FROM commit_map \
+                 WHERE direction = 'svn_to_git' AND repo_id = ?1 ORDER BY svn_rev",
+            )
+            .unwrap();
+        let rows = statement
+            .query_map([import.repo_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        rows
+    };
+    rows.dedup();
+    assert_eq!(
+        rows.iter().map(|(rev, _)| *rev).collect::<Vec<_>>(),
+        (1..=import.revisions).collect::<Vec<_>>()
+    );
+    for (revision, sha) in &rows {
+        let svn = svn_stored_tree(import.tmp.path(), &import.svn_url, *revision);
+        let git = git_typed_tree(&import.bare, sha);
+        assert_same_typed_tree(&git, &svn, &format!("r{revision}"));
+        for (path, (_, bytes)) in &git {
+            assert!(
+                !String::from_utf8_lossy(bytes).contains("SENTINEL-OUTSIDE"),
+                "r{revision}: {path} holds content from outside the repository"
+            );
+        }
+    }
+    // The shapes the history is meant to exercise are really there.
+    let at = |revision: i64| git_typed_tree(&import.bare, &rows[revision as usize - 1].1);
+    let r2 = at(2);
+    assert_eq!(r2["link"], ("120000", b"plain.txt".to_vec()));
+    assert_eq!(r2["dangling"], ("120000", b"no-such-target".to_vec()));
+    assert_eq!(
+        r2["absolute"],
+        (
+            "120000",
+            import.sentinel.to_str().unwrap().as_bytes().to_vec()
+        )
+    );
+    assert_eq!(
+        r2["nested/dir/upward"],
+        ("120000", b"../../../outside-sentinel.txt".to_vec())
+    );
+    assert_eq!(r2["tool.sh"].0, "100755");
+    assert_eq!(at(3)["link"], ("120000", b"tool.sh".to_vec()));
+    let r4 = at(4);
+    assert_eq!(r4["link"], ("100644", b"now a file\n".to_vec()));
+    assert_eq!(r4["plain.txt"], ("120000", b"tool.sh".to_vec()));
+    let r5 = at(5);
+    assert!(!r5.contains_key("dangling") && !r5.contains_key("absolute"));
+    assert_eq!(r5["nested"], ("120000", b"tool.sh".to_vec()));
+    assert_eq!(
+        at(3)["version.txt"].1,
+        b"$Id$\n$Rev::          $\n$Author$\nline one\nline two\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&import.sentinel).unwrap(),
+        "SENTINEL-OUTSIDE-THE-REPOSITORY\n"
+    );
+    assert_eq!(
+        checked_git(&import.git_work, &["status", "--porcelain"]),
+        ""
+    );
+}
+
+/// After such an import Team sync continues in both directions: Git edits to a
+/// keyword file and a link land in SVN, SVN edits to them arrive in Git, and the
+/// sides stay equal.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn team_sync_continues_both_ways_after_an_import_with_links_and_keywords() {
+    let _guard = managed_import_test_lock().lock().await;
+    let import = team_link_import("team-link-continue").await;
+    let engine = snapshot_engine(
+        &import.db_path,
+        &import.data_dir,
+        &import.svn_url,
+        &import.git_work,
+        import.repo_id,
+    );
+    let quiet = engine
+        .run_sync_cycle()
+        .await
+        .expect("first cycle after import");
+    assert_eq!((quiet.svn_to_git_count, quiet.git_to_svn_count), (0, 0));
+
+    // Git: edit the imported keyword file and retarget an imported link.
+    let developer = import.tmp.path().join("developer");
+    checked_git(
+        import.tmp.path(),
+        &[
+            "clone",
+            "-b",
+            "main",
+            import.bare.to_str().unwrap(),
+            developer.to_str().unwrap(),
+        ],
+    );
+    checked_git(&developer, &["config", "user.name", "Dev"]);
+    checked_git(&developer, &["config", "user.email", "dev@example.invalid"]);
+    let version = std::fs::read_to_string(developer.join("version.txt")).unwrap();
+    assert!(
+        version.starts_with("$Id$\n"),
+        "Git holds the stored form: {version}"
+    );
+    std::fs::write(
+        developer.join("version.txt"),
+        format!("{version}line from Git\n"),
+    )
+    .unwrap();
+    std::fs::remove_file(developer.join("to-folder")).unwrap();
+    std::os::unix::fs::symlink("native.txt", developer.join("to-folder")).unwrap();
+    checked_git(&developer, &["add", "--all"]);
+    checked_git(&developer, &["commit", "--quiet", "-m", "Git edits"]);
+    checked_git(&developer, &["push", "--quiet", "origin", "main"]);
+    let from_git = engine
+        .run_sync_cycle()
+        .await
+        .expect("a Git edit to an imported keyword file and link lands");
+    assert_eq!(
+        (from_git.svn_to_git_count, from_git.git_to_svn_count),
+        (0, 1)
+    );
+    let head = import.revisions + 1;
+    let svn = svn_stored_tree(import.tmp.path(), &import.svn_url, head);
+    assert_eq!(svn["to-folder"], ("120000", b"native.txt".to_vec()));
+    assert!(svn["version.txt"].1.ends_with(b"line from Git\n"));
+    assert_same_typed_tree(
+        &git_typed_tree(&import.bare, "refs/heads/main"),
+        &svn,
+        "after the Git edits",
+    );
+
+    // SVN: edit the same keyword file and retarget another link.
+    run_checked("svn", &import.wc, &["update", "--quiet"]);
+    let expanded = std::fs::read_to_string(import.wc.join("version.txt")).unwrap();
+    std::fs::write(
+        import.wc.join("version.txt"),
+        format!("{expanded}line from SVN\n"),
+    )
+    .unwrap();
+    std::fs::remove_file(import.wc.join("nested")).unwrap();
+    std::os::unix::fs::symlink("link", import.wc.join("nested")).unwrap();
+    run_checked(
+        "svn",
+        &import.wc,
+        &[
+            "commit",
+            "--quiet",
+            "-m",
+            "SVN edits",
+            "--username",
+            "fixture",
+            "--non-interactive",
+        ],
+    );
+    let before = checked_git(&import.git_work, &["rev-parse", "HEAD"]);
+    let before = before.trim();
+    let from_svn = engine
+        .run_sync_cycle()
+        .await
+        .expect("an SVN edit to an imported keyword file and link arrives");
+    assert_eq!(
+        (from_svn.svn_to_git_count, from_svn.git_to_svn_count),
+        (1, 0)
+    );
+    let svn = svn_stored_tree(import.tmp.path(), &import.svn_url, head + 1);
+    let git = git_typed_tree(&import.bare, "refs/heads/main");
+    assert_same_typed_tree(&git, &svn, "after the SVN edits");
+    assert_eq!(git["nested"], ("120000", b"link".to_vec()));
+    // The SVN edit is a small change in Git, not a rewrite of the keyword lines.
+    let stat = checked_git(
+        &import.git_work,
+        &["diff", "--numstat", before, "HEAD", "--", "version.txt"],
+    );
+    assert_eq!(
+        stat.split_whitespace().take(2).collect::<Vec<_>>(),
+        ["1", "0"]
+    );
+    let quiet = engine.run_sync_cycle().await.expect("quiet at the end");
+    assert_eq!((quiet.svn_to_git_count, quiet.git_to_svn_count), (0, 0));
+    assert_eq!(
+        std::fs::read_to_string(&import.sentinel).unwrap(),
+        "SENTINEL-OUTSIDE-THE-REPOSITORY\n"
+    );
+}
