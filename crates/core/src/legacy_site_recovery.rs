@@ -13,18 +13,33 @@
 //! 2. Every retained record names a revision of that incarnation and a commit
 //!    in the registered Git branch. The bridge's own SVN commits name their
 //!    Git commits, and its own Git commits name their SVN revisions, with the
-//!    installed release's markers.
-//! 3. Nothing is unaccounted for up to a frontier revision, and the complete
-//!    SVN tree at that frontier equals the Git branch tip.
+//!    installed release's markers. The installed daemon deleted sync records
+//!    older than 90 days, so a missing record proves nothing: a bridge commit
+//!    without one is recognized by its marker, checked against the named
+//!    counterpart in this pair's own SVN path or Git branch.
+//! 3. The complete SVN tree at a frontier revision equals the Git branch
+//!    tip. The frontier is the last branch revision that is at or below the
+//!    stored SVN cursor or is the bridge's own commit. Every later revision
+//!    is company work the bridge had not read, and none of those precedes
+//!    the frontier. Every commit above the stored Git cursor is the bridge's
+//!    own. Commits at or below it are counted by kind; one that is neither
+//!    the bridge's own nor carried by it is accounted for by the equal trees
+//!    alone and is reported.
 //! 4. For a copy, the Git branch forks from the parent pair's branch at a
 //!    commit whose tree equals the SVN branch at its creation, and none of the
 //!    pair's records lies at or below that fork.
 //! 5. A full import retained in `commit_map` still passes the single-pair
 //!    revision-by-revision replay.
 //!
+//! Enrollment then starts every pair from the proved point: the SVN cursor
+//! is the frontier and the handled Git cursor is the branch tip, with a
+//! no-SVN-delta receipt for the tip. The engine never reads a revision or a
+//! commit at or below them, so it needs no pruned record and replays nothing
+//! whose content the other side already holds.
+//!
 //! Anything else is refused by name, and one refused pair refuses the site.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
@@ -91,10 +106,12 @@ site_refusals! {
         "The pair is not paused.";
     UnfinishedWork => "unfinished_work",
         "The pair has an unresolved conflict or an unfinished import.";
+    PairsShareEndpoint => "pairs_share_endpoint",
+        "Two registered pairs use the same Git branch, or the same or nested SVN paths.";
     UnsupportedSyncRecord => "unsupported_sync_record",
         "A retained sync record is not a complete applied SVN-to-Git or Git-to-SVN mapping.";
     ImportMappingMismatch => "import_mapping_mismatch",
-        "The retained full-import mappings and sync records disagree.";
+        "The retained full-import mappings are not ascending SVN-to-Git rows, or a retained sync record contradicts one.";
     CursorContradiction => "cursor_contradiction",
         "Two stored copies of one cursor disagree.";
     CursorMissing => "cursor_missing",
@@ -116,11 +133,13 @@ site_refusals! {
     GitHistoryMismatch => "git_history_mismatch",
         "The Git branch does not contain the recorded commits, or they do not name their recorded SVN revisions.";
     UnsyncedGitCommits => "unsynced_git_commits",
-        "The Git branch has commits the old bridge had not handled, or its stored Git cursor is not in the branch.";
+        "The Git branch has commits above the stored Git cursor that are not the old bridge's own, or that cursor is not in the branch.";
     InterleavedPendingRevision => "interleaved_pending_revision",
         "An SVN revision the old bridge had not handled precedes one of its own commits.";
+    UnprovenBridgeRevision => "unproven_bridge_revision",
+        "An SVN revision above the stored SVN cursor carries the old bridge's marker, but no retained record and no single commit of the Git branch proves it is the bridge's own.";
     GitCursorUnproven => "git_cursor_unproven",
-        "The stored Git cursors are in a shape the current engine would hold as ambiguous_checkpoint.";
+        "The stored Git-to-SVN cursor is not a commit of the Git branch at or below the stored Git cursor.";
     ImportOnCopiedBranch => "import_on_copied_branch",
         "A full import was recorded for a branch whose SVN path began as a copy.";
     ImportHistoryMismatch => "import_history_mismatch",
@@ -183,10 +202,32 @@ pub struct SitePairProof {
     /// Later SVN revisions, left for the resumed sync.
     pub pending_svn_revisions: usize,
     pub record_count: usize,
-    /// Set when the pair only ever published from SVN to Git, so the old
-    /// bridge wrote no handled Git cursor.
-    pub handled_git_baseline: Option<(i64, String)>,
+    /// The SVN cursor enrollment stores: the frontier, or the stored cursor
+    /// when no branch revision lies between them.
+    pub enrolled_svn_rev: i64,
+    /// Every commit of the pair's own Git history, by how it is accounted for.
+    pub git_commits: GitAccounting,
+    /// Bridge commits recognized by their marker because no record is retained.
+    pub marker_proved: usize,
+    /// The paths the tip commit itself changed, in the form of the engine's
+    /// no-SVN-delta receipt. Empty when the tip changed no file.
+    pub tip_delta: serde_json::Map<String, Value>,
     pub provenance: Value,
+}
+
+/// How the commits of one pair's own Git history are accounted for. For a
+/// copied branch that history starts above the fork from its parent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct GitAccounting {
+    /// The old bridge's own commits, each naming a revision of the SVN branch.
+    pub emitted: usize,
+    /// Team commits the old bridge carried to SVN.
+    pub applied: usize,
+    /// Commits the old bridge neither wrote nor carried. Their content is in
+    /// SVN only by the equality of the frontier tree and the Git tip.
+    pub content_only: usize,
+    /// The newest of those, at most twenty.
+    pub content_only_sample: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -357,6 +398,70 @@ async fn observe<'a>(
     })
 }
 
+/// The revision a Git commit written by the installed bridge names in its
+/// trailer: `[reposync] synced from SVN r<N>` or `[reposync] imported from
+/// SVN r<N>`. The trailer is the last such text of the message.
+fn marker_revision(message: &str) -> Option<i64> {
+    ["synced", "imported"]
+        .iter()
+        .filter_map(|verb| {
+            let needle = format!("{MARKER} {verb} from SVN r");
+            let at = message.rfind(&needle)? + needle.len();
+            let digits = message[at..].bytes().take_while(u8::is_ascii_digit).count();
+            let revision = message[at..at + digits].parse::<i64>().ok()?;
+            Some((at, revision))
+        })
+        .max()
+        .map(|(_, revision)| revision)
+}
+
+/// The abbreviated Git commit an SVN revision written by the installed bridge
+/// names in its trailer: `[reposync] synced from Git <8 hex digits>`.
+fn marker_commit(message: &str) -> Option<&str> {
+    let needle = format!("{MARKER} synced from Git ");
+    let rest = &message[message.rfind(&needle)? + needle.len()..];
+    let hex = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+        .count();
+    (hex == 8).then(|| &rest[..8])
+}
+
+/// What the tip commit itself changed, as the paths of the engine's
+/// no-SVN-delta receipt: a content hash and file kind for each added or
+/// changed path, null for each deleted one.
+fn tip_delta(repo: &Repository, tip: Oid) -> Result<serde_json::Map<String, Value>> {
+    use sha2::{Digest, Sha256};
+    let commit = repo.find_commit(tip)?;
+    let parent = match commit.parent_ids().next() {
+        Some(id) => Some(repo.find_commit(id)?.tree()?),
+        None => None,
+    };
+    let diff = repo.diff_tree_to_tree(parent.as_ref(), Some(&commit.tree()?), None)?;
+    let mut paths = serde_json::Map::new();
+    for delta in diff.deltas() {
+        let path = |file: git2::DiffFile| -> Result<String> {
+            Ok(std::str::from_utf8(file.path_bytes().context("unnamed Git path")?)?.to_owned())
+        };
+        let new = delta.new_file();
+        if delta.status() == git2::Delta::Deleted {
+            paths.insert(path(delta.old_file())?, Value::Null);
+            continue;
+        }
+        let (git_mode, kind, flag) = match new.mode() {
+            git2::FileMode::Blob => (33188, "svn_executable", false),
+            git2::FileMode::BlobExecutable => (33261, "svn_executable", true),
+            git2::FileMode::Link => (40960, "svn_special", true),
+            // Git has entries, such as submodules, that SVN cannot hold.
+            _ => anyhow::bail!(SiteRefusal::SvnTreeUnsupported),
+        };
+        let sha256 = hex::encode(Sha256::digest(repo.find_blob(new.id())?.content()));
+        let entry = json!({"sha256": sha256, "git_mode": git_mode, kind: flag});
+        paths.insert(path(new)?, entry);
+    }
+    Ok(paths)
+}
+
 fn names_revision(message: &str, revision: i64) -> bool {
     let needle = format!("from SVN r{revision}");
     message.contains(MARKER)
@@ -462,6 +567,29 @@ async fn prove(
         SiteRefusal::HistoryPredatesBranch
     );
 
+    // The Git branch as it is: every commit by abbreviated name, and whether
+    // its message carries the bridge's marker. The installed bridge never
+    // carried a commit with the marker to SVN.
+    let mut by_prefix: HashMap<String, Vec<Oid>> = HashMap::new();
+    let mut marked = HashSet::new();
+    let mut walk = repo.revwalk()?;
+    walk.push(tip)?;
+    for id in walk {
+        let id = id?;
+        by_prefix
+            .entry(id.to_string()[..8].to_owned())
+            .or_default()
+            .push(id);
+        if repo
+            .find_commit(id)?
+            .message_bytes()
+            .windows(MARKER.len())
+            .any(|w| w == MARKER.as_bytes())
+        {
+            marked.insert(id);
+        }
+    }
+
     // Each record against both live histories.
     let mut revisions = BTreeSet::new();
     let mut emitted = HashSet::new();
@@ -514,23 +642,82 @@ async fn prove(
         commits.push((id, named));
     }
 
+    // The bridge's own SVN commits. A retained Git-to-SVN record names one
+    // and was checked above. Records older than 90 days were deleted, so a
+    // revision of this path after its creation is also the bridge's own when
+    // its trailer names exactly one commit of the Git branch and that commit
+    // is not itself one the bridge wrote.
+    let recorded_own: HashSet<i64> = pair
+        .records
+        .iter()
+        .filter(|r| r.outbound)
+        .map(|r| r.svn_rev)
+        .collect();
+    let mut carried: HashSet<Oid> = pair
+        .records
+        .iter()
+        .filter(|r| r.outbound)
+        .filter_map(|r| oid(&r.git_sha).ok())
+        .collect();
+    let mut marker_proved = 0;
+    let mut own_by_marker = HashSet::new();
+    for entry in entries {
+        if entry.revision == created || recorded_own.contains(&entry.revision) {
+            continue;
+        }
+        let named = marker_commit(&entry.message).and_then(|prefix| by_prefix.get(prefix));
+        if let Some([id]) = named.map(Vec::as_slice) {
+            if !marked.contains(id) {
+                own_by_marker.insert(entry.revision);
+                carried.insert(*id);
+                commits.push((*id, true));
+                marker_proved += 1;
+            }
+        }
+    }
+
     // The frontier: the last branch revision the old bridge had handled.
     // After the SVN cursor only the bridge's own commits count as handled,
-    // and an unhandled revision may not precede one of them.
+    // and an unhandled revision may not precede one of them. A later
+    // revision is company work for the resumed sync. One that carries the
+    // bridge's marker without proof is not accepted as company work: the
+    // engine would apply the bridge's own older commit to Git again.
     let mut frontier = created;
     let mut pending = 0;
     for entry in entries {
-        let own = pair
-            .records
-            .iter()
-            .any(|r| r.outbound && r.svn_rev == entry.revision);
+        let own = recorded_own.contains(&entry.revision) || own_by_marker.contains(&entry.revision);
         if entry.revision <= pins.last_svn_rev || own {
             ensure!(pending == 0, SiteRefusal::InterleavedPendingRevision);
             frontier = entry.revision;
         } else {
+            ensure!(
+                !entry.message.contains(MARKER),
+                SiteRefusal::UnprovenBridgeRevision
+            );
             pending += 1;
         }
     }
+
+    // The bridge's own Git commits. A retained SVN-to-Git record names one
+    // and was checked above. Without a record, the commit's trailer must
+    // name a revision of this SVN path that the bridge had read and that is
+    // not the bridge's own commit. A copy's creation revision is its parent's
+    // content and was never published by this pair.
+    let first_published = created + i64::from(identity.copy_from_path.is_some());
+    let bridge_commit = |id: Oid| -> Result<bool> {
+        if emitted.contains(&id) {
+            return Ok(true);
+        }
+        let commit = repo.find_commit(id)?;
+        let message = String::from_utf8_lossy(commit.message_bytes());
+        Ok(marker_revision(&message).is_some_and(|revision| {
+            revision >= first_published
+                && revision <= pins.last_svn_rev
+                && by_rev
+                    .get(&revision)
+                    .is_some_and(|entry| !entry.message.contains(MARKER))
+        }))
+    };
 
     // Git: the stored cursor is in the branch, and everything above it is the
     // bridge's own SVN-to-Git commit.
@@ -543,38 +730,24 @@ async fn prove(
     walk.push(tip)?;
     walk.hide(column)?;
     for id in walk {
-        ensure!(emitted.contains(&id?), SiteRefusal::UnsyncedGitCommits);
+        let id = id?;
+        if !emitted.contains(&id) {
+            ensure!(bridge_commit(id)?, SiteRefusal::UnsyncedGitCommits);
+            marker_proved += 1;
+        }
     }
 
-    // The stored Git cursor shapes the current engine accepts. Any other
-    // shape would upgrade into an `ambiguous_checkpoint` hold.
-    let outbound = |sha: &str| pair.records.iter().any(|r| r.outbound && r.git_sha == sha);
-    let inbound = |sha: &str| {
-        pair.records
-            .iter()
-            .rfind(|r| !r.outbound && r.git_sha == sha)
-    };
-    let any_outbound = pair.records.iter().any(|r| r.outbound);
-    let mut handled_git_baseline = None;
-    let accepted = match pair.inbound_git_sha.as_deref() {
-        Some(handled) if handled == pins.last_git_sha => {
-            outbound(handled) || (inbound(handled).is_some() && !any_outbound)
-        }
-        Some(handled) => {
-            (outbound(handled) || inbound(handled).is_some())
-                && inbound(&pins.last_git_sha).is_some()
-                && oid(handled).is_ok_and(|id| within(column, id).unwrap_or(false))
-        }
-        None => match inbound(&pins.last_git_sha) {
-            Some(record) if !any_outbound => {
-                handled_git_baseline = Some((record.svn_rev, record.git_sha.clone()));
-                true
-            }
-            Some(_) => false,
-            None => pair.records.is_empty(),
-        },
-    };
-    ensure!(accepted, SiteRefusal::GitCursorUnproven);
+    // The installed bridge wrote its Git-to-SVN cursor together with the
+    // stored Git cursor, and afterwards moved only the latter, forward. Which
+    // records back either copy no longer matters: enrollment replaces both
+    // with the verified tip. A cursor that is not in the branch at or below
+    // the stored one was not left by the installed bridge.
+    if let Some(handled) = pair.inbound_git_sha.as_deref() {
+        ensure!(
+            oid(handled).is_ok_and(|id| within(column, id).unwrap_or(false)),
+            SiteRefusal::GitCursorUnproven
+        );
+    }
 
     // A retained full import keeps the single-pair proof: every imported
     // revision is checked out and compared with its linear Git commit.
@@ -666,6 +839,33 @@ async fn prove(
         _ => ensure!(pair.parent_id.is_none(), SiteRefusal::ParentWithoutCopy),
     }
 
+    // Every commit of the pair's own Git history, by how it is accounted
+    // for. Nothing is refused here: the equal trees cover a commit of any
+    // kind. The count of commits the bridge neither wrote nor carried is
+    // shown to the operator before anything is written.
+    let mut git_commits = GitAccounting::default();
+    let mut walk = repo.revwalk()?;
+    walk.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::TIME)?;
+    walk.push(tip)?;
+    if let Some(base) = &fork {
+        walk.hide(oid(base)?)?;
+    }
+    for id in walk {
+        let id = id?;
+        if bridge_commit(id)? {
+            git_commits.emitted += 1;
+        } else if carried.contains(&id) {
+            git_commits.applied += 1;
+        } else {
+            git_commits.content_only += 1;
+            if git_commits.content_only_sample.len() < 20 {
+                git_commits.content_only_sample.push(id.to_string());
+            }
+        }
+    }
+    let tip_delta = tip_delta(repo, tip)?;
+    let enrolled_svn_rev = pins.last_svn_rev.max(frontier);
+
     let through: Vec<_> = entries
         .iter()
         .filter(|e| e.revision <= frontier)
@@ -673,7 +873,7 @@ async fn prove(
         .collect();
     let log_digest = history_digest(&seen.log.xml, &through, frontier)?;
     let provenance = json!({
-        "profile": "legacy_site_pair_v1",
+        "profile": "legacy_site_pair_v2",
         "source": "planned_cutover",
         "credential_context_sha256": seen.transport.context_digest(),
         "svn_uuid": identity.uuid,
@@ -690,7 +890,11 @@ async fn prove(
         "git_tip": tip.to_string(),
         "last_svn_rev": pins.last_svn_rev,
         "last_git_sha": pins.last_git_sha,
-        "handled_git_baseline": handled_git_baseline,
+        "enrolled_svn_rev": enrolled_svn_rev,
+        "enrolled_git_sha": tip.to_string(),
+        "git_commits": git_commits,
+        "marker_proved": marker_proved,
+        "tip_delta_sha256": digest(&tip_delta)?,
         "record_count": pair.records.len(),
         "unchanged_record_count": unchanged,
         "frontier": frontier_snapshot,
@@ -709,7 +913,7 @@ async fn prove(
         incarnation_created_rev: identity.incarnation_created_rev,
         copy_from_path: identity.copy_from_path.clone(),
         copy_from_rev: identity.copy_from_rev,
-        git_baseline_sha: Some(pins.last_git_sha.clone()),
+        git_baseline_sha: Some(tip.to_string()),
         git_ref: Some(pins.git_branch.clone()),
         projection_version: String::new(),
         policy_hash: String::new(),
@@ -723,7 +927,10 @@ async fn prove(
             git_tip: tip.to_string(),
             pending_svn_revisions: pending,
             record_count: pair.records.len(),
-            handled_git_baseline,
+            enrolled_svn_rev,
+            git_commits,
+            marker_proved,
+            tip_delta,
             provenance,
         },
         Proved {
@@ -942,5 +1149,152 @@ mod tests {
             "work\n\n[reposync] synced from Git 0123abcd",
             42
         ));
+    }
+
+    #[test]
+    fn a_trailer_is_read_from_the_end_of_the_message_as_the_installed_bridge_wrote_it() {
+        assert_eq!(
+            marker_revision("work\n\n[reposync] synced from SVN r42"),
+            Some(42)
+        );
+        assert_eq!(
+            marker_revision("w\n\n[reposync] imported from SVN r7\nSVN-Author: a\nSVN-Date: d"),
+            Some(7)
+        );
+        // The company's own text may mention another revision. The bridge's
+        // trailer is the last one.
+        assert_eq!(
+            marker_revision(
+                "port of [reposync] synced from SVN r3\n\n[reposync] synced from SVN r42"
+            ),
+            Some(42)
+        );
+        for message in [
+            "merged from SVN r42 by hand",
+            "work\n\n[reposync] synced from SVN r",
+            "work\n\n[reposync] synced from Git 0123abcd",
+        ] {
+            assert_eq!(marker_revision(message), None, "{message}");
+        }
+        assert_eq!(
+            marker_commit("team work\n\n[reposync] synced from Git 0123abcd"),
+            Some("0123abcd")
+        );
+        assert_eq!(
+            marker_commit(
+                "x [reposync] synced from Git aaaaaaaa\n\n[reposync] synced from Git 0123abcd\n"
+            ),
+            Some("0123abcd")
+        );
+        for message in [
+            "team work\n\nsynced from Git 0123abcd",
+            "team work\n\n[reposync] synced from Git 0123abc",
+            "team work\n\n[reposync] synced from Git 0123abcd9",
+            "team work\n\n[reposync] synced from Git 0123ABCD",
+            "team work\n\n[reposync] synced from SVN r42",
+        ] {
+            assert_eq!(marker_commit(message), None, "{message}");
+        }
+    }
+
+    #[test]
+    fn the_tip_delta_names_each_changed_path_with_its_content_and_kind() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init_bare(dir.path()).unwrap();
+        let author = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+        let commit = |entries: &[(&str, &[u8], i32)], parent: Option<Oid>| {
+            let mut index = git2::Index::new().unwrap();
+            for (path, body, mode) in entries {
+                let id = repo.blob(body).unwrap();
+                index
+                    .add(&git2::IndexEntry {
+                        ctime: git2::IndexTime::new(0, 0),
+                        mtime: git2::IndexTime::new(0, 0),
+                        dev: 0,
+                        ino: 0,
+                        mode: *mode as u32,
+                        uid: 0,
+                        gid: 0,
+                        file_size: body.len() as u32,
+                        id,
+                        flags: 0,
+                        flags_extended: 0,
+                        path: path.as_bytes().to_vec(),
+                    })
+                    .unwrap();
+            }
+            let tree = repo.find_tree(index.write_tree_to(&repo).unwrap()).unwrap();
+            let parents: Vec<_> = parent
+                .iter()
+                .map(|id| repo.find_commit(*id).unwrap())
+                .collect();
+            repo.commit(
+                None,
+                &author,
+                &author,
+                "work",
+                &tree,
+                &parents.iter().collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        let sha = |body: &[u8]| hex::encode(Sha256::digest(body));
+        let first = commit(
+            &[
+                ("keep.txt", b"keep", 0o100644),
+                ("gone.txt", b"gone", 0o100644),
+            ],
+            None,
+        );
+        // A root commit changes every file it holds.
+        let root = tip_delta(&repo, first).unwrap();
+        assert_eq!(root.len(), 2);
+        assert_eq!(
+            root["keep.txt"],
+            json!({"sha256": sha(b"keep"), "git_mode": 33188, "svn_executable": false})
+        );
+        let second = commit(
+            &[
+                ("keep.txt", b"keep", 0o100644),
+                ("dir/run.sh", b"#!/bin/sh\n", 0o100755),
+                ("link", b"keep.txt", 0o120000),
+            ],
+            Some(first),
+        );
+        let delta = tip_delta(&repo, second).unwrap();
+        assert_eq!(
+            Value::Object(delta.clone()),
+            json!({
+                "gone.txt": null,
+                "dir/run.sh": {"sha256": sha(b"#!/bin/sh\n"), "git_mode": 33261, "svn_executable": true},
+                "link": {"sha256": sha(b"keep.txt"), "git_mode": 40960, "svn_special": true},
+            })
+        );
+        // The engine accepts exactly this shape as verified no-delta evidence.
+        let receipt = json!({"version": 3, "outcome": "no_svn_delta", "target": {
+            "svn_revision": 5, "svn_uuid": "u", "svn_url": "file:///svn/trunk", "paths": delta,
+            "semantic_projection": "regular_file_bytes_no_properties_v1"}});
+        assert!(crate::echo_suppression::git_no_target_outcome_is_verified(
+            &receipt
+        ));
+        // A commit that changes no file has no delta: enrollment writes the
+        // empty-commit receipt for it.
+        let third = commit(
+            &[
+                ("keep.txt", b"keep", 0o100644),
+                ("dir/run.sh", b"#!/bin/sh\n", 0o100755),
+                ("link", b"keep.txt", 0o120000),
+            ],
+            Some(second),
+        );
+        assert!(tip_delta(&repo, third).unwrap().is_empty());
+        // Git has no SVN counterpart for a submodule entry.
+        let fourth = commit(&[("module", b"", 0o160000)], Some(third));
+        let refused = tip_delta(&repo, fourth).unwrap_err();
+        assert_eq!(
+            refused.downcast_ref::<SiteRefusal>(),
+            Some(&SiteRefusal::SvnTreeUnsupported)
+        );
     }
 }

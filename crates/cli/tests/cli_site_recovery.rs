@@ -67,6 +67,24 @@ fn site_preview_then_apply_enrolls_every_pair_in_one_run() {
         "{stdout}"
     );
     assert!(stdout.contains("No database or repository change was made."));
+    // Every pair reports how its Git commits are accounted for and where it resumes.
+    assert_eq!(
+        stdout.matches("  Git commits of this pair: ").count(),
+        6,
+        "{stdout}"
+    );
+    assert_eq!(
+        stdout.matches(" carried to SVN by it, 0 neither").count(),
+        6
+    );
+    assert_eq!(
+        stdout
+            .matches("  apply starts this pair above SVN r")
+            .count(),
+        6,
+        "{stdout}"
+    );
+    assert!(!stdout.contains("never carried"), "{stdout}");
     let token = stdout
         .lines()
         .find_map(|line| line.strip_prefix("Review digest: "))
@@ -81,7 +99,11 @@ fn site_preview_then_apply_enrolls_every_pair_in_one_run() {
     let wrong = format!("{}{last}", &token[..token.len() - 1]);
     let extra = [["--reviewed-digest", &wrong].as_slice(), &CONFIRM].concat();
     let (ok, _, stderr) = reposync(&site, "site-apply", &extra);
-    assert!(!ok && stderr.contains("run site-preview again"), "{stderr}");
+    assert!(
+        !ok && stderr.contains("The review digest does not match the current evidence")
+            && stderr.contains("Nothing was written. Run site-preview again"),
+        "{stderr}"
+    );
     assert_eq!(lineages(&site), 0);
 
     let extra = [["--reviewed-digest", &token].as_slice(), &CONFIRM].concat();

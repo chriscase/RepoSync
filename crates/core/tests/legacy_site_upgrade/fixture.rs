@@ -481,8 +481,8 @@ impl Site {
         self.youngest()
     }
 
-    /// Two company revisions that change nothing in Git: an empty directory
-    /// is added, then removed. The installed engine records both.
+    /// Two company revisions with an empty diff: an empty directory is added,
+    /// then removed. The installed engine skips both as metadata-only.
     pub fn svn_empty_directory_round_trip(&self, pair: &str) {
         let url = format!("{}/scratch", self.branch_url(&self.pair(pair).svn_branch));
         run(
@@ -526,6 +526,18 @@ impl Site {
     /// the watermark go to Git first, then Git commits above the cursor go to
     /// SVN. Both skip anything carrying the bridge's marker.
     pub fn legacy_cycle(&self, pair: &str) {
+        self.cycle(pair, true);
+    }
+
+    /// The same cycle, except that its Git-to-SVN step fails on the first
+    /// team commit (SVN refuses the commit). The installed engine returns
+    /// the error before it writes a record or a cursor for that commit, and
+    /// marks the pair `error` until its next successful cycle.
+    pub fn legacy_cycle_git_half_fails(&self, pair: &str) {
+        self.cycle(pair, false);
+    }
+
+    fn cycle(&self, pair: &str, git_half_succeeds: bool) {
         let pair = self.pair(pair);
         let conn = self.conn();
         let url = self.branch_url(&pair.svn_branch);
@@ -574,6 +586,27 @@ impl Site {
                 ],
             );
             if message.contains(MARKER) {
+                continue;
+            }
+            let diff = run(
+                "svn",
+                None,
+                &["diff", "-c", &rev.to_string(), &format!("{url}@{rev}")],
+            );
+            if diff.is_empty() {
+                // A revision with an empty diff (an empty directory, a branch
+                // creation) is skipped as metadata-only: the installed engine
+                // advances the watermark and writes no record.
+                self.set_kv(
+                    &conn,
+                    &format!("last_svn_rev_{}", pair.id),
+                    &rev.to_string(),
+                );
+                conn.execute(
+                    "UPDATE repositories SET last_svn_rev=MAX(last_svn_rev,?2) WHERE id=?1",
+                    params![pair.id, rev],
+                )
+                .unwrap();
                 continue;
             }
             let changed = run(
@@ -672,6 +705,16 @@ impl Site {
             if message.contains(MARKER) {
                 continue;
             }
+            if !git_half_succeeds {
+                self.set_kv(&conn, "sync_state", "error");
+                self.set_kv(&conn, "last_sync_at", &chrono::Utc::now().to_rfc3339());
+                conn.execute(
+                    "UPDATE repositories SET sync_status='error',total_errors=total_errors+1 WHERE id=?1",
+                    [&pair.id],
+                )
+                .unwrap();
+                return;
+            }
             run("svn", Some(&pair.wc), &["update", "-q"]);
             let files = run(
                 "git",
@@ -687,6 +730,19 @@ impl Site {
                 assert!(body.status.success());
                 std::fs::write(pair.wc.join(file), body.stdout).unwrap();
                 run("svn", Some(&pair.wc), &["add", "-q", "--force", file]);
+            }
+            if run("svn", Some(&pair.wc), &["status", "-q"]).is_empty() {
+                // "Nothing to commit": SVN already holds these files. The
+                // installed engine writes no record and moves both copies
+                // of the Git cursor to this commit.
+                self.set_kv(&conn, "last_git_hash", &sha);
+                self.set_kv(&conn, &format!("last_git_sha_{}", pair.id), &sha);
+                conn.execute(
+                    "UPDATE repositories SET last_git_sha=?2,last_sync_at=datetime('now') WHERE id=?1",
+                    params![pair.id, sha],
+                )
+                .unwrap();
+                continue;
             }
             run(
                 "svn",
@@ -716,6 +772,66 @@ impl Site {
         }
         self.set_kv(&conn, "sync_state", "idle");
         self.set_kv(&conn, "last_sync_at", &chrono::Utc::now().to_rfc3339());
+        conn.execute(
+            "UPDATE repositories SET sync_status='idle' WHERE id=?1",
+            [&pair.id],
+        )
+        .unwrap();
+    }
+
+    /// Move every stored timestamp `days` into the past: the same site, as
+    /// if its work so far had happened that long ago.
+    pub fn age(&self, days: u32) {
+        let conn = self.conn();
+        let shift = format!("-{days} days");
+        for (table, column) in [
+            ("sync_records", "synced_at"),
+            ("sync_records", "timestamp"),
+            ("commit_map", "synced_at"),
+            ("audit_log", "created_at"),
+        ] {
+            conn.execute(
+                &format!(
+                    "UPDATE {table} SET {column}=strftime('%Y-%m-%dT%H:%M:%S+00:00',{column},?1)"
+                ),
+                [&shift],
+            )
+            .unwrap();
+        }
+    }
+
+    /// The installed daemon's periodic maintenance, `run_maintenance(90)`,
+    /// with its two statements verbatim. It ran about every ten minutes.
+    /// `commit_map` is never pruned.
+    pub fn legacy_maintenance(&self) -> usize {
+        let conn = self.conn();
+        let cutoff = format!("-{} days", 90);
+        conn.execute(
+            "DELETE FROM audit_log WHERE created_at < datetime('now', ?1)",
+            params![cutoff],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM sync_records WHERE synced_at < datetime('now', ?1)",
+            params![cutoff],
+        )
+        .unwrap()
+    }
+
+    /// Two company revisions that change a property and no file. Their diff
+    /// is not empty, so the installed engine records each as applied at the
+    /// unchanged Git head.
+    pub fn svn_property_round_trip(&self, pair: &str) {
+        let wc = &self.pair(pair).wc;
+        for args in [
+            ["propset", "-q", "reviewed", "yes", "."].as_slice(),
+            &["propdel", "-q", "reviewed", "."],
+        ] {
+            run("svn", Some(wc), &["update", "-q"]);
+            run("svn", Some(wc), args);
+            run("svn", Some(wc), &["commit", "-q", "-m", "review property"]);
+            self.legacy_cycle(pair);
+        }
     }
 
     fn audit(&self, conn: &Connection, id: &str, direction: &str, rev: i64, sha: &str) {
@@ -829,7 +945,7 @@ impl Site {
             site.create_branch_pair(parent, name);
             if name == "hotfix-1" {
                 // Recorded at the unchanged Git head, which is still the fork.
-                site.svn_empty_directory_round_trip(name);
+                site.svn_property_round_trip(name);
             }
             if company {
                 site.svn_commit(name, &format!("{name}-svn.txt"), "company branch\n");

@@ -172,12 +172,20 @@ async fn six_pair_site_is_verified_upgraded_together_and_every_pair_syncs_both_w
         hotfix.lineage_parent.as_deref(),
         Some(site.pair("release-1").id.as_str())
     );
-    // Only the pair that never published from Git needs a handled Git baseline.
-    assert!(hotfix.handled_git_baseline.is_some());
     assert_eq!(proof("feature-x").pending_svn_revisions, 1);
-    for name in ["main", "release-1", "release-2", "feature-x", "feature-y"] {
-        assert!(proof(name).handled_git_baseline.is_none(), "{name}");
+    // Every commit of every pair is the old bridge's own or one it carried.
+    for pair in &site.pairs {
+        let proof = proof(&pair.git_branch);
+        assert_eq!(proof.git_commits.content_only, 0, "{}", pair.git_branch);
+        assert_eq!(proof.marker_proved, 0, "{}", pair.git_branch);
+        assert_eq!(proof.git_tip, site.git_tip(&pair.git_branch));
+        assert!(proof.enrolled_svn_rev >= proof.frontier_svn_rev);
     }
+    // Trunk: the imported revisions, the synced ones, and two team commits.
+    assert_eq!(
+        (main.git_commits.emitted, main.git_commits.applied),
+        (10, 2)
+    );
     for name in ["main", "release-1", "release-2", "hotfix-1", "feature-y"] {
         assert_eq!(proof(name).pending_svn_revisions, 0, "{name}");
     }
@@ -210,7 +218,9 @@ async fn six_pair_site_is_verified_upgraded_together_and_every_pair_syncs_both_w
                 "SELECT (SELECT count(*) FROM canonical_lineage),
                     (SELECT count(*) FROM canonical_lineage WHERE copy_from_path IS NOT NULL),
                     (SELECT count(*) FROM audit_log WHERE action='historical_site_lineage_enrolled'),
-                    (SELECT count(*) FROM kv_state WHERE key GLOB 'handled_git_baseline_*'),
+                    (SELECT count(*) FROM kv_state WHERE key GLOB 'handled_git_baseline_*')
+                      + (SELECT count(*) FROM repositories r WHERE NOT EXISTS(SELECT 1 FROM kv_state
+                            WHERE key='handled_git_no_target_'||r.scope_uuid||'_'||r.last_git_sha)),
                     (SELECT count(*) FROM repositories WHERE enabled=0 AND sync_status='idle')",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
@@ -218,8 +228,29 @@ async fn six_pair_site_is_verified_upgraded_together_and_every_pair_syncs_both_w
             .unwrap();
         assert_eq!(
             (lineages, copies, receipts, baselines, paused),
-            (6, 5, 6, 1, 6)
+            (6, 5, 6, 0, 6)
         );
+        // Every pair starts from its proved point: the Git branch tip in
+        // both copies of the Git cursor, and one SVN cursor in both copies.
+        for pair in &site.pairs {
+            let (column, scoped, legacy, revision, mirror): (String, String, String, i64, String) =
+                conn.query_row(
+                    "SELECT last_git_sha,
+                        (SELECT value FROM kv_state WHERE key='last_git_sha_'||scope_uuid),
+                        (SELECT value FROM kv_state WHERE key='last_git_sha_'||id),
+                        last_svn_rev,
+                        (SELECT value FROM kv_state WHERE key='last_svn_rev_'||id)
+                     FROM repositories WHERE id=?1",
+                    [&pair.id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .unwrap();
+            let name = pair.git_branch.as_str();
+            let tip = site.git_tip(name);
+            assert_eq!((&column, &scoped, &legacy), (&tip, &tip, &tip), "{name}");
+            assert_eq!(revision, proof(name).enrolled_svn_rev, "{name}");
+            assert_eq!(mirror, revision.to_string(), "{name}");
+        }
     }
     // The site workflow runs once, on the original catalog.
     let again = preview(&site).await.unwrap_err();
@@ -230,10 +261,7 @@ async fn six_pair_site_is_verified_upgraded_together_and_every_pair_syncs_both_w
 
     // The daemon's ordinary startup accepts the upgraded database, and the
     // operator re-enables the pairs.
-    let (db, _owner) = Database::open_with_exclusive_owner(&site.data).unwrap();
-    db.conn()
-        .execute("UPDATE repositories SET enabled=1", [])
-        .unwrap();
+    let db = start_upgraded(&site);
     for pair in &site.pairs {
         let name = pair.git_branch.as_str();
         let engine = engine(&site, &pair.id);
@@ -487,6 +515,501 @@ async fn branch_created_while_its_parent_had_unsynced_git_work_is_refused_at_the
         "feature-x",
         "feature-y",
     ] {
+        assert_eq!(refusal(&site, &verified, name), None, "{name}");
+    }
+}
+
+/// Open the upgraded database the way the daemon does and re-enable every pair.
+fn start_upgraded(site: &Site) -> Database {
+    // The writer lease's holder identity is one value for the whole process,
+    // and these tests run in one process: claim and release one at a time.
+    static ONE_OWNER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE_OWNER.lock().unwrap_or_else(|e| e.into_inner());
+    let (db, _owner) = Database::open_with_exclusive_owner(&site.data).unwrap();
+    db.conn()
+        .execute("UPDATE repositories SET enabled=1", [])
+        .unwrap();
+    db
+}
+
+/// Commits on the pair's Git branch and revisions of its SVN branch.
+fn history_sizes(site: &Site, pair: &str) -> (usize, usize) {
+    let pair = site.pair(pair);
+    let commits = run(
+        "git",
+        Some(&site.bare),
+        &[
+            "rev-list",
+            "--count",
+            &format!("refs/heads/{}", pair.git_branch),
+        ],
+    );
+    let revisions = run(
+        "svn",
+        None,
+        &[
+            "log",
+            "-q",
+            "--stop-on-copy",
+            &site.branch_url(&pair.svn_branch),
+        ],
+    );
+    (
+        commits.parse().unwrap(),
+        revisions.lines().filter(|l| l.starts_with('r')).count(),
+    )
+}
+
+/// After an upgrade the pair is idle, then carries exactly one ordinary
+/// change in each direction, and nothing else appears on either side.
+async fn syncs_both_ways_without_replay(site: &Site, name: &str, waiting: usize) {
+    let engine = engine(site, &site.pair(name).id);
+    let (commits, revisions) = history_sizes(site, name);
+    assert_eq!(
+        cycle_counts(engine.run_sync_cycle().await),
+        (waiting, 0),
+        "{name}"
+    );
+    assert_eq!(
+        history_sizes(site, name),
+        (commits + waiting, revisions),
+        "{name}"
+    );
+    site.svn_commit(
+        name,
+        "upgraded-svn.txt",
+        &format!("company after upgrade {name}\n"),
+    );
+    assert_eq!(
+        cycle_counts(engine.run_sync_cycle().await),
+        (1, 0),
+        "{name}"
+    );
+    site.git_commit(
+        name,
+        "upgraded-git.txt",
+        &format!("team after upgrade {name}\n"),
+    );
+    assert_eq!(
+        cycle_counts(engine.run_sync_cycle().await),
+        (0, 1),
+        "{name}"
+    );
+    assert_eq!(
+        cycle_counts(engine.run_sync_cycle().await),
+        (0, 0),
+        "{name}"
+    );
+    // One company revision and its Git commit, one team commit and its revision.
+    assert_eq!(
+        history_sizes(site, name),
+        (commits + waiting + 2, revisions + 2),
+        "{name}"
+    );
+    let [svn, git] = site.sides(name);
+    assert_eq!(svn, git, "{name}");
+    assert!(svn.contains_key("upgraded-svn.txt") && svn.contains_key("upgraded-git.txt"));
+    let status: String = site
+        .conn()
+        .query_row(
+            "SELECT sync_status FROM repositories WHERE id=?1",
+            [&site.pair(name).id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "idle", "{name}");
+}
+
+fn verified_proof(
+    site: &Site,
+    verified: &VerifiedSite,
+    name: &str,
+) -> reposync_core::legacy_site_recovery::SitePairProof {
+    let id = &site.pair(name).id;
+    match &verified
+        .reports()
+        .iter()
+        .find(|r| &r.repo_id == id)
+        .unwrap()
+        .outcome
+    {
+        SitePairOutcome::Verified(proof) => (**proof).clone(),
+        other => panic!("{name}: {other:?}"),
+    }
+}
+
+/// The old bridge published an SVN revision on top of a freshly pushed team
+/// commit and then failed to carry that commit to SVN. Its next cycle read
+/// Git from the bridge's own commit, so the team commit was never looked at
+/// again. A developer ported it to SVN by hand, and the company later
+/// changed the same file.
+fn strand_a_team_commit(site: &Site, pair: &str) -> String {
+    let stranded = site.git_commit(pair, "shared.txt", "team version\n");
+    site.svn_commit(pair, "other.txt", &format!("company {pair}\n"));
+    site.legacy_cycle_git_half_fails(pair);
+    site.svn_commit(pair, "shared.txt", "team version\n");
+    site.legacy_cycle(pair);
+    site.svn_commit(pair, "shared.txt", "newer company version\n");
+    site.legacy_cycle(pair);
+    stranded
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn team_commit_the_old_bridge_never_carried_is_not_replayed_over_newer_svn_content() {
+    let mut site = Site::new();
+    site.import_trunk(&[("a.txt", "one\n"), ("b.txt", "two\n")]);
+    // Three stored shapes of the Git-to-SVN cursor below the stranded
+    // commit: the import head, an earlier carried commit, and none at all.
+    site.create_branch_pair("main", "carried");
+    site.create_branch_pair("main", "fresh");
+    site.git_commit("carried", "earlier.txt", "team earlier\n");
+    site.legacy_cycle("carried");
+    let mut stranded = Vec::new();
+    for name in ["main", "carried", "fresh"] {
+        stranded.push((name, strand_a_team_commit(&site, name)));
+    }
+    site.pause_all();
+    site.refresh_mirror();
+    for (name, sha) in &stranded {
+        let pair = site.pair(name);
+        let conn = site.conn();
+        let (column, kv): (String, Option<String>) = conn
+            .query_row(
+                "SELECT last_git_sha,(SELECT value FROM kv_state WHERE key='last_git_sha_'||id)
+                 FROM repositories WHERE id=?1",
+                [&pair.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        // The stranded commit lies below the stored Git cursor and above
+        // the Git-to-SVN cursor, when there is one.
+        assert_eq!(column, site.git_tip(name), "{name}");
+        assert_ne!(kv.as_deref(), Some(sha.as_str()), "{name}");
+        assert_eq!(kv.is_some(), *name != "fresh", "{name}");
+    }
+
+    let verified = preview(&site).await.unwrap();
+    let digest = verified
+        .review_sha256()
+        .expect("every pair verified")
+        .to_owned();
+    for (name, sha) in &stranded {
+        // The preview names the commit that is accounted for only by the
+        // equal trees, so the operator can look at it before applying.
+        let proof = verified_proof(&site, &verified, name);
+        assert_eq!(proof.git_commits.content_only, 1, "{name}");
+        assert_eq!(
+            proof.git_commits.content_only_sample,
+            [sha.clone()],
+            "{name}"
+        );
+    }
+    assert_eq!(
+        apply(&site, verified.reviewed_svn_floor(), &digest)
+            .await
+            .unwrap(),
+        3
+    );
+    let _db = start_upgraded(&site);
+    for (name, sha) in &stranded {
+        syncs_both_ways_without_replay(&site, name, 0).await;
+        let [svn, git] = site.sides(name);
+        assert_eq!(svn["shared.txt"], b"newer company version\n", "{name}");
+        assert_eq!(git["shared.txt"], b"newer company version\n", "{name}");
+        // The stranded commit was never written to SVN by the bridge.
+        let log = run(
+            "svn",
+            None,
+            &["log", &site.branch_url(&site.pair(name).svn_branch)],
+        );
+        assert!(!log.contains(&sha[..8]), "{name}");
+    }
+}
+
+fn stored_records(site: &Site) -> (i64, i64) {
+    site.conn()
+        .query_row(
+            "SELECT (SELECT count(*) FROM sync_records),(SELECT count(*) FROM commit_map)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+}
+
+/// The installed daemon deleted sync records older than 90 days about every
+/// ten minutes. A site that last worked more than 90 days ago has none left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn six_pair_site_whose_sync_records_were_all_pruned_upgrades_and_syncs_without_replay() {
+    let site = Site::six_pairs();
+    site.svn_commit("feature-x", "after-stop.txt", "company after stop\n");
+    let (records, imported) = stored_records(&site);
+    site.age(100);
+    assert_eq!(site.legacy_maintenance() as i64, records);
+    assert_eq!(stored_records(&site), (0, imported));
+    assert!(imported > 0);
+    let before = std::fs::read(site.db_path()).unwrap();
+
+    let verified = preview(&site).await.unwrap();
+    untouched(&site, &before);
+    let digest = verified
+        .review_sha256()
+        .expect("every pair verified")
+        .to_owned();
+    for pair in &site.pairs {
+        let name = pair.git_branch.as_str();
+        let proof = verified_proof(&site, &verified, name);
+        assert_eq!(proof.record_count, 0, "{name}");
+        // Without records the same commits are recognized by their markers.
+        assert_eq!(proof.git_commits.content_only, 0, "{name}");
+        assert_eq!(
+            proof.pending_svn_revisions,
+            usize::from(name == "feature-x"),
+            "{name}"
+        );
+    }
+    // Trunk, as with its records: imported and synced revisions, two team commits.
+    let main = verified_proof(&site, &verified, "main");
+    assert_eq!(
+        (main.git_commits.emitted, main.git_commits.applied),
+        (10, 2)
+    );
+    // Its last cycle left the bridge's own commit above the stored Git
+    // cursor and the bridge's own revision above the stored SVN cursor.
+    assert!(main.marker_proved >= 2);
+    assert!(main.enrolled_svn_rev > main.lineage.incarnation_created_rev);
+
+    assert_eq!(
+        apply(&site, verified.reviewed_svn_floor(), &digest)
+            .await
+            .unwrap(),
+        6
+    );
+    let _db = start_upgraded(&site);
+    for pair in &site.pairs {
+        let name = pair.git_branch.as_str();
+        syncs_both_ways_without_replay(&site, name, usize::from(name == "feature-x")).await;
+    }
+}
+
+/// A branch pair that only ever received team commits: every revision the
+/// old bridge committed lies above its stored SVN cursor. The records of the
+/// older ones were pruned, those of the newer ones are retained.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn git_active_branch_pair_with_pruned_older_records_upgrades_and_syncs() {
+    let mut site = Site::new();
+    site.import_trunk(&[("a.txt", "one\n"), ("b.txt", "two\n")]);
+    site.create_branch_pair("main", "active");
+    for file in ["one.txt", "two.txt"] {
+        site.git_commit("active", file, "team early\n");
+        site.legacy_cycle("active");
+    }
+    site.age(100);
+    // The two branch records and the two import records.
+    assert_eq!(site.legacy_maintenance(), 4);
+    site.git_commit("active", "three.txt", "team recent\n");
+    site.legacy_cycle("active");
+    assert_eq!(stored_records(&site), (1, 2));
+    site.svn_commit("active", "waiting.txt", "company after stop\n");
+    site.pause_all();
+    site.refresh_mirror();
+
+    let verified = preview(&site).await.unwrap();
+    let digest = verified
+        .review_sha256()
+        .expect("every pair verified")
+        .to_owned();
+    let active = verified_proof(&site, &verified, "active");
+    assert_eq!(active.marker_proved, 2);
+    assert_eq!(
+        (
+            active.git_commits.emitted,
+            active.git_commits.applied,
+            active.git_commits.content_only
+        ),
+        (0, 3, 0)
+    );
+    assert_eq!(active.pending_svn_revisions, 1);
+    // The stored SVN cursor is still the branch creation. Enrollment starts
+    // above the bridge's own three revisions.
+    assert_eq!(active.enrolled_svn_rev, active.frontier_svn_rev);
+    assert_eq!(
+        active.frontier_svn_rev,
+        active.lineage.incarnation_created_rev + 3
+    );
+    assert_eq!(
+        apply(&site, verified.reviewed_svn_floor(), &digest)
+            .await
+            .unwrap(),
+        2
+    );
+    let _db = start_upgraded(&site);
+    syncs_both_ways_without_replay(&site, "active", 1).await;
+    syncs_both_ways_without_replay(&site, "main", 0).await;
+}
+
+/// Stored shapes the installed engine leaves without any record: a team
+/// commit whose files SVN already held ("nothing to commit" moves both Git
+/// cursors), and revisions with an empty diff (the SVN cursor moves alone).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cursors_moved_without_records_by_the_old_bridge_are_verified_and_resumed() {
+    let mut site = Site::new();
+    site.import_trunk(&[("a.txt", "one\n"), ("b.txt", "two\n")]);
+    site.create_branch_pair("main", "ported");
+    site.git_commit("ported", "carried.txt", "team carried\n");
+    site.legacy_cycle("ported");
+    // Both sides receive the same file before the next cycle.
+    let same = site.git_commit("ported", "same.txt", "the same bytes\n");
+    site.svn_commit("ported", "same.txt", "the same bytes\n");
+    site.legacy_cycle("ported");
+    site.svn_empty_directory_round_trip("ported");
+    // A branch whose tip is a team commit that changes no file. The old
+    // bridge had nothing to carry and moved both Git cursors onto it.
+    site.create_branch_pair("main", "empty");
+    let clone = &site.pair("empty").clone;
+    run(
+        "git",
+        Some(clone),
+        &["commit", "-q", "--allow-empty", "-m", "release marker"],
+    );
+    run("git", Some(clone), &["push", "-q", "origin", "empty"]);
+    site.legacy_cycle("empty");
+    assert_eq!(history_sizes(&site, "empty").1, 1);
+    site.pause_all();
+    site.refresh_mirror();
+    {
+        let pair = site.pair("ported");
+        let (column, kv, revision, recorded): (String, String, i64, i64) = site
+            .conn()
+            .query_row(
+                "SELECT last_git_sha,(SELECT value FROM kv_state WHERE key='last_git_sha_'||id),
+                    last_svn_rev,
+                    (SELECT max(svn_rev) FROM sync_records WHERE repo_id=repositories.id)
+                 FROM repositories WHERE id=?1",
+                [&pair.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!((&column, &kv), (&same, &same));
+        // No Git-to-SVN record names the commit both cursors stand on, and
+        // the SVN cursor is two revisions above the last recorded one.
+        let carried: i64 = site
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM sync_records WHERE git_sha=?1 AND direction='git_to_svn'",
+                [&same],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(carried, 0);
+        assert_eq!(revision, recorded + 2);
+    }
+
+    let verified = preview(&site).await.unwrap();
+    let digest = verified
+        .review_sha256()
+        .expect("every pair verified")
+        .to_owned();
+    let ported = verified_proof(&site, &verified, "ported");
+    assert_eq!(
+        (
+            ported.git_commits.applied,
+            ported.git_commits.content_only,
+            ported.git_commits.content_only_sample.as_slice()
+        ),
+        (1, 1, [same].as_slice())
+    );
+    assert_eq!(
+        apply(&site, verified.reviewed_svn_floor(), &digest)
+            .await
+            .unwrap(),
+        3
+    );
+    let _db = start_upgraded(&site);
+    syncs_both_ways_without_replay(&site, "empty", 0).await;
+    syncs_both_ways_without_replay(&site, "ported", 0).await;
+    syncs_both_ways_without_replay(&site, "main", 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn markers_without_a_counterpart_and_foreign_git_cursors_are_refused_by_name() {
+    let mut site = Site::new();
+    site.import_trunk(&[("a.txt", "one\n"), ("b.txt", "two\n")]);
+    for name in ["forged-svn", "forged-git", "cursor", "plain"] {
+        site.create_branch_pair("main", name);
+        site.git_commit(name, "team.txt", "team\n");
+        site.svn_commit(name, "company.txt", "company\n");
+        site.legacy_cycle(name);
+        site.svn_commit("main", "a.txt", &format!("after {name}\n"));
+        site.legacy_cycle("main");
+    }
+    // A company revision that carries the bridge's marker and names no
+    // commit of the branch. The installed bridge skipped it for ever.
+    let wc = &site.pair("forged-svn").wc;
+    run("svn", Some(wc), &["update", "-q"]);
+    std::fs::write(wc.join("company.txt"), "edited\n").unwrap();
+    run(
+        "svn",
+        Some(wc),
+        &[
+            "commit",
+            "-q",
+            "-m",
+            "by hand\n\n[reposync] synced from Git 0123abcd",
+        ],
+    );
+    site.legacy_cycle("forged-svn");
+    // A team commit that carries the bridge's marker for a revision the
+    // bridge did read. The installed bridge skipped it too, so SVN lacks it.
+    let clone = &site.pair("forged-git").clone;
+    run("git", Some(clone), &["pull", "-q", "--ff-only"]);
+    std::fs::write(clone.join("team.txt"), "edited\n").unwrap();
+    let revision: i64 = site
+        .conn()
+        .query_row(
+            "SELECT last_svn_rev FROM repositories WHERE id=?1",
+            [&site.pair("forged-git").id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    run(
+        "git",
+        Some(clone),
+        &[
+            "commit",
+            "-q",
+            "-a",
+            "-m",
+            &format!("by hand\n\n[reposync] synced from SVN r{revision}"),
+        ],
+    );
+    run("git", Some(clone), &["push", "-q", "origin", "forged-git"]);
+    site.legacy_cycle("forged-git");
+    // A Git-to-SVN cursor that names a commit of another branch.
+    site.conn()
+        .execute(
+            "UPDATE kv_state SET value=?2 WHERE key='last_git_sha_'||?1",
+            rusqlite::params![site.pair("cursor").id, site.git_tip("main")],
+        )
+        .unwrap();
+    site.pause_all();
+    site.refresh_mirror();
+
+    let verified = preview(&site).await.unwrap();
+    assert_eq!(verified.review_sha256(), None);
+    assert_eq!(
+        refusal(&site, &verified, "forged-svn"),
+        Some(SiteRefusal::UnprovenBridgeRevision)
+    );
+    // The marker is not proof of content: the trees decide.
+    assert_eq!(
+        refusal(&site, &verified, "forged-git"),
+        Some(SiteRefusal::ContentDiffers)
+    );
+    assert_eq!(
+        refusal(&site, &verified, "cursor"),
+        Some(SiteRefusal::GitCursorUnproven)
+    );
+    for name in ["main", "plain"] {
         assert_eq!(refusal(&site, &verified, name), None, "{name}");
     }
 }

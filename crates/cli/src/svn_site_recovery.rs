@@ -84,6 +84,33 @@ fn report(site: &VerifiedSite) -> usize {
                     proof.git_tip,
                     proof.pending_svn_revisions
                 );
+                let git = &proof.git_commits;
+                println!(
+                    "  Git commits of this pair: {} written by the old bridge, {} carried to SVN by it, {} neither",
+                    git.emitted, git.applied, git.content_only
+                );
+                if git.content_only > 0 {
+                    println!("  The old bridge never carried these commits. Their content is in SVN only because the SVN tree at r{} equals the Git tip. They will not be replayed. Check that this is what you expect:", proof.frontier_svn_rev);
+                    for sha in &git.content_only_sample {
+                        println!("    {sha}");
+                    }
+                    if git.content_only > git.content_only_sample.len() {
+                        println!(
+                            "    and {} older",
+                            git.content_only - git.content_only_sample.len()
+                        );
+                    }
+                }
+                if proof.marker_proved > 0 {
+                    println!(
+                        "  bridge commits recognized by their marker, without a retained record: {}",
+                        proof.marker_proved
+                    );
+                }
+                println!(
+                    "  apply starts this pair above SVN r{} and Git commit {}",
+                    proof.enrolled_svn_rev, proof.git_tip
+                );
             }
             SitePairOutcome::NoHistory => {
                 println!("  no retained history: nothing to enroll for this pair")
@@ -138,7 +165,7 @@ pub(crate) async fn run(inputs: SiteInputs, reviewed: Option<(i64, String)>) -> 
     };
     ensure!(
         digest == reviewed,
-        "review digest no longer matches the current evidence; run site-preview again"
+        "The review digest does not match the current evidence: the token is incomplete or mistyped, or SVN, Git or the database changed after the preview. Nothing was written. Run site-preview again and apply with the whole new token."
     );
     let runtime = tokio::runtime::Handle::current();
     let enrolled = tokio::task::spawn_blocking(move || {

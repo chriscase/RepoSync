@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use super::historical_enrollment::{is_installed, lower_hex, LegacyPairPins};
 use super::historical_review_key::ReviewSessionKey;
-use super::historical_transport::{read_registered_transport, RegisteredTransport};
+use super::historical_transport::{read_site_pair_transport, RegisteredTransport};
 use super::lineage_checkpoints;
 use super::{offline_snapshot, Database};
 use crate::errors::DatabaseError;
@@ -24,7 +24,8 @@ fn refused(reason: SiteRefusal) -> DatabaseError {
 }
 
 /// One retained `sync_records` row. The installed release wrote one for every
-/// revision it published in either direction.
+/// revision it published in either direction, and its daemon deleted those
+/// older than 90 days about every ten minutes. `commit_map` was never pruned.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LegacySyncRecord {
     pub svn_rev: i64,
@@ -158,18 +159,17 @@ fn read_pair(
     })?;
     for row in rows {
         let (svn_rev, git_sha, direction) = row?;
-        // The installed full import wrote each revision to both tables.
-        let imported = LegacySyncRecord {
-            svn_rev,
-            git_sha,
-            outbound: false,
-        };
-        if direction != "svn_to_git" || !records.contains(&imported) {
+        // The installed full import wrote each revision to both tables, and
+        // maintenance later deleted the sync record. A mapping needs no
+        // record: the revision-by-revision replay proves it. A retained
+        // record of the same revision must still say the same.
+        let contradicted = records
+            .iter()
+            .any(|r| r.svn_rev == svn_rev && (r.outbound || r.git_sha != git_sha));
+        if direction != "svn_to_git" || contradicted {
             block(SiteRefusal::ImportMappingMismatch);
         }
-        pair.pins
-            .mappings
-            .push((imported.svn_rev, imported.git_sha));
+        pair.pins.mappings.push((svn_rev, git_sha));
     }
     if pair.pins.mappings.windows(2).any(|w| w[0].0 >= w[1].0) {
         block(SiteRefusal::ImportMappingMismatch);
@@ -293,6 +293,40 @@ fn read_site(conn: &Connection, installed: bool) -> Result<LegacySitePins, Datab
     if pairs.is_empty() {
         return Err(refused(SiteRefusal::NoRegisteredPairs));
     }
+    // Two pairs on one Git branch, or on one SVN path or a path inside
+    // another's, would each see the other's commits as team or company work.
+    // No history of such pairs can be told apart.
+    let endpoints: Vec<_> = pairs
+        .iter()
+        .map(|pair| {
+            let pins = &pair.pins;
+            (
+                (
+                    pins.git_api_url.clone(),
+                    pins.git_repo.clone(),
+                    pins.git_branch.clone(),
+                ),
+                pins.svn_url.trim_end_matches('/').to_owned(),
+                // Ends with a slash, so that `trunk` is not inside `trunk-2`.
+                // The repository root contains every path.
+                match pins.svn_branch.trim_matches('/') {
+                    "" => String::new(),
+                    path => format!("{path}/"),
+                },
+            )
+        })
+        .collect();
+    for (index, pair) in pairs.iter_mut().enumerate() {
+        let (git, svn_root, svn_path) = &endpoints[index];
+        let shared = endpoints.iter().enumerate().any(|(other, (g, r, p))| {
+            other != index
+                && (g == git
+                    || (r == svn_root && (p.starts_with(svn_path) || svn_path.starts_with(p))))
+        });
+        if shared {
+            pair.blocked.get_or_insert(SiteRefusal::PairsShareEndpoint);
+        }
+    }
     Ok(LegacySitePins {
         pairs,
         storage_sha256: storage_digest(conn)?,
@@ -338,7 +372,7 @@ fn read_site_transport(
     let pairs = pins
         .pairs
         .iter()
-        .map(|pair| read_registered_transport(conn, &pair.pins, session))
+        .map(|pair| read_site_pair_transport(conn, &pair.pins, session))
         .collect::<Result<_, _>>()?;
     Ok(SiteTransport {
         pins: pins.clone(),
@@ -366,6 +400,91 @@ fn original_view(mut pins: LegacySitePins) -> LegacySitePins {
     pins
 }
 
+/// Start one verified pair from the point the site run proved: the complete
+/// SVN tree at the frontier equals the Git branch tip.
+///
+/// The SVN cursor becomes the frontier. Every branch revision at or below it
+/// is contained in that tree, so the engine never reads one of them and
+/// needs no record to recognize the old bridge's own commits among them.
+///
+/// The Git cursor, in both of its copies, becomes the branch tip. The engine
+/// resumes Git from its handled cursor and replays every commit above it that
+/// has no record. The installed bridge left that cursor below commits it
+/// never carried and below commits whose records it later deleted. Replaying
+/// one of those writes its files over SVN content that may be newer. With the
+/// cursor on the tip nothing at or below it is replayed, which loses nothing:
+/// the content of every such commit is in the SVN tree at the frontier.
+///
+/// The engine accepts a handled Git cursor only with evidence for that exact
+/// commit. The evidence written here is the engine's own no-SVN-delta
+/// receipt, which states what was proved: the paths the tip commit changed
+/// are in SVN at the frontier revision with the same bytes and file kind.
+fn start_from_proved_point(
+    conn: &Connection,
+    pins: &LegacyPairPins,
+    proof: &crate::legacy_site_recovery::SitePairProof,
+    canonical: &lineage_checkpoints::CanonicalLineage,
+    now: &str,
+) -> Result<(), DatabaseError> {
+    let id = &pins.repo_id;
+    let tip = &proof.git_tip;
+    let updated = conn.execute(
+        "UPDATE repositories SET last_svn_rev=?2,last_git_sha=?3 WHERE id=?1",
+        params![id, proof.enrolled_svn_rev, tip],
+    )?;
+    if updated != 1 {
+        return Err(refused(SiteRefusal::SourceChangedDuringReview));
+    }
+    let upsert = "INSERT INTO kv_state(key,value,updated_at) VALUES(?1,?2,?3)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at";
+    conn.execute(
+        upsert,
+        params![
+            format!("last_svn_rev_{id}"),
+            proof.enrolled_svn_rev.to_string(),
+            now
+        ],
+    )?;
+    // Both spellings of the handled Git cursor, so no copy disagrees.
+    crate::echo_receipt_scope::write_scoped_last_git_sha_kv(conn, id, tip, now)?;
+    conn.execute(upsert, params![format!("last_git_sha_{id}"), tip, now])?;
+    let projection =
+        json!({"allowed_paths": Vec::<String>::new(), "blocked_patterns": Vec::<String>::new()})
+            .to_string();
+    let mut receipt = if proof.tip_delta.is_empty() {
+        json!({"version":1,"repo_id":id,"git_sha":tip,"outcome":"empty_commit",
+            "projection":projection})
+    } else {
+        json!({"version":3,"repo_id":id,"git_sha":tip,"outcome":"no_svn_delta",
+            "projection":projection,
+            "target":{"svn_revision":proof.frontier_svn_rev,"svn_uuid":canonical.svn_uuid,
+                "svn_url":canonical.svn_url,"paths":proof.tip_delta,
+                "semantic_projection":"regular_file_bytes_no_properties_v1"}})
+    };
+    receipt["evidence"] = json!("legacy_site_enrollment");
+    crate::echo_receipt_scope::attach_generation_to_receipt(&mut receipt, pins.generation);
+    super::repo_scope_identity::attach_scope_uuid_to_receipt(&mut receipt, &pins.scope_uuid);
+    if crate::echo_suppression::verify_no_target_receipt(
+        &receipt,
+        id,
+        tip,
+        &projection,
+        pins.generation,
+        Some(&pins.scope_uuid),
+    ) != crate::echo_suppression::NoTargetReceiptVerdict::Accepted
+    {
+        return Err(refused(SiteRefusal::SourceChangedDuringReview));
+    }
+    crate::echo_receipt_scope::write_git_no_target_receipt_kv(
+        conn,
+        id,
+        pins.generation,
+        tip,
+        &receipt.to_string(),
+        now,
+    )
+}
+
 fn persist(conn: &Connection, site: VerifiedSite) -> Result<usize, DatabaseError> {
     let stored = read_site(conn, false)?;
     if &original_view(stored.clone()) != site.pins() {
@@ -391,44 +510,35 @@ fn persist(conn: &Connection, site: VerifiedSite) -> Result<usize, DatabaseError
         }
         canonical.scope_uuid.clone_from(&pins.scope_uuid);
         canonical.generation = pins.generation;
-        // The original catalog had no canonical tables. Any row here was not
-        // written by this cutover.
+        // The original catalog had no canonical tables, handled Git baseline
+        // or no-target receipts. Any such row was not written by this cutover.
         let occupied: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM canonical_lineage WHERE scope_uuid=?1)
               OR EXISTS(SELECT 1 FROM canonical_checkpoints WHERE scope_uuid=?1)
               OR EXISTS(SELECT 1 FROM canonical_mapping_outcomes WHERE scope_uuid=?1)
-              OR EXISTS(SELECT 1 FROM kv_state WHERE key=?2)",
+              OR EXISTS(SELECT 1 FROM kv_state WHERE key=?2
+                  OR key GLOB 'handled_git_no_target_'||?1||'_*'
+                  OR key GLOB 'handled_git_no_target_'||?3||'_*'
+                  OR key GLOB 'handled_svn_no_target_'||?1||'_*'
+                  OR key GLOB 'handled_svn_no_target_'||?3||'_*')",
             params![
                 pins.scope_uuid,
-                format!("handled_git_baseline_{}", pins.repo_id)
+                format!("handled_git_baseline_{}", pins.repo_id),
+                pins.repo_id
             ],
             |r| r.get(0),
         )?;
-        if occupied {
+        if occupied || proof.git_tip.len() != 40 || proof.enrolled_svn_rev < pins.last_svn_rev {
             return Err(refused(SiteRefusal::SourceChangedDuringReview));
         }
         lineage_checkpoints::pin_canonical_lineage(conn, &canonical)?;
         let now = chrono::Utc::now().to_rfc3339();
-        if let Some((svn_rev, git_sha)) = &proof.handled_git_baseline {
-            // The engine accepts an SVN-emitted Git tip as the handled Git
-            // frontier only with this record. The site proof established the
-            // same fact: the tip equals SVN at the verified frontier.
-            let projection =
-                json!({"allowed_paths": Vec::<String>::new(), "blocked_patterns": Vec::<String>::new()})
-                    .to_string();
-            let baseline = json!({"version":1,"repo_id":pins.repo_id,"git_sha":git_sha,
-                "svn_rev":svn_rev,"projection":projection});
-            conn.execute(
-                "INSERT INTO kv_state(key,value,updated_at) VALUES(?1,?2,?3)",
-                params![
-                    format!("handled_git_baseline_{}", pins.repo_id),
-                    baseline.to_string(),
-                    now
-                ],
-            )?;
-        }
-        let audit = json!({"version":1,"profile":"legacy_site_v1","scope_uuid":pins.scope_uuid,
-            "generation":pins.generation,"last_svn_rev":pins.last_svn_rev,
+        start_from_proved_point(conn, pins, proof, &canonical, &now)?;
+        let audit = json!({"version":2,"profile":"legacy_site_v2","scope_uuid":pins.scope_uuid,
+            "generation":pins.generation,
+            "stored_cursors":{"last_svn_rev":pins.last_svn_rev,"last_git_sha":pins.last_git_sha,
+                "git_to_svn_git_sha":pair.inbound_git_sha},
+            "enrolled_cursors":{"last_svn_rev":proof.enrolled_svn_rev,"last_git_sha":proof.git_tip},
             "site_storage_sha256":stored.storage_sha256,"site_review_sha256":review,
             "canonical_lineage":canonical,"provenance":proof.provenance});
         conn.execute(
@@ -436,8 +546,8 @@ fn persist(conn: &Connection, site: VerifiedSite) -> Result<usize, DatabaseError
              VALUES (?1,?2,?3,?4,?5,1,?6)",
             params![
                 ACTION,
-                pins.last_svn_rev,
-                pins.last_git_sha,
+                proof.enrolled_svn_rev,
+                proof.git_tip,
                 audit.to_string(),
                 now,
                 pins.repo_id
@@ -569,13 +679,49 @@ mod tests {
             ("INSERT INTO conflicts(id,repo_id,file_path,conflict_type,status,created_at) VALUES('c',?1,'a','content','detected','t')", SiteRefusal::UnfinishedWork),
             ("INSERT INTO sync_records(id,repo_id,svn_rev,git_sha,direction,timestamp,synced_at,status) VALUES('f',?1,3,'abc','svn_to_git','t','t','applied')", SiteRefusal::UnsupportedSyncRecord),
             ("INSERT INTO sync_records(id,repo_id,svn_rev,git_sha,direction,timestamp,synced_at,status) VALUES('f',?1,3,'0123456789012345678901234567890123456789','svn_to_git','t','t','failed')", SiteRefusal::UnsupportedSyncRecord),
-            ("INSERT INTO commit_map(repo_id,svn_rev,git_sha,direction,synced_at) VALUES(?1,9,'0123456789012345678901234567890123456789','svn_to_git','t')", SiteRefusal::ImportMappingMismatch),
+            ("INSERT INTO commit_map(repo_id,svn_rev,git_sha,direction,synced_at) VALUES(?1,9,'0123456789012345678901234567890123456789','git_to_svn','t')", SiteRefusal::ImportMappingMismatch),
+            ("INSERT INTO commit_map(repo_id,svn_rev,git_sha,direction,synced_at) VALUES(?1,9,'0123456789012345678901234567890123456789','svn_to_git','t'),(?1,9,'9876543210987654321098765432109876543210','svn_to_git','t')", SiteRefusal::ImportMappingMismatch),
+            ("INSERT INTO commit_map(repo_id,svn_rev,git_sha,direction,synced_at) VALUES(?1,9,'0123456789012345678901234567890123456789','svn_to_git','t');
+              INSERT INTO sync_records(id,repo_id,svn_rev,git_sha,direction,timestamp,synced_at,status) VALUES('f',?1,9,'9876543210987654321098765432109876543210','svn_to_git','t','t','applied')", SiteRefusal::ImportMappingMismatch),
             ("INSERT INTO kv_state(key,value,updated_at) VALUES('last_svn_rev_'||?1,'7','t')", SiteRefusal::CursorContradiction),
         ] {
             let conn = installed();
-            conn.execute(sql, [BRANCH]).unwrap();
+            conn.execute_batch(&sql.replace("?1", &format!("'{BRANCH}'")))
+                .unwrap();
             assert_eq!(blocked(&conn, BRANCH), Some(reason), "{sql}");
             assert_eq!(blocked(&conn, TRUNK), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn an_import_mapping_needs_no_sync_record() {
+        // The installed daemon deleted sync records after 90 days and kept
+        // `commit_map`. The mapping alone is read for the replay.
+        let conn = installed();
+        conn.execute_batch("DELETE FROM sync_records").unwrap();
+        let pins = read_legacy_site_pins(&conn).unwrap();
+        let trunk = pins.pairs.iter().find(|p| p.pins.repo_id == TRUNK).unwrap();
+        assert_eq!(trunk.pins.mappings, [(2, TIP.to_owned())]);
+        assert!(trunk.records.is_empty() && trunk.blocked.is_none() && trunk.retained);
+    }
+
+    #[test]
+    fn pairs_that_share_a_git_branch_or_an_svn_path_are_both_blocked() {
+        for (sql, pairs) in [
+            ("UPDATE repositories SET git_branch='trunk'", true),
+            ("UPDATE repositories SET svn_branch='trunk'", true),
+            // One path inside the other.
+            ("UPDATE repositories SET svn_branch='/trunk/sub/' WHERE svn_branch<>'trunk'", true),
+            // The same names in another Git repository or SVN repository are other endpoints.
+            ("UPDATE repositories SET git_branch='trunk',svn_branch='trunk';
+              UPDATE repositories SET git_repo='fixture/other',svn_url='file:///other' WHERE parent_id IS NULL", false),
+            ("UPDATE repositories SET svn_branch='trunk-2' WHERE svn_branch<>'trunk'", false),
+        ] {
+            let conn = installed();
+            conn.execute_batch(sql).unwrap();
+            let expected = pairs.then_some(SiteRefusal::PairsShareEndpoint);
+            assert_eq!(blocked(&conn, BRANCH), expected, "{sql}");
+            assert_eq!(blocked(&conn, TRUNK), expected, "{sql}");
         }
     }
 
