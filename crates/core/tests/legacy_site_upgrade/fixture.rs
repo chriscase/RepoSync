@@ -1,0 +1,738 @@
+//! A disposable legacy/team-install site: one SVN repository, one Git
+//! repository, a trunk pair and branch pairs created the way the installed
+//! release created them (`svn copy` plus a Git branch, "start from now").
+//!
+//! The rows written here follow the installed release's own writers
+//! (`import.rs`, `sync_engine.rs` and `create_branch_pair` on
+//! `legacy/team-install`): a full import writes `commit_map` and
+//! `sync_records`; every later sync writes `sync_records` only, in both
+//! directions; an SVN revision the bridge committed is never added to
+//! `last_svn_rev`.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use rusqlite::{params, Connection};
+use tempfile::TempDir;
+
+pub const MARKER: &str = "[reposync]";
+
+pub fn run(tool: &str, dir: Option<&Path>, args: &[&str]) -> String {
+    let mut command = Command::new(tool);
+    command
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "Fixture Developer")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Fixture Developer")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        .env("LC_ALL", "C.UTF-8");
+    if let Some(dir) = dir {
+        command.current_dir(dir);
+    }
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{tool} {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+pub struct Pair {
+    pub id: String,
+    pub svn_branch: String,
+    pub git_branch: String,
+    /// SVN working copy of this pair's branch, used as the company developer.
+    pub wc: PathBuf,
+    /// Git clone on this pair's branch, used as the team developer.
+    pub clone: PathBuf,
+    /// The bridge's own clone, where the installed release kept it:
+    /// `<data>/repos/<id>/git-repo`, with HEAD on the pair's branch.
+    pub bridge: PathBuf,
+}
+
+pub struct Site {
+    pub tmp: TempDir,
+    pub svn_dir: PathBuf,
+    pub svn_root: String,
+    pub bare: PathBuf,
+    pub git_api_url: String,
+    pub data: PathBuf,
+    pub mirror: PathBuf,
+    pub pairs: Vec<Pair>,
+}
+
+fn file_url(path: &Path) -> String {
+    reqwest::Url::from_file_path(path).unwrap().to_string()
+}
+
+impl Site {
+    /// An installed v14 catalog with no registrations yet.
+    pub fn new() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let svn_dir = root.join("svn");
+        run("svnadmin", None, &["create", svn_dir.to_str().unwrap()]);
+        let bare = root.join("git/fixture/project.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        run(
+            "git",
+            None,
+            &[
+                "init",
+                "--bare",
+                "--initial-branch",
+                "main",
+                bare.to_str().unwrap(),
+            ],
+        );
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let conn = Connection::open(data.join("reposync.db")).unwrap();
+        conn.execute_batch(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../daemon/tests/fixtures/schema-v12.sql"
+        )))
+        .unwrap();
+        // The two statements the installed branches registered as v13 and v14.
+        // Their recorded text, including its spacing, is how the candidate
+        // recognizes the installed catalog.
+        conn.execute_batch(concat!(
+            "CREATE INDEX IF NOT EXISTS idx_sync_records_repo_dir_status_rev\n",
+            "            ON sync_records (repo_id, direction, status, svn_rev);\n",
+            "ALTER TABLE repositories ADD COLUMN cloned_from_id TEXT;\n",
+            "CREATE INDEX IF NOT EXISTS idx_repositories_cloned_from\n",
+            "            ON repositories(cloned_from_id);\n",
+            "PRAGMA user_version=14;"
+        ))
+        .unwrap();
+        Self {
+            svn_root: file_url(&svn_dir),
+            git_api_url: file_url(&root.join("git")),
+            mirror: root.join("mirror.git"),
+            svn_dir,
+            bare,
+            data,
+            pairs: Vec::new(),
+            tmp,
+        }
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.data.join("reposync.db")
+    }
+
+    pub fn conn(&self) -> Connection {
+        Connection::open(self.db_path()).unwrap()
+    }
+
+    pub fn pair(&self, name: &str) -> &Pair {
+        self.pairs
+            .iter()
+            .find(|pair| pair.git_branch == name)
+            .unwrap()
+    }
+
+    pub fn branch_url(&self, svn_branch: &str) -> String {
+        format!("{}/{}", self.svn_root, svn_branch)
+    }
+
+    pub fn youngest(&self) -> i64 {
+        run(
+            "svnlook",
+            None,
+            &["youngest", self.svn_dir.to_str().unwrap()],
+        )
+        .parse()
+        .unwrap()
+    }
+
+    pub fn git_tip(&self, branch: &str) -> String {
+        run(
+            "git",
+            Some(&self.bare),
+            &["rev-parse", &format!("refs/heads/{branch}")],
+        )
+    }
+
+    fn insert_pair(&mut self, svn_branch: &str, git_branch: &str, parent: Option<&str>) -> usize {
+        let id = uuid::Uuid::new_v4().to_string();
+        self.conn()
+            .execute(
+                "INSERT INTO repositories(id,name,svn_url,svn_branch,svn_username,git_provider,
+                    git_api_url,git_repo,git_branch,sync_mode,enabled,created_at,updated_at,
+                    sync_status,parent_id)
+                 VALUES(?1,?2,?3,?4,'','gitea',?5,'fixture/project',?6,'direct',1,
+                    datetime('now'),datetime('now'),'idle',?7)",
+                params![
+                    id,
+                    format!("Project / {git_branch}"),
+                    self.svn_root,
+                    svn_branch,
+                    self.git_api_url,
+                    git_branch,
+                    parent
+                ],
+            )
+            .unwrap();
+        let root = self.tmp.path().canonicalize().unwrap();
+        self.pairs.push(Pair {
+            bridge: self.data.join("repos").join(&id).join("git-repo"),
+            id,
+            svn_branch: svn_branch.into(),
+            git_branch: git_branch.into(),
+            wc: root.join(format!("wc-{git_branch}")),
+            clone: root.join(format!("dev-{git_branch}")),
+        });
+        self.pairs.len() - 1
+    }
+
+    fn checkouts(&self, index: usize) {
+        let pair = &self.pairs[index];
+        if !pair.wc.exists() {
+            run(
+                "svn",
+                None,
+                &[
+                    "checkout",
+                    "-q",
+                    &self.branch_url(&pair.svn_branch),
+                    pair.wc.to_str().unwrap(),
+                ],
+            );
+        }
+        if !pair.clone.exists() {
+            run(
+                "git",
+                None,
+                &[
+                    "clone",
+                    "-q",
+                    "--branch",
+                    &pair.git_branch,
+                    self.bare.to_str().unwrap(),
+                    pair.clone.to_str().unwrap(),
+                ],
+            );
+        }
+        if !pair.bridge.exists() {
+            std::fs::create_dir_all(&pair.bridge).unwrap();
+            run(
+                "git",
+                None,
+                &[
+                    "clone",
+                    "-q",
+                    self.bare.to_str().unwrap(),
+                    pair.bridge.to_str().unwrap(),
+                ],
+            );
+            run(
+                "git",
+                Some(&pair.bridge),
+                &[
+                    "symbolic-ref",
+                    "HEAD",
+                    &format!("refs/heads/{}", pair.git_branch),
+                ],
+            );
+            self.bridge_pull(pair);
+        }
+    }
+
+    /// The installed release's pull: fetch, then a hard reset to the remote branch.
+    fn bridge_pull(&self, pair: &Pair) {
+        run("git", Some(&pair.bridge), &["fetch", "-q", "origin"]);
+        run(
+            "git",
+            Some(&pair.bridge),
+            &[
+                "reset",
+                "-q",
+                "--hard",
+                &format!("origin/{}", pair.git_branch),
+            ],
+        );
+    }
+
+    /// Register trunk and run the installed release's full history import:
+    /// one Git commit per trunk revision, in `commit_map` and `sync_records`.
+    pub fn import_trunk(&mut self, files: &[(&str, &str)]) {
+        let trunk = self.branch_url("trunk");
+        let seed = self.tmp.path().join("seed");
+        for (index, (name, body)) in files.iter().enumerate() {
+            std::fs::write(&seed, body).unwrap();
+            let target = format!("{trunk}/{name}");
+            let mut args = vec!["-m", "company work"];
+            if index == 0 {
+                args.extend(["mkdir", &trunk]);
+            }
+            args.extend(["put", seed.to_str().unwrap(), &target]);
+            run("svnmucc", None, &args);
+        }
+        let index = self.insert_pair("trunk", "main", None);
+        let work = self.tmp.path().join("import-work");
+        run(
+            "git",
+            None,
+            &[
+                "init",
+                "-q",
+                "--initial-branch",
+                "main",
+                work.to_str().unwrap(),
+            ],
+        );
+        run(
+            "git",
+            Some(&work),
+            &["remote", "add", "origin", self.bare.to_str().unwrap()],
+        );
+        let id = self.pairs[index].id.clone();
+        let conn = self.conn();
+        let head = self.youngest();
+        let started = chrono::Utc::now().to_rfc3339();
+        let mut last = String::new();
+        for rev in 1..=head {
+            self.export_into(&trunk, rev, &work);
+            run("git", Some(&work), &["add", "-A"]);
+            run(
+                "git",
+                Some(&work),
+                &[
+                    "commit",
+                    "-q",
+                    "-m",
+                    &format!("company work\n\n{MARKER} imported from SVN r{rev}"),
+                ],
+            );
+            last = run("git", Some(&work), &["rev-parse", "HEAD"]);
+            conn.execute(
+                "INSERT INTO commit_map(repo_id,svn_rev,git_sha,direction,synced_at,svn_author,git_author)
+                 VALUES(?1,?2,?3,'svn_to_git',?4,'fixture','Fixture <fixture@example.invalid>')",
+                params![id, rev, last, chrono::Utc::now().to_rfc3339()],
+            )
+            .unwrap();
+            self.record(&conn, &id, rev, &last, "svn_to_git");
+        }
+        run("git", Some(&work), &["push", "-q", "origin", "main"]);
+        let completed = chrono::Utc::now().to_rfc3339();
+        // The installed import kept one unkeyed progress row, one unkeyed
+        // audit row and two unkeyed watermarks, then the per-repository ones.
+        conn.execute(
+            "INSERT INTO import_progress(phase,current_rev,total_revs,commits_created,batches_pushed,
+                started_at,completed_at,updated_at) VALUES('completed',?1,?1,?1,1,?2,?3,?3)",
+            params![head, started, completed],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO audit_log(action,direction,svn_rev,details,created_at,success)
+             VALUES('import_full','svn_to_git',?1,?2,?3,1)",
+            params![
+                head,
+                format!("Full history import: {head} commits from {head} revisions"),
+                completed
+            ],
+        )
+        .unwrap();
+        for (source, value) in [("svn_rev", head.to_string()), ("git_sha", last.clone())] {
+            conn.execute(
+                "INSERT INTO watermarks(source,value,updated_at) VALUES(?1,?2,?3)",
+                params![source, value, completed],
+            )
+            .unwrap();
+        }
+        self.set_kv(&conn, &format!("last_svn_rev_{id}"), &head.to_string());
+        self.set_kv(&conn, &format!("last_git_sha_{id}"), &last);
+        conn.execute(
+            "UPDATE repositories SET last_svn_rev=?2,last_git_sha=?3,last_sync_at=datetime('now') WHERE id=?1",
+            params![id, head, last],
+        )
+        .unwrap();
+        self.checkouts(index);
+    }
+
+    fn set_kv(&self, conn: &Connection, key: &str, value: &str) {
+        conn.execute(
+            "INSERT INTO kv_state(key,value,updated_at) VALUES(?1,?2,datetime('now'))
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![key, value],
+        )
+        .unwrap();
+    }
+
+    fn record(&self, conn: &Connection, id: &str, rev: i64, sha: &str, direction: &str) {
+        let now = chrono::Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO sync_records(id,repo_id,svn_rev,git_sha,direction,author,message,timestamp,synced_at,status)
+             VALUES(?1,?2,?3,?4,?5,'fixture','work',?6,?6,'applied')",
+            params![uuid::Uuid::new_v4().to_string(), id, rev, sha, direction, now],
+        )
+        .unwrap();
+    }
+
+    /// Replace the tracked files of a Git work tree with one SVN snapshot.
+    fn export_into(&self, url: &str, rev: i64, work: &Path) {
+        for entry in std::fs::read_dir(work).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name() != ".git" {
+                let path = entry.path();
+                if path.is_dir() {
+                    std::fs::remove_dir_all(path).unwrap();
+                } else {
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+        }
+        run(
+            "svn",
+            None,
+            &[
+                "export",
+                "-q",
+                "--force",
+                "-r",
+                &rev.to_string(),
+                &format!("{url}@{rev}"),
+                work.to_str().unwrap(),
+            ],
+        );
+    }
+
+    /// The installed `create_branch_pair` in "start from now" mode: `svn copy`
+    /// of the parent's branch, a Git branch from the parent's tip, a child
+    /// registration and a watermark at the repository's youngest revision.
+    pub fn create_branch_pair(&mut self, parent: &str, name: &str) {
+        let (parent_id, parent_svn, parent_git) = {
+            let parent = self.pair(parent);
+            (
+                parent.id.clone(),
+                parent.svn_branch.clone(),
+                parent.git_branch.clone(),
+            )
+        };
+        let branches = self.branch_url("branches");
+        if Command::new("svn")
+            .args(["info", &branches])
+            .output()
+            .unwrap()
+            .status
+            .code()
+            != Some(0)
+        {
+            run(
+                "svn",
+                None,
+                &[
+                    "mkdir",
+                    "--parents",
+                    &branches,
+                    "-m",
+                    "Create directory branches",
+                ],
+            );
+        }
+        let source_rev = self.youngest();
+        let svn_branch = format!("branches/{name}");
+        run(
+            "svn",
+            None,
+            &[
+                "copy",
+                "-r",
+                &source_rev.to_string(),
+                &self.branch_url(&parent_svn),
+                &self.branch_url(&svn_branch),
+                "-m",
+                &format!("Create branch {name} from {parent_svn} at r{source_rev}"),
+            ],
+        );
+        let tip = self.git_tip(&parent_git);
+        run(
+            "git",
+            Some(&self.bare),
+            &["update-ref", &format!("refs/heads/{name}"), &tip],
+        );
+        let index = self.insert_pair(&svn_branch, name, Some(&parent_id));
+        self.conn()
+            .execute(
+                "UPDATE repositories SET last_svn_rev=?2,last_git_sha=?3,last_sync_at=datetime('now') WHERE id=?1",
+                params![self.pairs[index].id, self.youngest(), tip],
+            )
+            .unwrap();
+        self.checkouts(index);
+    }
+
+    /// A company developer commits one file to the pair's SVN branch.
+    pub fn svn_commit(&self, pair: &str, file: &str, body: &str) -> i64 {
+        let pair = self.pair(pair);
+        run("svn", Some(&pair.wc), &["update", "-q"]);
+        std::fs::write(pair.wc.join(file), body).unwrap();
+        run("svn", Some(&pair.wc), &["add", "-q", "--force", file]);
+        run(
+            "svn",
+            Some(&pair.wc),
+            &["commit", "-q", "-m", &format!("company change to {file}")],
+        );
+        self.youngest()
+    }
+
+    /// A team developer commits one file to the pair's Git branch and pushes.
+    pub fn git_commit(&self, pair: &str, file: &str, body: &str) -> String {
+        let pair = self.pair(pair);
+        run(
+            "git",
+            Some(&pair.clone),
+            &["pull", "-q", "--ff-only", "origin", &pair.git_branch],
+        );
+        std::fs::write(pair.clone.join(file), body).unwrap();
+        run("git", Some(&pair.clone), &["add", "--", file]);
+        run(
+            "git",
+            Some(&pair.clone),
+            &["commit", "-q", "-m", &format!("team change to {file}")],
+        );
+        run(
+            "git",
+            Some(&pair.clone),
+            &["push", "-q", "origin", &pair.git_branch],
+        );
+        run("git", Some(&pair.clone), &["rev-parse", "HEAD"])
+    }
+
+    /// One cycle of the installed engine for one pair: SVN revisions above
+    /// the watermark go to Git first, then Git commits above the cursor go to
+    /// SVN. Both skip anything carrying the bridge's marker.
+    pub fn legacy_cycle(&self, pair: &str) {
+        let pair = self.pair(pair);
+        let conn = self.conn();
+        let url = self.branch_url(&pair.svn_branch);
+        let (last_rev, last_sha): (i64, String) = conn
+            .query_row(
+                "SELECT last_svn_rev,last_git_sha FROM repositories WHERE id=?1",
+                [&pair.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let head = self.youngest();
+        self.bridge_pull(pair);
+        let pending_git: Vec<String> = run(
+            "git",
+            Some(&pair.bridge),
+            &["rev-list", "--reverse", &format!("{last_sha}..HEAD")],
+        )
+        .lines()
+        .map(str::to_owned)
+        .collect();
+        for rev in last_rev + 1..=head {
+            let log = run(
+                "svn",
+                None,
+                &[
+                    "log",
+                    "-q",
+                    "-r",
+                    &rev.to_string(),
+                    &format!("{url}@{head}"),
+                ],
+            );
+            if !log.contains(&format!("r{rev} ")) {
+                continue; // This revision changed another path.
+            }
+            let message = run(
+                "svn",
+                None,
+                &[
+                    "propget",
+                    "--revprop",
+                    "-r",
+                    &rev.to_string(),
+                    "svn:log",
+                    &self.svn_root,
+                ],
+            );
+            if message.contains(MARKER) {
+                continue;
+            }
+            let changed = run(
+                "svn",
+                None,
+                &[
+                    "diff",
+                    "--summarize",
+                    "-c",
+                    &rev.to_string(),
+                    &format!("{url}@{rev}"),
+                ],
+            );
+            for line in changed.lines() {
+                let path = line[1..].trim().strip_prefix(&format!("{url}/")).unwrap();
+                run(
+                    "svn",
+                    None,
+                    &[
+                        "export",
+                        "-q",
+                        "--force",
+                        &format!("{url}/{path}@{rev}"),
+                        pair.bridge.join(path).to_str().unwrap(),
+                    ],
+                );
+            }
+            run("git", Some(&pair.bridge), &["add", "-A"]);
+            run(
+                "git",
+                Some(&pair.bridge),
+                &[
+                    "commit",
+                    "-q",
+                    "-m",
+                    &format!("{message}\n\n{MARKER} synced from SVN r{rev}"),
+                ],
+            );
+            run(
+                "git",
+                Some(&pair.bridge),
+                &["push", "-q", "origin", &pair.git_branch],
+            );
+            let sha = run("git", Some(&pair.bridge), &["rev-parse", "HEAD"]);
+            self.record(&conn, &pair.id, rev, &sha, "svn_to_git");
+            self.set_kv(
+                &conn,
+                &format!("last_svn_rev_{}", pair.id),
+                &rev.to_string(),
+            );
+            conn.execute(
+                "UPDATE repositories SET last_svn_rev=?2,last_git_sha=?3,last_sync_at=datetime('now'),
+                    total_syncs=total_syncs+1 WHERE id=?1",
+                params![pair.id, rev, sha],
+            )
+            .unwrap();
+            self.audit(&conn, &pair.id, "svn_to_git", rev, &sha);
+        }
+        for sha in pending_git {
+            let message = run(
+                "git",
+                Some(&pair.bridge),
+                &["log", "-1", "--format=%B", &sha],
+            );
+            if message.contains(MARKER) {
+                continue;
+            }
+            run("svn", Some(&pair.wc), &["update", "-q"]);
+            let files = run(
+                "git",
+                Some(&pair.bridge),
+                &["diff-tree", "--no-commit-id", "--name-only", "-r", &sha],
+            );
+            for file in files.lines() {
+                let body = Command::new("git")
+                    .current_dir(&pair.bridge)
+                    .args(["show", &format!("{sha}:{file}")])
+                    .output()
+                    .unwrap();
+                assert!(body.status.success());
+                std::fs::write(pair.wc.join(file), body.stdout).unwrap();
+                run("svn", Some(&pair.wc), &["add", "-q", "--force", file]);
+            }
+            run(
+                "svn",
+                Some(&pair.wc),
+                &[
+                    "commit",
+                    "-q",
+                    "-m",
+                    &format!(
+                        "{}\n\n{MARKER} synced from Git {}",
+                        message.trim(),
+                        &sha[..8]
+                    ),
+                ],
+            );
+            let rev = self.youngest();
+            self.record(&conn, &pair.id, rev, &sha, "git_to_svn");
+            self.set_kv(&conn, "last_git_hash", &sha);
+            self.set_kv(&conn, &format!("last_git_sha_{}", pair.id), &sha);
+            conn.execute(
+                "UPDATE repositories SET last_git_sha=?2,last_sync_at=datetime('now'),
+                    total_syncs=total_syncs+1 WHERE id=?1",
+                params![pair.id, sha],
+            )
+            .unwrap();
+            self.audit(&conn, &pair.id, "git_to_svn", rev, &sha);
+        }
+        self.set_kv(&conn, "sync_state", "idle");
+        self.set_kv(&conn, "last_sync_at", &chrono::Utc::now().to_rfc3339());
+    }
+
+    fn audit(&self, conn: &Connection, id: &str, direction: &str, rev: i64, sha: &str) {
+        conn.execute(
+            "INSERT INTO audit_log(action,direction,svn_rev,git_sha,author,details,created_at,success,repo_id)
+             VALUES('sync_cycle',?2,?3,?4,'fixture','synced',datetime('now'),1,?1)",
+            params![id, direction, rev, sha],
+        )
+        .unwrap();
+    }
+
+    /// Pause every pair the way an operator does before stopping the service.
+    pub fn pause_all(&self) {
+        self.conn()
+            .execute("UPDATE repositories SET enabled=0,sync_status='idle'", [])
+            .unwrap();
+    }
+
+    /// A complete bare mirror of the team repository, as the runbook asks.
+    pub fn refresh_mirror(&self) {
+        if self.mirror.exists() {
+            std::fs::remove_dir_all(&self.mirror).unwrap();
+        }
+        run(
+            "git",
+            None,
+            &[
+                "clone",
+                "-q",
+                "--mirror",
+                "--no-local",
+                self.bare.to_str().unwrap(),
+                self.mirror.to_str().unwrap(),
+            ],
+        );
+    }
+
+    /// The site the readiness review described: trunk plus five branch pairs
+    /// on one SVN repository. Three branches are copies of trunk at different
+    /// revisions, one is a copy of another branch, and every pair has work
+    /// from both sides already synchronized by the installed release.
+    pub fn six_pairs() -> Self {
+        let mut site = Self::new();
+        site.import_trunk(&[("a.txt", "one\n"), ("a.txt", "two\n"), ("b.txt", "three\n")]);
+        site.svn_commit("main", "c.txt", "company main\n");
+        site.git_commit("main", "d.txt", "team main\n");
+        site.legacy_cycle("main");
+        for (parent, name) in [
+            ("main", "release-1"),
+            ("main", "release-2"),
+            ("release-1", "hotfix-1"),
+            ("main", "feature-x"),
+            ("main", "feature-y"),
+        ] {
+            site.create_branch_pair(parent, name);
+            site.svn_commit(name, &format!("{name}-svn.txt"), "company branch\n");
+            site.legacy_cycle(name);
+            site.git_commit(name, &format!("{name}-git.txt"), "team branch\n");
+            site.legacy_cycle(name);
+            // Trunk moves on between branches, so each copy has another source revision.
+            site.svn_commit("main", "a.txt", &format!("after {name}\n"));
+            site.legacy_cycle("main");
+        }
+        // The last operation differs by pair: SVN to Git, or Git to SVN.
+        site.svn_commit("feature-x", "late.txt", "company late\n");
+        site.legacy_cycle("feature-x");
+        site.pause_all();
+        site.refresh_mirror();
+        site
+    }
+}

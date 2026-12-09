@@ -25,6 +25,7 @@ mod import_links;
 pub mod late_pair;
 pub mod late_pair_publish;
 pub mod ldap_auth;
+pub mod legacy_site_recovery;
 pub mod legacy_svn_recovery;
 pub mod lfs;
 pub mod managed_remove;

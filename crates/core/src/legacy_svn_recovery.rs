@@ -119,7 +119,7 @@ impl VerifiedHistoricalLineage {
     }
 }
 
-fn digest(value: &impl Serialize) -> Result<String> {
+pub(crate) fn digest(value: &impl Serialize) -> Result<String> {
     Ok(hex::encode(Sha256::digest(serde_json::to_vec(value)?)))
 }
 
@@ -146,7 +146,7 @@ fn checked_url(raw: &str, schemes: &[&str]) -> Result<Url> {
     Ok(url)
 }
 
-fn branch_url(pair: &LegacyPairPins) -> Result<String> {
+pub(crate) fn branch_url(pair: &LegacyPairPins) -> Result<String> {
     checked_url(&pair.svn_url, &["file", "https"])?;
     ensure!(
         !pair.svn_url.ends_with('/')
@@ -161,7 +161,7 @@ fn branch_url(pair: &LegacyPairPins) -> Result<String> {
     Ok(format!("{}/{}", pair.svn_url, pair.svn_branch))
 }
 
-fn oid(raw: &str) -> Result<Oid> {
+pub(crate) fn oid(raw: &str) -> Result<Oid> {
     let id = Oid::from_str(raw).context("invalid retained Git object ID")?;
     ensure!(
         !id.is_zero() && id.to_string() == raw,
@@ -170,7 +170,7 @@ fn oid(raw: &str) -> Result<Oid> {
     Ok(id)
 }
 
-fn open_mirror(path: &Path) -> Result<Repository> {
+pub(crate) fn open_mirror(path: &Path) -> Result<Repository> {
     let repo = Repository::open_bare(path).context("approved bare Git repository unavailable")?;
     ensure!(
         repo.is_bare() && repo.path().canonicalize()? == path.canonicalize()?,
@@ -199,7 +199,12 @@ fn require_local_ref(path: &Path, reference: &str, tip: Oid) -> Result<()> {
     Ok(())
 }
 
-fn registered_ref(url: &Url, reference: &str, tip: Oid, token: Option<&str>) -> Result<()> {
+pub(crate) fn registered_ref(
+    url: &Url,
+    reference: &str,
+    tip: Oid,
+    token: Option<&str>,
+) -> Result<()> {
     match url.scheme() {
         "file" => require_local_ref(
             &url.to_file_path()
@@ -217,7 +222,7 @@ fn registered_ref(url: &Url, reference: &str, tip: Oid, token: Option<&str>) -> 
     }
 }
 
-fn mapped_trees(pair: &LegacyPairPins, mirror: &Path) -> Result<Vec<Oid>> {
+pub(crate) fn mapped_trees(pair: &LegacyPairPins, mirror: &Path) -> Result<Vec<Oid>> {
     let repo = open_mirror(mirror)?;
     let mut previous = None;
     let mut trees = Vec::with_capacity(pair.mappings.len());
@@ -260,18 +265,27 @@ struct ScopedHistory {
     revisions: Vec<SvnLogEntry>,
 }
 
-async fn history_at_head(
+/// The complete history of one branch path incarnation, oldest first, as
+/// `svn log --stop-on-copy` reports it at one pegged revision.
+pub(crate) struct BranchLog {
+    pub xml: String,
+    pub identity: LiveSvnIdentity,
+    pub entries: Vec<SvnLogEntry>,
+}
+
+/// Read and check one incarnation. The branch path may only be modified after
+/// its creation, and no ancestor may be copied or replaced. A creation that is
+/// itself a copy is accepted only when the caller verifies the copy source and
+/// proves the pair from the copy forward (`copied_origin`).
+pub(crate) async fn branch_log_at(
     client: &SvnClient,
     info: &SvnInfo,
-    branch: &str,
-    pair: &LegacyPairPins,
-) -> Result<ScopedHistory> {
+    svn_branch: &str,
+    copied_origin: bool,
+) -> Result<BranchLog> {
+    use crate::legacy_site_recovery::SiteRefusal;
     let head = info.latest_rev;
-    let completion = pair.import_completion_svn_rev.unwrap_or(pair.last_svn_rev);
-    ensure!(
-        completion >= pair.last_svn_rev && head >= completion,
-        "SVN does not cover the original import completion"
-    );
+    let branch = format!("/{svn_branch}");
     let xml = client.copy_history_xml_at_rev(head, true).await?;
     let mut log = parse_copy_history_entries(&xml, true)?;
     let identity =
@@ -304,12 +318,15 @@ async fn history_at_head(
         for p in &entry.changed_paths {
             if p.path == branch {
                 if entry.revision == created {
+                    // A replacement ("R") is a different node at the same
+                    // path. It is never accepted as an origin.
+                    ensure!(p.action == "A", SiteRefusal::SvnBranchReplaced);
                     ensure!(
-                        p.action == "A" && p.copy_from_path.is_none(),
-                        "copied or replaced SVN branch origin"
+                        p.copy_from_path.is_none() || copied_origin,
+                        "copied SVN branch origin"
                     );
                 } else {
-                    ensure!(p.action == "M", "SVN branch incarnation changed");
+                    ensure!(p.action == "M", SiteRefusal::SvnBranchReplaced);
                 }
             } else if branch
                 .strip_prefix(&p.path)
@@ -321,7 +338,7 @@ async fn history_at_head(
                         || (entry.revision == created
                             && p.action == "A"
                             && p.copy_from_path.is_none()),
-                    "SVN branch ancestor was copied or replaced"
+                    SiteRefusal::SvnBranchReplaced
                 );
             }
         }
@@ -330,23 +347,27 @@ async fn history_at_head(
         log[0].changed_paths.iter().any(|p| p.path == branch),
         "SVN branch creation is not directly proved"
     );
-    log.retain(|entry| entry.revision <= completion);
     ensure!(
-        pair.mappings
-            .iter()
-            .all(|(rev, _)| log.binary_search_by_key(rev, |e| e.revision).is_ok()),
-        "retained mapping names a revision outside this SVN branch history"
+        identity.incarnation_created_rev == created
+            && identity.branch_path == svn_branch
+            && (copied_origin
+                || (identity.copy_from_path.is_none() && identity.copy_from_rev.is_none()))
+            && identity.copy_from_path.is_some() == identity.copy_from_rev.is_some(),
+        "historical SVN incarnation is ambiguous"
     );
-    if let Some(expected) = pair.import_log_entry_count {
-        ensure!(
-            usize::try_from(expected).ok() == Some(log.len()),
-            "old import progress and SVN log disagree"
-        );
-    }
-    // The normal observer models actions and copy ancestry. Also preserve the
-    // verbose node kinds, text/property flags and any future validated
-    // attributes so two different changes cannot collapse into one receipt.
-    let xml = roxmltree::Document::parse(&xml)?;
+    Ok(BranchLog {
+        xml,
+        identity,
+        entries: log,
+    })
+}
+
+/// Bind the verbose log through one revision. The normal observer models
+/// actions and copy ancestry. Also preserve the verbose node kinds,
+/// text/property flags and any future validated attributes so two different
+/// changes cannot collapse into one receipt.
+pub(crate) fn history_digest(xml: &str, log: &[SvnLogEntry], through: i64) -> Result<String> {
+    let xml = roxmltree::Document::parse(xml)?;
     let mut attributes = BTreeMap::new();
     let mut revprops = BTreeMap::new();
     for entry in xml.root_element().children().filter(|n| n.is_element()) {
@@ -354,7 +375,7 @@ async fn history_at_head(
             .attribute("revision")
             .context("missing SVN revision")?
             .parse()?;
-        if rev > completion {
+        if rev > through {
             continue;
         }
         let mut groups = entry
@@ -404,15 +425,40 @@ async fn history_at_head(
                 .insert(path, attrs);
         }
     }
+    digest(&(log, attributes, revprops))
+}
+
+async fn history_at_head(
+    client: &SvnClient,
+    info: &SvnInfo,
+    pair: &LegacyPairPins,
+) -> Result<ScopedHistory> {
+    let head = info.latest_rev;
+    let completion = pair.import_completion_svn_rev.unwrap_or(pair.last_svn_rev);
     ensure!(
-        identity.incarnation_created_rev == created
-            && identity.branch_path == pair.svn_branch
-            && identity.copy_from_path.is_none()
-            && identity.copy_from_rev.is_none(),
-        "historical SVN incarnation is ambiguous"
+        completion >= pair.last_svn_rev && head >= completion,
+        "SVN does not cover the original import completion"
     );
+    let BranchLog {
+        xml,
+        identity,
+        entries: mut log,
+    } = branch_log_at(client, info, &pair.svn_branch, false).await?;
+    log.retain(|entry| entry.revision <= completion);
+    ensure!(
+        pair.mappings
+            .iter()
+            .all(|(rev, _)| log.binary_search_by_key(rev, |e| e.revision).is_ok()),
+        "retained mapping names a revision outside this SVN branch history"
+    );
+    if let Some(expected) = pair.import_log_entry_count {
+        ensure!(
+            usize::try_from(expected).ok() == Some(log.len()),
+            "old import progress and SVN log disagree"
+        );
+    }
     Ok(ScopedHistory {
-        digest: digest(&(&log, attributes, revprops))?,
+        digest: history_digest(&xml, &log, completion)?,
         identity,
         revisions: log,
     })
@@ -436,7 +482,7 @@ async fn observe_svn(
                 .is_ok_and(|id| !id.is_nil() && id.to_string() == info.uuid),
         "SVN repository identity, location or revision differs"
     );
-    let history = history_at_head(client, &info, &branch, pair).await?;
+    let history = history_at_head(client, &info, pair).await?;
     let branch_revisions = history.revisions.len();
     let has_skipped = branch_revisions != pair.mappings.len();
     tracing::info!(
@@ -554,7 +600,7 @@ async fn require_stable_source(
             && after.root_url == evidence.identity.root_url,
         "SVN source changed during review"
     );
-    let history = history_at_head(client, &after, &format!("/{}", pair.svn_branch), pair).await?;
+    let history = history_at_head(client, &after, pair).await?;
     ensure!(
         history.digest == evidence.log && history.identity == evidence.identity,
         "SVN history changed during review"
