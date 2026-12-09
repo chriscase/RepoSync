@@ -72,15 +72,39 @@ async fn apply(site: &Site, floor: i64, digest: &str) -> Result<usize, DatabaseE
     let (data, mirror, digest) = (site.data.clone(), site.mirror.clone(), digest.to_owned());
     let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
-        let verify = |pins: &LegacySitePins, transport: &SiteTransport| {
-            runtime
-                .block_on(transport.verify(pins, &mirror, Some(floor)))
-                .map_err(|e| DatabaseError::Other(e.to_string()))
-        };
-        prepare_site_cutover(&data, &digest, None, verify)
+        // The data directory lock is an flock. A `git` or `svn` child that
+        // another test thread is starting holds a copy of a descriptor this
+        // process has just closed until it executes, so the lock can look
+        // taken for a moment. One process never does this outside the tests.
+        let mut attempts = 0;
+        loop {
+            let verify = |pins: &LegacySitePins, transport: &SiteTransport| {
+                runtime
+                    .block_on(transport.verify(pins, &mirror, Some(floor)))
+                    .map_err(|e| DatabaseError::Other(e.to_string()))
+            };
+            match prepare_site_cutover(&data, &digest, None, verify) {
+                Err(DatabaseError::DataDirInUse(_)) if attempts < 100 => {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                result => return result,
+            }
+        }
     })
     .await
     .unwrap()
+}
+
+/// The review token of a site whose every pair verified.
+fn reviewed(site: &Site, verified: &VerifiedSite) -> String {
+    let refused: Vec<_> = site
+        .pairs
+        .iter()
+        .filter_map(|pair| Some((&pair.git_branch, refusal(site, verified, &pair.git_branch)?)))
+        .collect();
+    assert!(refused.is_empty(), "{refused:?}");
+    verified.review_sha256().unwrap().to_owned()
 }
 
 fn refusal(site: &Site, verified: &VerifiedSite, pair: &str) -> Option<SiteRefusal> {
@@ -128,10 +152,7 @@ async fn six_pair_site_is_verified_upgraded_together_and_every_pair_syncs_both_w
 
     let verified = preview(&site).await.unwrap();
     untouched(&site, &before);
-    let digest = verified
-        .review_sha256()
-        .expect("every pair verified")
-        .to_owned();
+    let digest = reviewed(&site, &verified);
     assert_eq!(verified.reports().len(), 6);
     let proof = |name: &str| {
         let id = &site.pair(name).id;
@@ -525,7 +546,18 @@ fn start_upgraded(site: &Site) -> Database {
     // and these tests run in one process: claim and release one at a time.
     static ONE_OWNER: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ONE_OWNER.lock().unwrap_or_else(|e| e.into_inner());
-    let (db, _owner) = Database::open_with_exclusive_owner(&site.data).unwrap();
+    // As in `apply`: the lock can look taken for a moment.
+    let mut attempts = 0;
+    let (db, _owner) = loop {
+        match Database::open_with_exclusive_owner(&site.data) {
+            Ok(opened) => break opened,
+            Err(DatabaseError::DataDirInUse(_)) if attempts < 100 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(error) => panic!("{error}"),
+        }
+    };
     db.conn()
         .execute("UPDATE repositories SET enabled=1", [])
         .unwrap();
@@ -654,6 +686,28 @@ fn strand_a_team_commit(site: &Site, pair: &str) -> String {
     stranded
 }
 
+/// A team developer cherry-picks one of the bridge's own trunk commits onto
+/// a branch. The commit keeps the bridge's trailer, so the old bridge took it
+/// for its own and never carried it. The company made the same change in SVN
+/// by hand and later changed the file again.
+fn cherry_pick_a_bridge_commit(site: &Site, pair: &str) -> String {
+    site.svn_commit("main", "picked.txt", "team version\n");
+    site.legacy_cycle("main");
+    let bridge_commit = site.git_tip("main");
+    let clone = &site.pair(pair).clone;
+    run("git", Some(clone), &["fetch", "-q", "origin"]);
+    run("git", Some(clone), &["cherry-pick", &bridge_commit]);
+    run("git", Some(clone), &["push", "-q", "origin", pair]);
+    let picked = run("git", Some(clone), &["rev-parse", "HEAD"]);
+    assert!(run("git", Some(clone), &["log", "-1", "--format=%B"]).contains(fixture::MARKER));
+    site.legacy_cycle(pair);
+    site.svn_commit(pair, "picked.txt", "team version\n");
+    site.legacy_cycle(pair);
+    site.svn_commit(pair, "picked.txt", "newer company version\n");
+    site.legacy_cycle(pair);
+    picked
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn team_commit_the_old_bridge_never_carried_is_not_replayed_over_newer_svn_content() {
     let mut site = Site::new();
@@ -662,15 +716,22 @@ async fn team_commit_the_old_bridge_never_carried_is_not_replayed_over_newer_svn
     // commit: the import head, an earlier carried commit, and none at all.
     site.create_branch_pair("main", "carried");
     site.create_branch_pair("main", "fresh");
+    site.create_branch_pair("main", "picked");
     site.git_commit("carried", "earlier.txt", "team earlier\n");
     site.legacy_cycle("carried");
     let mut stranded = Vec::new();
     for name in ["main", "carried", "fresh"] {
-        stranded.push((name, strand_a_team_commit(&site, name)));
+        stranded.push((name, strand_a_team_commit(&site, name), "shared.txt"));
     }
+    // The same hole with a commit the old bridge skipped as its own.
+    stranded.push((
+        "picked",
+        cherry_pick_a_bridge_commit(&site, "picked"),
+        "picked.txt",
+    ));
     site.pause_all();
     site.refresh_mirror();
-    for (name, sha) in &stranded {
+    for (name, sha, _) in &stranded {
         let pair = site.pair(name);
         let conn = site.conn();
         let (column, kv): (String, Option<String>) = conn
@@ -685,15 +746,12 @@ async fn team_commit_the_old_bridge_never_carried_is_not_replayed_over_newer_svn
         // the Git-to-SVN cursor, when there is one.
         assert_eq!(column, site.git_tip(name), "{name}");
         assert_ne!(kv.as_deref(), Some(sha.as_str()), "{name}");
-        assert_eq!(kv.is_some(), *name != "fresh", "{name}");
+        assert_eq!(kv.is_some(), matches!(*name, "main" | "carried"), "{name}");
     }
 
     let verified = preview(&site).await.unwrap();
-    let digest = verified
-        .review_sha256()
-        .expect("every pair verified")
-        .to_owned();
-    for (name, sha) in &stranded {
+    let digest = reviewed(&site, &verified);
+    for (name, sha, _) in &stranded {
         // The preview names the commit that is accounted for only by the
         // equal trees, so the operator can look at it before applying.
         let proof = verified_proof(&site, &verified, name);
@@ -708,14 +766,14 @@ async fn team_commit_the_old_bridge_never_carried_is_not_replayed_over_newer_svn
         apply(&site, verified.reviewed_svn_floor(), &digest)
             .await
             .unwrap(),
-        3
+        4
     );
     let _db = start_upgraded(&site);
-    for (name, sha) in &stranded {
+    for (name, sha, file) in &stranded {
         syncs_both_ways_without_replay(&site, name, 0).await;
         let [svn, git] = site.sides(name);
-        assert_eq!(svn["shared.txt"], b"newer company version\n", "{name}");
-        assert_eq!(git["shared.txt"], b"newer company version\n", "{name}");
+        assert_eq!(svn[*file], b"newer company version\n", "{name}");
+        assert_eq!(git[*file], b"newer company version\n", "{name}");
         // The stranded commit was never written to SVN by the bridge.
         let log = run(
             "svn",
@@ -751,10 +809,7 @@ async fn six_pair_site_whose_sync_records_were_all_pruned_upgrades_and_syncs_wit
 
     let verified = preview(&site).await.unwrap();
     untouched(&site, &before);
-    let digest = verified
-        .review_sha256()
-        .expect("every pair verified")
-        .to_owned();
+    let digest = reviewed(&site, &verified);
     for pair in &site.pairs {
         let name = pair.git_branch.as_str();
         let proof = verified_proof(&site, &verified, name);
@@ -814,10 +869,7 @@ async fn git_active_branch_pair_with_pruned_older_records_upgrades_and_syncs() {
     site.refresh_mirror();
 
     let verified = preview(&site).await.unwrap();
-    let digest = verified
-        .review_sha256()
-        .expect("every pair verified")
-        .to_owned();
+    let digest = reviewed(&site, &verified);
     let active = verified_proof(&site, &verified, "active");
     assert_eq!(active.marker_proved, 2);
     assert_eq!(
@@ -905,10 +957,7 @@ async fn cursors_moved_without_records_by_the_old_bridge_are_verified_and_resume
     }
 
     let verified = preview(&site).await.unwrap();
-    let digest = verified
-        .review_sha256()
-        .expect("every pair verified")
-        .to_owned();
+    let digest = reviewed(&site, &verified);
     let ported = verified_proof(&site, &verified, "ported");
     assert_eq!(
         (
@@ -960,6 +1009,7 @@ async fn markers_without_a_counterpart_and_foreign_git_cursors_are_refused_by_na
     site.legacy_cycle("forged-svn");
     // A team commit that carries the bridge's marker for a revision the
     // bridge did read. The installed bridge skipped it too, so SVN lacks it.
+    // The retained record gives that revision to the bridge's real commit.
     let clone = &site.pair("forged-git").clone;
     run("git", Some(clone), &["pull", "-q", "--ff-only"]);
     std::fs::write(clone.join("team.txt"), "edited\n").unwrap();
@@ -994,22 +1044,32 @@ async fn markers_without_a_counterpart_and_foreign_git_cursors_are_refused_by_na
     site.pause_all();
     site.refresh_mirror();
 
-    let verified = preview(&site).await.unwrap();
-    assert_eq!(verified.review_sha256(), None);
-    assert_eq!(
-        refusal(&site, &verified, "forged-svn"),
-        Some(SiteRefusal::UnprovenBridgeRevision)
-    );
-    // The marker is not proof of content: the trees decide.
-    assert_eq!(
-        refusal(&site, &verified, "forged-git"),
-        Some(SiteRefusal::ContentDiffers)
-    );
-    assert_eq!(
-        refusal(&site, &verified, "cursor"),
-        Some(SiteRefusal::GitCursorUnproven)
-    );
-    for name in ["main", "plain"] {
-        assert_eq!(refusal(&site, &verified, name), None, "{name}");
+    // With every record retained, and again after the installed maintenance
+    // deleted them all: then two commits name one revision in a trailer, and
+    // neither is taken for the bridge's own.
+    for pruned in [false, true] {
+        if pruned {
+            site.age(100);
+            assert!(site.legacy_maintenance() > 0);
+            assert_eq!(stored_records(&site).0, 0);
+        }
+        let verified = preview(&site).await.unwrap();
+        assert_eq!(verified.review_sha256(), None);
+        assert_eq!(
+            refusal(&site, &verified, "forged-svn"),
+            Some(SiteRefusal::UnprovenBridgeRevision)
+        );
+        // The marker alone does not make a commit the bridge's own.
+        assert_eq!(
+            refusal(&site, &verified, "forged-git"),
+            Some(SiteRefusal::UnsyncedGitCommits)
+        );
+        assert_eq!(
+            refusal(&site, &verified, "cursor"),
+            Some(SiteRefusal::GitCursorUnproven)
+        );
+        for name in ["main", "plain"] {
+            assert_eq!(refusal(&site, &verified, name), None, "{name}");
+        }
     }
 }

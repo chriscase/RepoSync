@@ -482,7 +482,11 @@ impl Site {
     }
 
     /// Two company revisions with an empty diff: an empty directory is added,
-    /// then removed. The installed engine skips both as metadata-only.
+    /// then removed. The fixture treats both as the installed engine treats
+    /// a metadata-only revision (empty diff and no changed file listed): the
+    /// SVN cursor advances and no record is written. The installed engine
+    /// reaches the same stored shape when it cannot read the Git head for a
+    /// revision that changed nothing.
     pub fn svn_empty_directory_round_trip(&self, pair: &str) {
         let url = format!("{}/scratch", self.branch_url(&self.pair(pair).svn_branch));
         run(

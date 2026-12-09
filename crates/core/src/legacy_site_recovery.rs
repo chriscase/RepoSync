@@ -567,11 +567,14 @@ async fn prove(
         SiteRefusal::HistoryPredatesBranch
     );
 
-    // The Git branch as it is: every commit by abbreviated name, and whether
-    // its message carries the bridge's marker. The installed bridge never
-    // carried a commit with the marker to SVN.
+    // The Git branch as it is: every commit by abbreviated name, whether
+    // its message carries the bridge's marker, and how many commits name
+    // each SVN revision in a bridge trailer. The installed bridge never
+    // carried a commit with the marker to SVN, and it wrote one commit for
+    // a revision. A cherry-pick of a bridge commit keeps the trailer.
     let mut by_prefix: HashMap<String, Vec<Oid>> = HashMap::new();
     let mut marked = HashSet::new();
+    let mut trailers: HashMap<i64, usize> = HashMap::new();
     let mut walk = repo.revwalk()?;
     walk.push(tip)?;
     for id in walk {
@@ -580,13 +583,16 @@ async fn prove(
             .entry(id.to_string()[..8].to_owned())
             .or_default()
             .push(id);
-        if repo
-            .find_commit(id)?
-            .message_bytes()
+        let commit = repo.find_commit(id)?;
+        let message = commit.message_bytes();
+        if message
             .windows(MARKER.len())
             .any(|w| w == MARKER.as_bytes())
         {
             marked.insert(id);
+            if let Some(revision) = marker_revision(&String::from_utf8_lossy(message)) {
+                *trailers.entry(revision).or_default() += 1;
+            }
         }
     }
 
@@ -701,9 +707,18 @@ async fn prove(
     // The bridge's own Git commits. A retained SVN-to-Git record names one
     // and was checked above. Without a record, the commit's trailer must
     // name a revision of this SVN path that the bridge had read and that is
-    // not the bridge's own commit. A copy's creation revision is its parent's
-    // content and was never published by this pair.
+    // not the bridge's own commit. No retained record may give that revision
+    // to another commit, and no other commit of the branch may name it: of
+    // two commits with one trailer nothing tells which the bridge wrote. A
+    // copy's creation revision is its parent's content and was never
+    // published by this pair.
     let first_published = created + i64::from(identity.copy_from_path.is_some());
+    let recorded_inbound: HashSet<i64> = pair
+        .records
+        .iter()
+        .filter(|r| !r.outbound)
+        .map(|r| r.svn_rev)
+        .collect();
     let bridge_commit = |id: Oid| -> Result<bool> {
         if emitted.contains(&id) {
             return Ok(true);
@@ -713,6 +728,8 @@ async fn prove(
         Ok(marker_revision(&message).is_some_and(|revision| {
             revision >= first_published
                 && revision <= pins.last_svn_rev
+                && !recorded_inbound.contains(&revision)
+                && trailers.get(&revision) == Some(&1)
                 && by_rev
                     .get(&revision)
                     .is_some_and(|entry| !entry.message.contains(MARKER))
