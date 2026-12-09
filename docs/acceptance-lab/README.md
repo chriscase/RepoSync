@@ -79,9 +79,42 @@ Until those steps have a recorded run id and report, Cursor Cloud is not qualifi
 
 ## Workflow
 
-The Acceptance lab workflow is absent under the known hold. `.github/workflows/acceptance-lab.yml` is not in this tree. Nothing in this document claims that a pull request runs the lab, that `workflow_dispatch` is registered, or that smoke, full, or soak execute in GitHub Actions. Do not add, change, or dispatch a workflow to bypass that hold.
+`.github/workflows/acceptance-lab.yml` runs the lab on a GitHub-hosted `ubuntu-24.04` runner. It is started by hand only (`workflow_dispatch`), with a `suite` (smoke, full, soak) and an integer `seed`. No push, pull request or schedule starts it. Start it from the Actions page, or with:
 
-Full-lab, Docker, soak, native, live, and `workflow_dispatch` qualification stay **NOT_RUN**.
+```bash
+gh api -X POST repos/OWNER/REPO/actions/workflows/acceptance-lab.yml/dispatches \
+  -f ref=BRANCH -f 'inputs[suite]=full' -f 'inputs[seed]=1'
+```
+
+A full run takes about 50 minutes. Its jobs are the harness regressions, the daemon image build, the real-engine suite (full and soak only), the browser and stack run, and the candidate report. The report job prints the totals and every executed row to its log and uploads `report.json` and `report.md`. The run is red while any selected row is not a clean `PASS`, so a red run on a branch is the lab reporting, and is not by itself a broken workflow. On a pull request those red checks appear on the commit the run was started on.
+
+Soak, native, live and GitHub Enterprise qualification stay **NOT_RUN**.
+
+### Baseline on the reliability epic, 2026-12-09
+
+Two full seed-1 runs on the epic plus this harness change. They do not qualify a release.
+
+| Run | Candidate | Browser cases | Engine | Report |
+| --- | --- | --- | --- | --- |
+| [48347866386](https://github.com/chriscase/RepoSync/actions/runs/48347866386) | `5961f756` | 105 passed, 40 failed | 23 PASS, 1 PARTIAL | FAIL |
+| [48359423632](https://github.com/chriscase/RepoSync/actions/runs/48359423632) | `bebedda0` | 110 passed, 35 failed | 23 PASS, 1 PARTIAL | 139 PASS, 35 FAIL, 13 PARTIAL, 366 NOT_RUN |
+
+Between the runs, five handlers that still expected the old refusals were changed to assert the sync that exists since #389 to #394: `GIT-EXECUTABLE`, `GIT-SYMLINK`, `SVN-SYMLINK`, `SVN-PROPS-EOL-KEYWORDS-EXECUTABLE` (executable bit and a keyword file, not `svn:eol-style`) and `SVN-PROP-ONLY-REV`. Their contract in `catalog/operations.json` is now `SUPPORTED`. The frozen audit catalog is not edited. All five passed in the second run.
+
+The 35 failing rows of the second run, by cause as read from the job log:
+
+| Cause | Rows |
+| --- | --- |
+| The handler ends in a declared gap: the product has no decided contract, or the workflow is not claimed. Several of these now observe a write (`unchanged=false`), which is not judged. | `LAB_PERSONAL_ROUNDTRIP`, `GIT-EOL`, `GIT-LFS-ONGOING`, `GIT-TAG-LIFECYCLE`, `SVN-MOVE`, `SVN-COPY`, `SVN-REPLACE`, `SVN-EXTERNALS`, `SVN-EMPTY-REV`, `SVN-TAG-COPY`, `SVN-MERGE-NORMAL`, `SVN-MERGE-REVERSE`, `SVN-MERGE-CHERRY`, `SVN-MERGEINFO-ONLY`, `LDAP-DUP-OR-MISSING-ATTR`, `LDAP-FALLTHROUGH`, `WEB-RECONNECT` |
+| The handler predates late pairing and pair refresh as built. A preview answers 200 where the handler expects a refusal, and refresh refuses the lab's non-local SVN URL. | `PAIR-LATE-EXISTING-SVN`, `PAIR-PARENT-AHEAD`, `PAIR-BOTH-DIVERGED`, `PAIR-REANCHOR`, `WEB-PAIR-AND-REFRESH`, `PAIR-REFRESH-EXECUTE`, `PAIR-REFRESH-STALE-AND-REPEAT` |
+| The case needs the separate manual-poll profile (`ACCEPTANCE_LAB_ARCHIVE199_MANUAL_POLL=1`), which this workflow does not set. | `LAB_PAIR_DELETE_GIT_SIDE_ONLY`, `LAB_PAIR_DELETE_SVN_SIDE_ONLY`, `LAB_PAIR_DELETE_SIDE_REFUSED_DURING_SYNC`, `LAB_PAIR_DELETE_SIDE_UNAUTHORIZED` |
+| The harness snapshot reads the registration after it was deleted and stops on its missing scope UUID. | `PAIR-MANAGED-REMOVE`, `WEB-DELETE-NAV`, `WEB-BACK-RELOAD-DEEPLINK` |
+| The daemon answered `database is locked` while the fixture was being set up. | `PAIR-REFRESH-PREVIEW` |
+| Not diagnosed. | `LAB_SCOPES`, `GIT-CONCURRENT-TIP`, `PAIR-REMOTE-DELETE-EXPLICIT` |
+
+The two runs did not fail the same rows. `GIT-MERGE-DAG` failed only in the first run and `PAIR-REFRESH-PREVIEW` only in the second. In the first run `database is locked` stopped two other cases (`PAIR-REFRESH-STALE-AND-REPEAT`, and an import inside `LAB_PAIR_DELETE_SVN_SIDE_ONLY` before that case reached its profile check). That answer comes from the daemon under the lab's load and is a product observation, not a harness fault. The evidence scan also reports failure because it withholds every Playwright `trace.zip`, as described below.
+
+The engine `PARTIAL` row is `R01_SVNSERVE_POST_WRITE_RECOVERY`. The artifacts of these runs expire after 14 days. The job logs hold the totals.
 
 Publication withholds compressed archives, including `trace.zip`, until they are unpacked, sanitized, and scanned. The publisher emits only verified extracted diagnostics. A compressed entry that contains a secret fails the scan. Readable diagnostics that do not contain the secret can remain after the archive itself is withheld.
 
