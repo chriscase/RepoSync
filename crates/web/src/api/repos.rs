@@ -2149,7 +2149,8 @@ async fn start_repo_import(
                             .await
                         } else {
                             import::run_full_import(
-                                &svn_client,
+                                // Team sync holds SVN content as SVN stores it, links included.
+                                &svn_client.for_team_import(),
                                 &git_client,
                                 &identity_mapper,
                                 import_db,
@@ -2776,7 +2777,8 @@ async fn resume_repo_import(
                 cancel_signal: Some(cancel_signal),
             };
             import::run_full_import(
-                &svn_client,
+                // Team sync holds SVN content as SVN stores it, links included.
+                &svn_client.for_team_import(),
                 &git_client,
                 &identity_mapper,
                 import_db,

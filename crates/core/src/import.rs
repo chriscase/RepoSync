@@ -2184,6 +2184,15 @@ pub struct ImportConfig {
     pub trunk_path: String,
 }
 
+/// Take the links out of a Team import's export of one revision, and the
+/// previous revision's links out of the checkout, so that the shared copier
+/// and its verification see two trees of regular files and folders.
+fn take_revision_links(export: &Path, checkout: &Path) -> Result<crate::import_links::Links> {
+    let links = crate::import_links::take_export_links(export)?;
+    crate::import_links::remove_checkout_links(checkout)?;
+    Ok(links)
+}
+
 /// Run a full SVN history import, replaying every revision as a Git commit.
 ///
 /// Progress is updated in real-time via `progress` and optionally broadcast
@@ -3676,6 +3685,7 @@ pub async fn run_full_import(
         }
     }
 
+    let stored_form = svn_client.imports_stored_form();
     const PUSH_BATCH_SIZE: u64 = 50;
     let mut count = resume_checkpoint.map(|(_, local, _)| local).unwrap_or(0);
     let mut commits_since_push = resume_checkpoint
@@ -3719,6 +3729,9 @@ pub async fn run_full_import(
                 continue;
             }
         };
+
+        // A Team import carries links as links: see `import_links`.
+        let mut links = crate::import_links::Links::new();
 
         // P6 optimization: for revisions after the first, try applying an
         // incremental SVN diff instead of a full export.  Falls back to full
@@ -3798,7 +3811,10 @@ pub async fn run_full_import(
             if stop_requested(&progress, cancel_signal.as_ref()).await {
                 return Ok(ImportOutcome::Cancelled { commits: count });
             }
-            if let Err(e) = svn_client.export("", rev, export_dir.path()).await {
+            if let Err(e) = svn_client
+                .export_for_import("", rev, export_dir.path())
+                .await
+            {
                 if matches!(&e, crate::errors::SvnError::IoError(io)
                     if crate::process::confirmed_cancelled(io))
                     && stop_requested(&progress, cancel_signal.as_ref()).await
@@ -3813,6 +3829,10 @@ pub async fn run_full_import(
                     return Err(e).context("SVN export failed");
                 }
                 continue;
+            }
+            if stored_form {
+                links = take_revision_links(export_dir.path(), &repo_path)
+                    .context("import could not separate the revision's links")?;
             }
 
             // Remove stale files from Git working tree
@@ -3849,7 +3869,10 @@ pub async fn run_full_import(
             // An applied patch is not an independent expectation. Re-export
             // this numeric revision before any commit/publication so the
             // optimization cannot bypass file policy, types or mode checks.
-            if let Err(e) = svn_client.export("", rev, export_dir.path()).await {
+            if let Err(e) = svn_client
+                .export_for_import("", rev, export_dir.path())
+                .await
+            {
                 if matches!(&e, crate::errors::SvnError::IoError(io)
                     if crate::process::confirmed_cancelled(io))
                     && stop_requested(&progress, cancel_signal.as_ref()).await
@@ -3857,6 +3880,10 @@ pub async fn run_full_import(
                     return Ok(ImportOutcome::Cancelled { commits: count });
                 }
                 return Err(e).context("independent incremental-import export failed");
+            }
+            if stored_form {
+                links = take_revision_links(export_dir.path(), &repo_path)
+                    .context("import could not separate the revision's links")?;
             }
             // A text patch cannot carry binary files, empty files, bytes that
             // are not UTF-8 or carriage returns, and can apply cleanly while
@@ -3874,6 +3901,34 @@ pub async fn run_full_import(
         }
         verify_export_projection(export_dir.path(), &repo_path, file_policy)
             .context("independent full-import projection verification failed")?;
+        if stored_form {
+            // The regular files are in place and verified. Put this revision's
+            // links back as links and read them back by path and target.
+            let links = crate::import_links::admitted_links(&links, file_policy);
+            if !links.is_empty() {
+                let git_guard = git_client.lock().unwrap_or_else(|p| p.into_inner());
+                let holds_links = git_guard
+                    .repo()
+                    .config()
+                    .and_then(|mut config| config.snapshot())
+                    .map(|config| config.get_bool("core.symlinks").unwrap_or(true))
+                    .unwrap_or(true);
+                anyhow::ensure!(
+                    holds_links,
+                    "r{rev} holds a link and this Git checkout cannot hold links (core.symlinks is false)"
+                );
+            }
+            crate::import_links::lay_links(&repo_path, &links)
+                .with_context(|| format!("r{rev}: import could not carry the revision's links"))?;
+            // Stage with Git itself, ignored paths included, before the commit
+            // step: an ignore rule held in SVN must not keep SVN content out.
+            crate::import_links::stage_everything(&repo_path)
+                .with_context(|| format!("r{rev}: import could not stage the revision"))?;
+            // Read what is staged back against the checkout, which was
+            // verified against SVN, before anything is committed.
+            crate::import_links::verify_staged_holds_checkout(&repo_path)
+                .with_context(|| format!("r{rev}: Git would not hold what SVN stores"))?;
+        }
 
         // Update file stats — use current file count (not cumulative)
         info!(
@@ -3926,7 +3981,20 @@ pub async fn run_full_import(
             let git_client_guard = git_client.lock().unwrap_or_else(|p| p.into_inner());
             git_client_guard.repo_workdir()
         };
-        let commit_result: Result<git2::Oid> = if use_cli && operation_id.is_some() {
+        let commit_result: Result<git2::Oid> = if stored_form {
+            // Exactly the staged and verified index, committed by Git itself.
+            // The library's own staging would drop ignored paths again.
+            crate::import_links::commit_staged(
+                &push_repo_path,
+                &message,
+                (&author_name, &author_email),
+                (
+                    &import_config.committer_name,
+                    &import_config.committer_email,
+                ),
+            )
+            .and_then(|sha| Ok(git2::Oid::from_str(&sha)?))
+        } else if use_cli && operation_id.is_some() {
             import_cli_commit(
                 &push_repo_path,
                 &message,
