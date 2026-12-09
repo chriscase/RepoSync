@@ -28,6 +28,7 @@ use tracing::{debug, info, warn};
 
 mod conflict_apply;
 mod svn_content;
+pub(crate) use svn_content::is_lfs_pointer_for;
 
 use crate::config::AppConfig;
 use crate::conflict::detector::{ChangeKind, ConflictDetector, FileChange};

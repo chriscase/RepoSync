@@ -352,9 +352,9 @@ pub(super) fn write_revision_content(
                 "'{path}' is a link in SVN and this Git checkout cannot hold links (core.symlinks is false)"
             )));
         }
-        if path == ROOT_ATTRIBUTES {
+        if crate::import_links::is_git_control_name(path) {
             return Err(io_error(format!(
-                "'{ROOT_ATTRIBUTES}' is a link in SVN; Git attributes are not read through a link"
+                "'{path}' is a link in SVN; Git reads a file of that name for its own rules and it is not carried as a link"
             )));
         }
     }
@@ -522,7 +522,7 @@ pub(super) fn checkout_differs(repo_path: &Path) -> std::io::Result<bool> {
 }
 
 /// Whether `blob` is the Git LFS pointer for exactly the exported bytes.
-fn is_lfs_pointer_for(blob: &[u8], node: &Path) -> std::io::Result<bool> {
+pub(crate) fn is_lfs_pointer_for(blob: &[u8], node: &Path) -> std::io::Result<bool> {
     use sha2::Digest;
     const HEADER: &[u8] = b"version https://git-lfs.github.com/spec/v1\n";
     if blob.len() > 1024 || !blob.starts_with(HEADER) {

@@ -3920,6 +3920,10 @@ pub async fn run_full_import(
             }
             crate::import_links::lay_links(&repo_path, &links)
                 .with_context(|| format!("r{rev}: import could not carry the revision's links"))?;
+            // Stage with Git itself, ignored paths included, before the commit
+            // step: an ignore rule held in SVN must not keep SVN content out.
+            crate::import_links::stage_everything(&repo_path)
+                .with_context(|| format!("r{rev}: import could not stage the revision"))?;
         }
 
         // Update file stats — use current file count (not cumulative)
@@ -4011,6 +4015,14 @@ pub async fn run_full_import(
         match commit_result {
             Ok(oid) => {
                 let sha = oid.to_string();
+                if stored_form {
+                    // Read the commit back against the checkout, which was
+                    // verified against SVN, before the revision is recorded.
+                    crate::import_links::verify_commit_holds_checkout(&repo_path, &sha)
+                        .with_context(|| {
+                            format!("r{rev}: the Git commit does not hold what SVN stores")
+                        })?;
+                }
                 if let (Some(repo), Some(op)) = (&repo_id, &operation_id) {
                     db.note_import_local(repo, op, rev, &sha, count + 1, count + 1)
                         .context("failed to persist local import progress")?;

@@ -2423,3 +2423,34 @@ async fn a_git_folder_over_a_folder_svn_kept_verifies() {
     pair.engine.run_sync_cycle().await.expect("quiet after");
     assert_eq!(svn_youngest(&pair.svn_repo_root), before + 1);
 }
+
+/// An SVN link named like a file Git reads for its own rules is not carried: the pair
+/// stops at that revision by name and nothing is pushed.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_svn_link_named_like_a_git_rules_file_stops_the_pair() {
+    for name in [".gitignore", ".gitattributes", ".gitmodules"] {
+        let pair = pair("control-name-link").await;
+        let outside = pair.tmp.path().join("outside-rules");
+        std::fs::write(&outside, "hidden.txt\n").unwrap();
+        link_at(&pair.wc, &format!("sub/{name}"), outside.to_str().unwrap());
+        put(&pair, "sub/hidden.txt", b"must not go missing\n");
+        let revision = commit(&pair, "a link Git would read through");
+        let tip = git_output(&pair.bare, &["rev-parse", "refs/heads/main"]);
+        let error = pair.engine.run_sync_cycle().await.unwrap_err();
+        let text = error.to_string();
+        assert!(
+            text.contains(&format!("r{revision}")) && text.contains(&format!("sub/{name}")),
+            "{name}: {text}"
+        );
+        assert_eq!(
+            git_output(&pair.bare, &["rev-parse", "refs/heads/main"]),
+            tip,
+            "{name}: nothing is pushed"
+        );
+        assert_eq!(
+            git_output(&pair.bridge, &["status", "--porcelain"]),
+            "",
+            "{name}: the checkout is as it was"
+        );
+    }
+}

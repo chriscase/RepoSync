@@ -1850,3 +1850,143 @@ async fn team_sync_continues_both_ways_after_an_import_with_links_and_keywords()
         "SENTINEL-OUTSIDE-THE-REPOSITORY\n"
     );
 }
+
+/// Run a Team full import of a one-revision SVN tree built by `build`, and return the
+/// outcome with the Git checkout.
+#[cfg(unix)]
+async fn team_import_of(
+    repo_id: &'static str,
+    build: impl Fn(&Path, &Path),
+) -> (TempDir, std::path::PathBuf, anyhow::Result<ImportOutcome>) {
+    assert!(toolchain_available(), "svn, svnadmin and git are required");
+    let tmp = TempDir::new().unwrap();
+    let svn_url = create_svn_repo(tmp.path());
+    let wc = tmp.path().join("svn_wc");
+    svn_checkout(&svn_url, &wc);
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    build(&wc, &outside);
+    run_checked("svn", &wc, &["add", "--force", "--quiet", "."]);
+    run_checked("svn", &wc, &["commit", "--quiet", "-m", "r1"]);
+
+    let git_work = tmp.path().join("git_work");
+    let bare = tmp.path().join("origin.git");
+    let git_client = setup_git_with_bare_origin(&git_work, &bare);
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let db = Database::new(&data_dir.join("state.db")).unwrap();
+    db.initialize().unwrap();
+    let _fence = writer_fence::claim(&db, &data_dir).unwrap();
+    let mut repo = insert_managed_repo(&db, repo_id, &svn_url, &git_work);
+    repo.git_api_url = format!("file://{}", tmp.path().display());
+    repo.git_repo = "origin".into();
+    db.update_repository(&repo).unwrap();
+    checked_git(
+        &git_work,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &format!("file://{}", bare.display()),
+        ],
+    );
+    let op = db
+        .create_import_operation(
+            repo_id,
+            "fixture",
+            "team-control-names",
+            &import_target_fingerprint(&repo, &git_work),
+        )
+        .unwrap();
+    db.start_import_operation(repo_id, &op.id).unwrap();
+    let identity_mapper =
+        IdentityMapper::new(&reposync_core::config::IdentityConfig::default()).unwrap();
+    let outcome = reposync_core::import::run_full_import(
+        &SvnClient::new(&svn_url, "", "").for_team_import(),
+        &git_client,
+        &identity_mapper,
+        &db,
+        &FilePolicy::new(0, Vec::new()),
+        &import_config(),
+        import_run_state(repo_id, &op.id),
+    )
+    .await;
+    (tmp, git_work, outcome)
+}
+
+/// A link named like a file Git reads for its own rules is refused: Git's library
+/// would read the file it points at, outside the checkout.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn team_full_import_refuses_a_link_named_like_a_git_rules_file() {
+    let _guard = managed_import_test_lock().lock().await;
+    for name in [".gitignore", ".gitattributes", ".gitmodules"] {
+        let (_tmp, git_work, outcome) = team_import_of("team-control-link", |wc, outside| {
+            std::fs::write(outside.join("rules"), "hidden.txt\n*.crlf text eol=lf\n").unwrap();
+            std::fs::create_dir_all(wc.join("sub")).unwrap();
+            std::os::unix::fs::symlink(outside.join("rules"), wc.join("sub").join(name)).unwrap();
+            std::fs::write(wc.join("sub/hidden.txt"), "must not go missing\n").unwrap();
+            std::fs::write(wc.join("sub/f.crlf"), "x\r\ny\r\n").unwrap();
+        })
+        .await;
+        let error = format!("{:#}", outcome.expect_err("the link must be refused"));
+        assert!(
+            error.contains(&format!("sub/{name}")) && error.contains("link"),
+            "{name}: {error}"
+        );
+        assert_eq!(
+            checked_git(&git_work, &["rev-list", "--all", "--count"]).trim(),
+            "0",
+            "{name}: nothing was committed"
+        );
+    }
+}
+
+/// An ignore rule held in SVN does not keep SVN's files or links out of Git, and a Git
+/// attribute held in SVN that would rewrite a file stops the import by name.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn team_full_import_reads_each_commit_back_against_svn() {
+    let _guard = managed_import_test_lock().lock().await;
+    let (_tmp, git_work, outcome) = team_import_of("team-ignored-paths", |wc, _| {
+        std::fs::write(wc.join(".gitignore"), "ign-link\nignored.txt\nbuild/\n").unwrap();
+        std::fs::write(wc.join("a.txt"), "a\n").unwrap();
+        std::fs::write(wc.join("ignored.txt"), "still SVN content\n").unwrap();
+        std::fs::create_dir_all(wc.join("build")).unwrap();
+        std::fs::write(wc.join("build/out.bin"), [0u8, 1, 2]).unwrap();
+        std::os::unix::fs::symlink("a.txt", wc.join("ign-link")).unwrap();
+    })
+    .await;
+    assert!(
+        matches!(outcome, Ok(ImportOutcome::Completed { .. })),
+        "{outcome:?}"
+    );
+    let tree = checked_git(&git_work, &["ls-tree", "-r", "HEAD"]);
+    for (mode, path) in [
+        ("100644", "ignored.txt"),
+        ("100644", "build/out.bin"),
+        ("120000", "ign-link"),
+    ] {
+        assert!(
+            tree.lines()
+                .any(|line| line.starts_with(mode) && line.ends_with(&format!("\t{path}"))),
+            "{path} is missing from the import:\n{tree}"
+        );
+    }
+    assert_eq!(
+        checked_git(&git_work, &["status", "--porcelain"]).trim(),
+        ""
+    );
+
+    let (_tmp, _git_work, outcome) = team_import_of("team-rewriting-attribute", |wc, _| {
+        std::fs::create_dir_all(wc.join("sub")).unwrap();
+        std::fs::write(wc.join("sub/.gitattributes"), "*.crlf text eol=lf\n").unwrap();
+        std::fs::write(wc.join("sub/f.crlf"), "x\r\ny\r\n").unwrap();
+    })
+    .await;
+    let error = format!("{:#}", outcome.expect_err("Git would store other bytes"));
+    assert!(
+        error.contains("sub/f.crlf") && error.contains("does not hold the bytes SVN stores"),
+        "{error}"
+    );
+}

@@ -89,6 +89,18 @@ the path and the SVN revision or Git commit.
   rewrites the file when it is committed, usually a `text` or `eol` rule on a
   file with CRLF line endings. Remove the rule for that path in Git (or change
   the file in SVN), then let the next cycle retry. Nothing was pushed.
+- **"is a link in SVN; Git reads a file of that name for its own rules"**: SVN
+  holds a link named `.gitignore`, `.gitattributes` or `.gitmodules`. Git
+  would read the file the link points at, which may be outside the
+  repository, so RepoSync does not carry such a link. A Team full import
+  fails on it and Team sync stops at that revision. Replace the link in SVN
+  with an ordinary file, or remove it.
+- **"the Git commit does not hold what SVN stores"** during a Team full
+  import: a `.gitattributes` file held in SVN makes Git rewrite a file when it
+  is committed (usually a `text` or `eol` rule on a file with CRLF line
+  endings). The message names the file. Remove the rule or change the file in
+  SVN, then start the import again. An ignore rule held in SVN does not keep
+  SVN files out of the import.
 - **"svn_would_store_other_bytes"**: a Git commit changes a file that has an
   `svn:eol-style` or `svn:keywords` property in SVN, and SVN would store other
   bytes than Git holds: for example Git holds LF where the property says CRLF,
