@@ -394,6 +394,26 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+      # The report artifact is the record. This prints its totals and every
+      # row that ran, so the result can be read from the job log as well.
+      - name: Show report totals and executed rows
+        if: always()
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const file = process.argv[1];
+            if (!fs.existsSync(file)) { console.log("report.json was not written"); process.exit(0); }
+            const report = JSON.parse(fs.readFileSync(file, "utf8"));
+            for (const key of ["candidate", "suite", "seed", "run_id", "overall", "suite_result", "selected_suite_result", "full_qualification"]) {
+              console.log(key + "=" + JSON.stringify(report[key]));
+            }
+            console.log("counts=" + JSON.stringify(report.counts));
+            console.log("selected_suite_counts=" + JSON.stringify(report.selected_suite_counts));
+            for (const row of Array.isArray(report.rows) ? report.rows : []) {
+              if (row.status !== "NOT_RUN") console.log(String(row.status).padEnd(8) + " " + row.id + " (" + row.source + ")");
+            }
+          ' "${RUNNER_TEMP}/acceptance-lab-report/report.json"
+
       - name: Fail on infrastructure gaps or a suite that did not pass
         if: always()
         run: node tests/acceptance-lab/src/ci-gate.mjs enforce --evidence evidence --engine engine --report-dir "${RUNNER_TEMP}/acceptance-lab-report"

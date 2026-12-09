@@ -638,13 +638,55 @@ rm -f "$body" "$body.err" "$meta"
       await requireLinearPublication(lab, pair, before, commits, "seq.txt", ["A\n", "B\n", "C\n"]);
       return;
     }
-    case "GIT-EXECUTABLE":
-    case "GIT-SYMLINK":
+    case "GIT-EXECUTABLE": {
+      const pair = await own(lab, op);
+      await lab.syncGitChange(pair, "printf '#!/bin/sh\\n' > run.sh\nchmod 755 run.sh\ngit add run.sh\ngit commit -m mode\n");
+      if (await lab.svnBytes(pair, "run.sh") !== "#!/bin/sh\n") throw new Error("executable file bytes differ in SVN");
+      if (await lab.svnProperty(pair, "run.sh", "svn:executable") === "") throw new Error("svn:executable was not set");
+      if (await lab.gitEntryMode(pair, "run.sh") !== "100755") throw new Error("Git lost the executable bit");
+      await requireRepeatIdle(lab, pair);
+      lab.pass("Git executable file reached SVN with svn:executable; repeat trigger was idle");
+      return;
+    }
+    case "GIT-SYMLINK": {
+      const pair = await own(lab, op);
+      await lab.syncGitChange(pair, "printf 'target\\n' > target.txt\nln -s target.txt link.txt\ngit add target.txt link.txt\ngit commit -m link\n");
+      if (await lab.svnProperty(pair, "link.txt", "svn:special") === "") throw new Error("svn:special was not set");
+      if (await lab.svnBytes(pair, "link.txt") !== "link target.txt") throw new Error("SVN link target differs");
+      if (await lab.svnBytes(pair, "target.txt") !== "target\n") throw new Error("link target file bytes differ in SVN");
+      if (await lab.gitEntryMode(pair, "link.txt") !== "120000") throw new Error("Git link changed type");
+      await requireRepeatIdle(lab, pair);
+      lab.pass("Git link reached SVN as an svn:special link; repeat trigger was idle");
+      return;
+    }
+    case "SVN-PROPS-EOL-KEYWORDS-EXECUTABLE": {
+      const pair = await own(lab, op);
+      await lab.syncSvnChange(pair, "printf '#!/bin/sh\\n' > prop.sh\nprintf '$Id$\\nbody\\n' > keyword.txt\nsvn add prop.sh keyword.txt\nsvn propset svn:executable '*' prop.sh\nsvn propset svn:keywords Id keyword.txt\n");
+      if (await lab.gitEntryMode(pair, "prop.sh") !== "100755") throw new Error("Git did not receive the executable bit");
+      if (await lab.gitBytes(pair, "prop.sh") !== "#!/bin/sh\n") throw new Error("executable file bytes differ in Git");
+      if (await lab.gitEntryMode(pair, "keyword.txt") !== "100644") throw new Error("keyword file changed type in Git");
+      if (await lab.gitBytes(pair, "keyword.txt") !== "$Id$\nbody\n") throw new Error("Git does not hold the keyword file as SVN stores it");
+      await lab.syncGitChange(pair, "printf '$Id$\\nbody\\nmore\\n' > keyword.txt\ngit add keyword.txt\ngit commit -m keyword\n");
+      if (await lab.svnProperty(pair, "keyword.txt", "svn:keywords") !== "Id") throw new Error("svn:keywords was lost");
+      if (await lab.gitBytes(pair, "keyword.txt") !== "$Id$\nbody\nmore\n") throw new Error("Git keyword file changed after the round trip");
+      await requireRepeatIdle(lab, pair);
+      lab.pass("svn:executable and an svn:keywords file reached Git in stored form; a Git edit to the keyword file returned to SVN; repeat trigger was idle. svn:eol-style is not exercised here");
+      return;
+    }
+    case "SVN-SYMLINK": {
+      const pair = await own(lab, op);
+      await lab.syncSvnChange(pair, "ln -s README.txt link.txt\ntest -L link.txt\nsvn add link.txt\nsvn propget svn:special link.txt | grep -F '*'\n");
+      if (await lab.gitEntryMode(pair, "link.txt") !== "120000") throw new Error("Git did not receive a link");
+      if (await lab.gitBytes(pair, "link.txt") !== "README.txt") throw new Error("Git link target differs");
+      if (await lab.svnProperty(pair, "link.txt", "svn:special") === "") throw new Error("svn:special was lost");
+      await requireRepeatIdle(lab, pair);
+      lab.pass("SVN link reached Git as a link with the same target; repeat trigger was idle");
+      return;
+    }
     case "GIT-EOL":
     case "GIT-LFS-ONGOING":
     case "GIT-TAG-LIFECYCLE":
     case "SVN-EXTERNALS":
-    case "SVN-PROPS-EOL-KEYWORDS-EXECUTABLE":
     case "SVN-COPY":
     case "SVN-REPLACE":
     case "SVN-TAG-COPY":
@@ -654,13 +696,7 @@ rm -f "$body" "$body.err" "$meta"
     case "SVN-MERGEINFO-ONLY": {
       const pair = await own(lab, op);
       const before = await lab.snap(pair);
-      if (op.id === "GIT-EXECUTABLE") {
-        await lab.commitGit(pair, "printf '#!/bin/sh\\n' > run.sh\nchmod 755 run.sh\ngit add run.sh\ngit commit -m mode\n");
-        await lab.triggerGit(pair.gitRepo);
-      } else if (op.id === "GIT-SYMLINK") {
-        await lab.commitGit(pair, "printf 'target\\n' > target.txt\nln -s target.txt link.txt\ngit add target.txt link.txt\ngit commit -m link\n");
-        await lab.triggerGit(pair.gitRepo);
-      } else if (op.id === "GIT-EOL") {
+      if (op.id === "GIT-EOL") {
         await lab.commitGit(pair, "printf 'line\\n' > eol.txt\ngit add eol.txt\ngit commit -m lf\nprintf 'line\\r\\n' > eol.txt\ngit add eol.txt\ngit commit -m crlf\n");
         await lab.triggerGit(pair.gitRepo);
       } else if (op.id === "GIT-TAG-LIFECYCLE") {
@@ -669,8 +705,6 @@ rm -f "$body" "$body.err" "$meta"
       } else if (op.id.startsWith("SVN-MERGE")) {
         await lab.commitSvn(pair, "printf 'trunk\\n' > merged.txt\nsvn add merged.txt\n");
         await lab.observer(`svn copy --parents --non-interactive --username svc-sync --password "$SVN_PASSWORD" ${pair.svnUrl}/trunk ${pair.svnUrl}/branches/${slug(op.id)} -m branch`);
-      } else if (op.id === "SVN-PROPS-EOL-KEYWORDS-EXECUTABLE") {
-        await lab.commitSvn(pair, "printf 'prop\\n' > prop.txt\nsvn add prop.txt\nsvn propset svn:executable '*' prop.txt\n");
       } else if (op.id === "SVN-EXTERNALS") {
         await lab.commitSvn(pair, "svn propset svn:externals 'ext https://denied-target:8443/svn/nope' .\n");
       } else {
@@ -695,17 +729,22 @@ rm -f "$body" "$body.err" "$meta"
       lab.gap(`${op.id} contract is ${op.contract}. Observed unchanged=${unchanged}. A refusal or partial publish is not the successful workflow.`);
       return;
     }
-    case "SVN-SYMLINK":
     case "SVN-PROP-ONLY-REV": {
       const pair = await own(lab, op);
       const before = await lab.snap(pair);
-      const revision = await lab.commitSvn(pair, op.id === "SVN-SYMLINK"
-        ? "ln -s README.txt link.txt\ntest -L link.txt\nsvn add link.txt\nsvn propget svn:special link.txt | grep -F '*'\n"
-        : "svn propset svn:eol-style LF README.txt\n");
-      // Do not call the operator's source commit a bridge write. A quiet daemon
-      // is also not a refusal: require the exact repository/revision audit row.
-      await lab.expectSvnRefusal(pair, before, revision);
-      lab.pass(`${op.id} intentional SVN r${revision} remained pending; destination/checkpoints stayed pinned and daemon refusal was recorded`);
+      const readme = await lab.gitBytes(pair, "README.txt");
+      const revision = await lab.commitSvn(pair, "svn propset svn:eol-style LF README.txt\n");
+      await lab.triggerSvn(revision);
+      // The stored bytes do not change, so Git has nothing to receive. The
+      // revision must still be consumed, with no failure recorded for it.
+      await lab.waitUntil(async () => (await lab.snap(pair)).watermark === revision);
+      const failures = await lab.sqlRows(`SELECT action FROM audit_log WHERE repo_id='${pair.id}' AND svn_rev=${revision} AND success=0;`);
+      if (failures.length > 0) throw new Error(`property-only revision recorded a failure: ${JSON.stringify(failures)}`);
+      if (await lab.gitBytes(pair, "README.txt") !== readme) throw new Error("property-only revision changed Git bytes");
+      const after = await lab.snap(pair);
+      if (after.svn !== revision) throw new Error(`property-only revision wrote to SVN: ${before.svn} -> ${after.svn}`);
+      await requireRepeatIdle(lab, pair);
+      lab.pass(`${op.id} r${revision} was consumed with Git bytes unchanged and no failure recorded; repeat trigger was idle`);
       return;
     }
     case "GIT-BRANCH-CREATE-DERIVED":
