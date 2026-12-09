@@ -1,0 +1,672 @@
+//! What a site that ran for years holds: ordinary file names, attribute
+//! files, links, SVN properties, merges between branches, empty directories
+//! and executable files the old bridge carried without their bit. Each is
+//! verified, upgraded and then synced by the current engine in both
+//! directions, or refused under a name with the paths it is about.
+
+use std::path::Path;
+
+use super::*;
+
+fn write(root: &Path, file: &str, body: &str) {
+    let target = root.join(file);
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::fs::write(target, body).unwrap();
+}
+
+fn svn(wc: &Path, args: &[&str]) {
+    run("svn", Some(wc), args);
+}
+
+/// Put every new file of the working copy under version control.
+fn svn_add_all(wc: &Path) {
+    svn(wc, &["add", "-q", "--force", "."]);
+}
+
+fn set_executable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Trunk and one branch pair, with work from both sides already synced.
+fn trunk_and_branch() -> Site {
+    let mut site = Site::new();
+    site.import_trunk(&[("a.txt", "one\n"), ("b.txt", "two\n")]);
+    site.create_branch_pair("main", "rel");
+    for name in ["main", "rel"] {
+        site.svn_commit(name, &format!("{name}-svn.txt"), "company\n");
+        site.git_commit(name, &format!("{name}-git.txt"), "team\n");
+        site.legacy_cycle(name);
+    }
+    site
+}
+
+/// Preview, review, apply and start: the whole upgrade of a site whose
+/// every pair verifies.
+async fn upgrade(site: &Site) -> (VerifiedSite, Database) {
+    site.pause_all();
+    site.refresh_mirror();
+    let before = std::fs::read(site.db_path()).unwrap();
+    let verified = preview(site).await.unwrap();
+    untouched(site, &before);
+    let digest = reviewed(site, &verified);
+    let enrolled = apply(site, verified.reviewed_svn_floor(), &digest)
+        .await
+        .unwrap();
+    assert_eq!(enrolled, site.pairs.len());
+    let db = start_upgraded(site);
+    (verified, db)
+}
+
+async fn cycle(engine: &SyncEngine) -> (usize, usize) {
+    cycle_counts(engine.run_sync_cycle().await)
+}
+
+fn status(site: &Site, name: &str) -> String {
+    site.conn()
+        .query_row(
+            "SELECT sync_status FROM repositories WHERE id=?1",
+            [&site.pair(name).id],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// Both sides hold the same files with the same stored bytes, and the pair
+/// is idle with nothing left to carry.
+async fn settled(site: &Site, engine: &SyncEngine, name: &str) {
+    assert_eq!(cycle(engine).await, (0, 0), "{name}");
+    let [svn, git] = site.sides(name);
+    assert_eq!(svn, git, "{name}");
+    assert_eq!(status(site, name), "idle", "{name}");
+}
+
+/// Move the stored cursors over work the old bridge never synced, as a
+/// bridge that skipped it would have left them.
+fn skip_cursors(site: &Site, name: &str) {
+    let pair = site.pair(name);
+    let conn = site.conn();
+    conn.execute(
+        "UPDATE repositories SET last_svn_rev=?2,last_git_sha=?3 WHERE id=?1",
+        rusqlite::params![pair.id, site.youngest(), site.git_tip(name)],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE kv_state SET value=?2 WHERE key='last_svn_rev_'||?1",
+        rusqlite::params![pair.id, site.youngest().to_string()],
+    )
+    .unwrap();
+}
+
+fn report<'a>(
+    site: &Site,
+    verified: &'a VerifiedSite,
+    name: &str,
+) -> &'a reposync_core::legacy_site_recovery::SitePairReport {
+    let id = &site.pair(name).id;
+    verified
+        .reports()
+        .iter()
+        .find(|r| &r.repo_id == id)
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_names_attribute_files_and_links_are_compared_as_bytes_and_sync_after_upgrade() {
+    let site = trunk_and_branch();
+    // Names a company uses, an attributes file with a rule, an ignore file
+    // and a link, from SVN.
+    site.svn_work("main", "company files", |wc| {
+        write(wc, "Release Notes.txt", "notes\n");
+        write(wc, "c++.txt", "plus\n");
+        write(wc, "a@b.txt", "at\n");
+        write(wc, "naïve é.txt", "accents\n");
+        write(wc, "docs/read me/x y.txt", "nested\n");
+        write(wc, ".gitattributes", "* text=auto\n");
+        write(wc, ".gitignore", "*.log\n");
+        std::os::unix::fs::symlink("Release Notes.txt", wc.join("current")).unwrap();
+        svn_add_all(wc);
+    });
+    site.legacy_cycle("main");
+    // And the same kinds of names from Git.
+    site.git_work("main", "team files", |clone| {
+        write(clone, "team notes+.txt", "team\n");
+        write(clone, "dir with space/b@c.txt", "team at\n");
+        write(clone, "grüße.txt", "team accents\n");
+    });
+    site.legacy_cycle("main");
+    let [svn, git] = site.sides("main");
+    assert_eq!(svn, git);
+
+    let (verified, _db) = upgrade(&site).await;
+    let proof = verified_proof(&site, &verified, "main");
+    assert!(proof.executable_only.is_empty() && proof.svn_only_directories.is_empty());
+    assert_eq!(
+        proof.svn_properties.keys().collect::<Vec<_>>(),
+        ["svn:special"]
+    );
+
+    // One more change of these files from each side.
+    let main = engine(&site, &site.pair("main").id);
+    assert_eq!(cycle(&main).await, (0, 0));
+    site.svn_work("main", "company edits", |wc| {
+        write(wc, "Release Notes.txt", "notes, second edition\n");
+        write(wc, "a@b.txt", "at, again\n");
+        write(wc, "naïve é.txt", "more accents\n");
+        write(wc, ".gitattributes", "* text=auto\n*.bin binary\n");
+        write(wc, "docs/read me/new file @ 2.txt", "new\n");
+        std::fs::remove_file(wc.join("current")).unwrap();
+        std::os::unix::fs::symlink("c++.txt", wc.join("current")).unwrap();
+        svn_add_all(wc);
+    });
+    assert_eq!(cycle(&main).await, (1, 0));
+    site.git_work("main", "team edits", |clone| {
+        write(clone, "c++.txt", "plus plus\n");
+        write(clone, "grüße.txt", "team, again\n");
+        write(clone, "dir with space/b@c.txt", "team at, again\n");
+        write(clone, "new dir/ü@1 +.txt", "team new\n");
+        write(clone, ".gitignore", "*.log\n*.tmp\n");
+    });
+    assert_eq!(cycle(&main).await, (0, 1));
+    settled(&site, &main, "main").await;
+    let [svn, _] = site.sides("main");
+    assert_eq!(svn["current"], b"c++.txt");
+    assert_eq!(svn["new dir/ü@1 +.txt"], b"team new\n");
+    assert_eq!(svn["docs/read me/new file @ 2.txt"], b"new\n");
+    assert_eq!(svn[".gitattributes"], b"* text=auto\n*.bin binary\n");
+    // The untouched branch pair resumes as before.
+    syncs_both_ways_without_replay(&site, "rel", 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn svn_properties_stay_in_svn_and_a_later_svn_merge_syncs_after_upgrade() {
+    let site = trunk_and_branch();
+    // The branch carries what years of SVN use leave: an ignore list, a
+    // line-ending rule, a keyword file and the record of a merge from trunk.
+    site.svn_work("rel", "company properties", |wc| {
+        write(wc, "k.txt", "$Id$\nline\n");
+        svn_add_all(wc);
+        svn(wc, &["propset", "-q", "svn:keywords", "Id", "k.txt"]);
+        svn(wc, &["propset", "-q", "svn:eol-style", "native", "a.txt"]);
+        svn(wc, &["propset", "-q", "svn:ignore", "*.o", "."]);
+    });
+    site.legacy_cycle("rel");
+    site.svn_commit("main", "m1.txt", "trunk work one\n");
+    site.legacy_cycle("main");
+    site.svn_work("rel", "merge trunk into the branch", |wc| {
+        svn(wc, &["merge", "-q", "^/trunk"]);
+    });
+    site.legacy_cycle("rel");
+    site.git_commit("rel", "t.txt", "team\n");
+    site.legacy_cycle("rel");
+    let [svn_side, git_side] = site.sides("rel");
+    assert_eq!(svn_side, git_side);
+    assert_eq!(git_side["k.txt"], b"$Id$\nline\n");
+    assert_eq!(git_side["m1.txt"], b"trunk work one\n");
+
+    let (verified, _db) = upgrade(&site).await;
+    let proof = verified_proof(&site, &verified, "rel");
+    assert_eq!(
+        proof.svn_properties.keys().collect::<Vec<_>>(),
+        [
+            "svn:eol-style",
+            "svn:ignore",
+            "svn:keywords",
+            "svn:mergeinfo"
+        ]
+    );
+
+    let (main, rel) = (
+        engine(&site, &site.pair("main").id),
+        engine(&site, &site.pair("rel").id),
+    );
+    assert_eq!(cycle(&main).await, (0, 0));
+    assert_eq!(cycle(&rel).await, (0, 0));
+    // The keyword file and the line-ending file change from each side.
+    site.svn_work("rel", "company edits", |wc| {
+        write(wc, "k.txt", "$Id$\nline, company\n");
+        write(wc, "a.txt", "one\ncompany\n");
+    });
+    assert_eq!(cycle(&rel).await, (1, 0));
+    site.git_work("rel", "team edits", |clone| {
+        write(clone, "k.txt", "$Id$\nline, company and team\n");
+        write(clone, "a.txt", "one\ncompany\nteam\n");
+    });
+    assert_eq!(cycle(&rel).await, (0, 1));
+    settled(&site, &rel, "rel").await;
+    // A later merge in SVN changes files and svn:mergeinfo together.
+    site.svn_commit("main", "m2.txt", "trunk work two\n");
+    assert_eq!(cycle(&main).await, (1, 0));
+    let merged = |site: &Site| {
+        run(
+            "svn",
+            None,
+            &["propget", "svn:mergeinfo", &site.branch_url("branches/rel")],
+        )
+    };
+    let before = merged(&site);
+    site.svn_work("rel", "merge trunk again", |wc| {
+        svn(wc, &["merge", "-q", "^/trunk"]);
+    });
+    assert_ne!(merged(&site), before);
+    assert_eq!(cycle(&rel).await, (1, 0));
+    settled(&site, &rel, "rel").await;
+    let [_, git_side] = site.sides("rel");
+    assert_eq!(git_side["m2.txt"], b"trunk work two\n");
+    // A merge that only records itself changes svn:mergeinfo and no file.
+    site.svn_commit("main", "m3.txt", "trunk work three\n");
+    assert_eq!(cycle(&main).await, (1, 0));
+    let tip = site.git_tip("rel");
+    let before = merged(&site);
+    site.svn_work("rel", "record a merge", |wc| {
+        svn(wc, &["merge", "-q", "--record-only", "^/trunk"]);
+    });
+    assert_ne!(merged(&site), before);
+    rel.run_sync_cycle().await.unwrap();
+    assert_eq!(site.git_tip("rel"), tip);
+    settled(&site, &rel, "rel").await;
+    settled(&site, &main, "main").await;
+    // And the properties are where they were.
+    let wc = &site.pair("rel").wc;
+    svn(wc, &["update", "-q"]);
+    assert_eq!(
+        run("svn", Some(wc), &["propget", "svn:keywords", "k.txt"]),
+        "Id"
+    );
+    assert_eq!(
+        run("svn", Some(wc), &["propget", "svn:eol-style", "a.txt"]),
+        "native"
+    );
+    assert_eq!(run("svn", Some(wc), &["propget", "svn:ignore", "."]), "*.o");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_executable_on_one_side_only_keeps_its_bit_and_its_content_syncs_after_upgrade() {
+    let mut site = trunk_and_branch();
+    site.create_branch_pair("main", "advice");
+    // A team commit adds a script. The old bridge carried its bytes and
+    // never set svn:executable.
+    for name in ["rel", "advice"] {
+        site.git_work(name, "team script", |clone| {
+            write(clone, "run.sh", "#!/bin/sh\necho one\n");
+            set_executable(&clone.join("run.sh"));
+        });
+        site.legacy_cycle(name);
+    }
+    // The company marks a file executable. The old bridge saw a property
+    // change and no content.
+    site.svn_work("rel", "company marks a tool", |wc| {
+        svn(wc, &["propset", "-q", "svn:executable", "*", "a.txt"]);
+    });
+    site.legacy_cycle("rel");
+    site.svn_commit("rel", "later.txt", "company later\n");
+    site.legacy_cycle("rel");
+    let [svn_side, git_side] = site.sides("rel");
+    assert_eq!(svn_side, git_side);
+    let differing = |site: &Site| {
+        site.executables("rel")
+            .map(|side| side.into_iter().collect::<Vec<_>>())
+    };
+    assert_eq!(differing(&site), [vec!["a.txt"], vec!["run.sh"]]);
+
+    // On `advice` the newest Git commit is the one that added the script.
+    // The receipt for that commit would have to say SVN holds the bit.
+    site.pause_all();
+    site.refresh_mirror();
+    let before = std::fs::read(site.db_path()).unwrap();
+    let verified = preview(&site).await.unwrap();
+    untouched(&site, &before);
+    assert_eq!(verified.review_sha256(), None);
+    assert_eq!(
+        refusal(&site, &verified, "advice"),
+        Some(SiteRefusal::ExecutableBitDiffers)
+    );
+    assert_eq!(
+        report(&site, &verified, "advice").refused_paths.sample,
+        ["executable in Git only: run.sh"]
+    );
+    assert_eq!(refusal(&site, &verified, "rel"), None);
+    // The documented way out: set the property in SVN and let the old
+    // service see that revision.
+    site.svn_work("advice", "mark the script executable", |wc| {
+        svn(wc, &["propset", "-q", "svn:executable", "*", "run.sh"]);
+    });
+    site.legacy_cycle("advice");
+
+    let (verified, _db) = upgrade(&site).await;
+    assert!(verified_proof(&site, &verified, "advice")
+        .executable_only
+        .is_empty());
+    let proof = verified_proof(&site, &verified, "rel");
+    assert_eq!(
+        proof.executable_only.sample,
+        [
+            "executable in SVN only: a.txt",
+            "executable in Git only: run.sh"
+        ]
+    );
+
+    let rel = engine(&site, &site.pair("rel").id);
+    assert_eq!(cycle(&rel).await, (0, 0));
+    assert_eq!(differing(&site), [vec!["a.txt"], vec!["run.sh"]]);
+    // An edit of the content from SVN leaves each bit where it is.
+    site.svn_work("rel", "company edits both", |wc| {
+        write(wc, "run.sh", "#!/bin/sh\necho two\n");
+        write(wc, "a.txt", "one\ncompany\n");
+    });
+    assert_eq!(cycle(&rel).await, (1, 0));
+    assert_eq!(differing(&site), [vec!["a.txt"], vec!["run.sh"]]);
+    // And so does an edit from Git.
+    site.git_work("rel", "team edits both", |clone| {
+        write(clone, "run.sh", "#!/bin/sh\necho three\n");
+        write(clone, "a.txt", "one\ncompany\nteam\n");
+    });
+    assert_eq!(cycle(&rel).await, (0, 1));
+    settled(&site, &rel, "rel").await;
+    assert_eq!(differing(&site), [vec!["a.txt"], vec!["run.sh"]]);
+    let [svn_side, _] = site.sides("rel");
+    assert_eq!(svn_side["run.sh"], b"#!/bin/sh\necho three\n");
+    assert_eq!(svn_side["a.txt"], b"one\ncompany\nteam\n");
+    // A change that decides the bit is carried: the company sets it on the
+    // script, and the team sets it on the tool.
+    site.svn_work("rel", "company marks the script", |wc| {
+        svn(wc, &["propset", "-q", "svn:executable", "*", "run.sh"]);
+    });
+    rel.run_sync_cycle().await.unwrap();
+    site.git_work("rel", "team marks the tool", |clone| {
+        set_executable(&clone.join("a.txt"));
+    });
+    rel.run_sync_cycle().await.unwrap();
+    settled(&site, &rel, "rel").await;
+    assert_eq!(
+        differing(&site),
+        [vec!["a.txt", "run.sh"], vec!["a.txt", "run.sh"]]
+    );
+    syncs_both_ways_without_replay(&site, "advice", 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn directories_without_files_exist_in_svn_only_and_sync_goes_on_around_them() {
+    let site = trunk_and_branch();
+    let branch = site.branch_url("branches/rel");
+    // One directory made empty, one emptied by a deletion, one nested.
+    run(
+        "svn",
+        None,
+        &[
+            "mkdir",
+            "-q",
+            "--parents",
+            "-m",
+            "directories",
+            &format!("{branch}/kept"),
+            &format!("{branch}/outer/inner"),
+        ],
+    );
+    site.legacy_cycle("rel");
+    site.svn_work("rel", "a file in a new directory", |wc| {
+        write(wc, "emptied/f.txt", "short lived\n");
+        svn_add_all(wc);
+    });
+    site.legacy_cycle("rel");
+    site.svn_work("rel", "and gone again", |wc| {
+        svn(wc, &["rm", "-q", "emptied/f.txt"]);
+    });
+    site.legacy_cycle("rel");
+    let [svn_side, git_side] = site.sides("rel");
+    assert_eq!(svn_side, git_side);
+
+    let (verified, _db) = upgrade(&site).await;
+    assert_eq!(
+        verified_proof(&site, &verified, "rel")
+            .svn_only_directories
+            .sample,
+        ["emptied", "kept", "outer"]
+    );
+    let rel = engine(&site, &site.pair("rel").id);
+    assert_eq!(cycle(&rel).await, (0, 0));
+    // Git puts a file into one of them, SVN into another.
+    site.git_work("rel", "team file in an SVN directory", |clone| {
+        write(clone, "kept/in.txt", "team\n");
+        write(clone, "outer/inner/deep.txt", "team deep\n");
+    });
+    assert_eq!(cycle(&rel).await, (0, 1));
+    site.svn_work("rel", "company file in the emptied directory", |wc| {
+        write(wc, "emptied/again.txt", "company\n");
+        svn_add_all(wc);
+    });
+    assert_eq!(cycle(&rel).await, (1, 0));
+    // One more empty directory after the upgrade changes nothing in Git.
+    let tip = site.git_tip("rel");
+    run(
+        "svn",
+        None,
+        &["mkdir", "-q", "-m", "another", &format!("{branch}/later")],
+    );
+    rel.run_sync_cycle().await.unwrap();
+    assert_eq!(site.git_tip("rel"), tip);
+    settled(&site, &rel, "rel").await;
+    let [svn_side, _] = site.sides("rel");
+    assert_eq!(svn_side["kept/in.txt"], b"team\n");
+    assert_eq!(svn_side["outer/inner/deep.txt"], b"team deep\n");
+    assert_eq!(svn_side["emptied/again.txt"], b"company\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fast_forward_between_a_branch_and_its_parent_leaves_the_fork_where_it_was() {
+    let mut site = trunk_and_branch();
+    // A branch with no work of its own is fast-forwarded to trunk in Git,
+    // and the company merges trunk into it in SVN.
+    site.create_branch_pair("main", "forward");
+    let fork = site.git_tip("forward");
+    site.svn_commit("main", "m1.txt", "trunk work\n");
+    site.legacy_cycle("main");
+    site.git_commit("main", "m2.txt", "trunk team work\n");
+    site.legacy_cycle("main");
+    let clone = &site.pair("main").clone;
+    run(
+        "git",
+        Some(clone),
+        &["pull", "-q", "--ff-only", "origin", "main"],
+    );
+    run(
+        "git",
+        Some(clone),
+        &["push", "-q", "origin", "main:forward"],
+    );
+    assert_eq!(site.git_tip("forward"), site.git_tip("main"));
+    site.svn_work("forward", "merge trunk", |wc| {
+        svn(wc, &["merge", "-q", "^/trunk"]);
+    });
+    site.legacy_cycle("forward");
+    let [svn_side, git_side] = site.sides("forward");
+    assert_eq!(svn_side, git_side);
+
+    // The other way round: a branch with work from both sides, and trunk,
+    // unchanged since, is fast-forwarded to it. The company merges the
+    // branch into trunk in SVN.
+    site.create_branch_pair("main", "back");
+    let back_fork = site.git_tip("back");
+    site.svn_commit("back", "k1.txt", "branch work\n");
+    site.legacy_cycle("back");
+    site.git_commit("back", "k2.txt", "branch team work\n");
+    site.legacy_cycle("back");
+    let clone = &site.pair("back").clone;
+    run(
+        "git",
+        Some(clone),
+        &["pull", "-q", "--ff-only", "origin", "back"],
+    );
+    run("git", Some(clone), &["push", "-q", "origin", "back:main"]);
+    assert_eq!(site.git_tip("back"), site.git_tip("main"));
+    site.svn_work("main", "merge the branch", |wc| {
+        svn(wc, &["merge", "-q", "^/branches/back"]);
+    });
+    site.legacy_cycle("main");
+    let [svn_side, git_side] = site.sides("main");
+    assert_eq!(svn_side, git_side);
+
+    let (verified, _db) = upgrade(&site).await;
+    let forward = verified_proof(&site, &verified, "forward");
+    assert_eq!(forward.fork_git_sha.as_deref(), Some(fork.as_str()));
+    // Trunk's two commits are trunk's history, not commits nobody carried.
+    assert_eq!(
+        (
+            forward.git_commits.shared_with_parent,
+            forward.git_commits.content_only
+        ),
+        (2, 0)
+    );
+    let back = verified_proof(&site, &verified, "back");
+    assert_eq!(back.fork_git_sha.as_deref(), Some(back_fork.as_str()));
+    assert_eq!((back.git_commits.emitted, back.git_commits.applied), (1, 1));
+
+    for name in ["forward", "back", "main"] {
+        syncs_both_ways_without_replay(&site, name, 0).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_content_refusal_names_its_class_and_its_paths() {
+    let site = Site::six_pairs();
+    // Paths on one side only and changed content, more than a report lists.
+    site.svn_work("feature-y", "company work the bridge skipped", |wc| {
+        write(wc, "a.txt", "diverged\n");
+        for n in 0..25 {
+            write(wc, &format!("only-{n:02}.txt"), "company\n");
+        }
+        svn_add_all(wc);
+    });
+    site.git_work("feature-y", "team work the bridge skipped", |clone| {
+        write(clone, "git only.txt", "team\n");
+    });
+    skip_cursors(&site, "feature-y");
+    // A link in SVN where Git holds a file with the link's target as text.
+    site.svn_work("release-2", "company link", |wc| {
+        std::os::unix::fs::symlink("a.txt", wc.join("lnk")).unwrap();
+        svn_add_all(wc);
+    });
+    site.git_work("release-2", "team file", |clone| {
+        write(clone, "lnk", "a.txt");
+    });
+    skip_cursors(&site, "release-2");
+    // A keyword file whose Git copy holds the expanded keyword. SVN stores
+    // the keyword unexpanded, and the engine compares what SVN stores.
+    site.svn_work("feature-x", "keyword file", |wc| {
+        write(wc, "k.txt", "$Id$\n");
+        svn_add_all(wc);
+        svn(wc, &["propset", "-q", "svn:keywords", "Id", "k.txt"]);
+    });
+    site.legacy_cycle("feature-x");
+    site.git_commit(
+        "feature-x",
+        "k.txt",
+        "$Id: k.txt 12 2020-01-01 00:00:00Z dev $\n",
+    );
+    site.legacy_cycle("feature-x");
+    // A submodule entry in Git.
+    let clone = &site.pair("release-1").clone;
+    let tip = site.git_tip("release-1");
+    run(
+        "git",
+        Some(clone),
+        &["pull", "-q", "--ff-only", "origin", "release-1"],
+    );
+    run(
+        "git",
+        Some(clone),
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{tip},vendor/lib"),
+        ],
+    );
+    run(
+        "git",
+        Some(clone),
+        &["commit", "-q", "-m", "team submodule"],
+    );
+    run("git", Some(clone), &["push", "-q", "origin", "release-1"]);
+    skip_cursors(&site, "release-1");
+    site.pause_all();
+    site.refresh_mirror();
+    let before = std::fs::read(site.db_path()).unwrap();
+
+    let verified = preview(&site).await.unwrap();
+    untouched(&site, &before);
+    assert_eq!(verified.review_sha256(), None);
+    assert_eq!(
+        refusal(&site, &verified, "feature-y"),
+        Some(SiteRefusal::ContentDiffers)
+    );
+    let paths = &report(&site, &verified, "feature-y").refused_paths;
+    assert_eq!((paths.total, paths.sample.len()), (27, 20));
+    assert_eq!(
+        paths.sample[..3],
+        [
+            "content differs: a.txt",
+            "only in Git: git only.txt",
+            "only in SVN: only-00.txt"
+        ]
+    );
+    assert_eq!(
+        refusal(&site, &verified, "release-2"),
+        Some(SiteRefusal::ContentDiffers)
+    );
+    assert_eq!(
+        report(&site, &verified, "release-2").refused_paths.sample,
+        ["a link in SVN and a file in Git: lnk"]
+    );
+    assert_eq!(
+        refusal(&site, &verified, "feature-x"),
+        Some(SiteRefusal::ContentDiffers)
+    );
+    assert_eq!(
+        report(&site, &verified, "feature-x").refused_paths.sample,
+        ["content differs: k.txt"]
+    );
+    assert_eq!(
+        refusal(&site, &verified, "release-1"),
+        Some(SiteRefusal::GitEntryUnsupported)
+    );
+    assert_eq!(
+        report(&site, &verified, "release-1").refused_paths.sample,
+        ["vendor/lib"]
+    );
+    assert_eq!(refusal(&site, &verified, "main"), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handled_commit_records_in_the_old_database_are_refused_at_preview_by_name() {
+    let site = Site::six_pairs();
+    let id = site.pair("release-1").id.clone();
+    for key in [
+        format!("handled_git_baseline_{id}"),
+        format!("handled_git_no_target_{id}_{}", "0".repeat(40)),
+        format!("handled_svn_no_target_{id}_7"),
+    ] {
+        let conn = site.conn();
+        conn.execute(
+            "INSERT INTO kv_state(key,value,updated_at) VALUES(?1,'x',datetime('now'))",
+            [&key],
+        )
+        .unwrap();
+        drop(conn);
+        let before = std::fs::read(site.db_path()).unwrap();
+        let verified = preview(&site).await.unwrap();
+        untouched(&site, &before);
+        // No token is printed for a site apply would then refuse.
+        assert_eq!(verified.review_sha256(), None, "{key}");
+        assert_eq!(
+            refusal(&site, &verified, "release-1"),
+            Some(SiteRefusal::HandledStatePresent),
+            "{key}"
+        );
+        assert_eq!(refusal(&site, &verified, "main"), None, "{key}");
+        site.conn()
+            .execute("DELETE FROM kv_state WHERE key=?1", [&key])
+            .unwrap();
+    }
+    assert!(preview(&site).await.unwrap().review_sha256().is_some());
+}

@@ -9,6 +9,7 @@ use reposync_core::db::legacy_site_enrollment::{
 };
 use reposync_core::errors::DatabaseError;
 use reposync_core::legacy_site_recovery::{SitePairOutcome, SiteRefusal, VerifiedSite};
+use reposync_core::legacy_site_tree::PathList;
 
 use crate::svn_recovery_args::{RecoveryInputs, SiteInputs};
 
@@ -40,6 +41,20 @@ fn database_failure(error: DatabaseError) -> anyhow::Error {
         }
     }
     anyhow!("Cannot read or claim the stopped installation. Check the database, its schema and that the old service is stopped. Nothing was written.")
+}
+
+/// One class of paths: a sentence, at most twenty paths, and how many more.
+fn paths(heading: &str, list: &PathList) {
+    if list.is_empty() {
+        return;
+    }
+    println!("  {heading}");
+    for path in &list.sample {
+        println!("    {}", path.escape_debug());
+    }
+    if list.total > list.sample.len() {
+        println!("    and {} more", list.total - list.sample.len());
+    }
 }
 
 fn report(site: &VerifiedSite) -> usize {
@@ -89,6 +104,12 @@ fn report(site: &VerifiedSite) -> usize {
                     "  Git commits of this pair: {} written by the old bridge, {} carried to SVN by it, {} neither",
                     git.emitted, git.applied, git.content_only
                 );
+                if git.shared_with_parent > 0 {
+                    println!(
+                        "  {} more came from the parent pair's branch by a merge or fast-forward and are that pair's history",
+                        git.shared_with_parent
+                    );
+                }
                 if git.content_only > 0 {
                     println!("  The old bridge never carried these commits. Their content is in SVN only because the SVN tree at r{} equals the Git tip. They will not be replayed. Check that this is what you expect:", proof.frontier_svn_rev);
                     for sha in &git.content_only_sample {
@@ -107,6 +128,25 @@ fn report(site: &VerifiedSite) -> usize {
                         proof.marker_proved
                     );
                 }
+                if !proof.svn_properties.is_empty() {
+                    let names: Vec<String> = proof
+                        .svn_properties
+                        .iter()
+                        .map(|(name, nodes)| format!("{} ({nodes})", name.escape_debug()))
+                        .collect();
+                    println!(
+                        "  SVN properties, with the number of files and directories that carry each. They stay in SVN and are not synced: {}",
+                        names.join(", ")
+                    );
+                }
+                paths(
+                    "Executable on one side only, with equal content. The upgrade leaves each as it is, and a later edit of the content does not change it. To make the sides agree, set or remove svn:executable in SVN, or change the mode in Git, after the upgrade:",
+                    &proof.executable_only,
+                );
+                paths(
+                    "Directories without files, in SVN only. Git cannot hold them and they are not synced:",
+                    &proof.svn_only_directories,
+                );
                 println!(
                     "  apply starts this pair above SVN r{} and Git commit {}",
                     proof.enrolled_svn_rev, proof.git_tip
@@ -118,6 +158,7 @@ fn report(site: &VerifiedSite) -> usize {
             SitePairOutcome::Refused(reason) => {
                 refused += 1;
                 println!("  REFUSED ({}): {}", reason.name(), reason.explain());
+                paths("The paths this is about:", &report.refused_paths);
             }
         }
     }

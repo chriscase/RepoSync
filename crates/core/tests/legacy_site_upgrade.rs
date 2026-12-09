@@ -4,6 +4,8 @@
 
 #[path = "legacy_site_upgrade/fixture.rs"]
 mod fixture;
+#[path = "legacy_site_upgrade/real_site.rs"]
+mod real_site;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -118,6 +120,21 @@ fn refusal(site: &Site, verified: &VerifiedSite, pair: &str) -> Option<SiteRefus
         SitePairOutcome::Refused(reason) => Some(*reason),
         _ => None,
     }
+}
+
+/// The paths a refused pair's report names.
+fn refused_paths(site: &Site, verified: &VerifiedSite, pair: &str) -> Vec<String> {
+    let id = &site.pair(pair).id;
+    let report = verified
+        .reports()
+        .iter()
+        .find(|r| &r.repo_id == id)
+        .unwrap();
+    assert_eq!(
+        report.refused_paths.total,
+        report.refused_paths.sample.len()
+    );
+    report.refused_paths.sample.clone()
 }
 
 /// The original installed catalog, byte for byte, with no claim left behind.
@@ -465,15 +482,16 @@ async fn divergent_content_unhandled_git_work_and_unpaused_pairs_are_refused_by_
             [&site.pair("feature-x").id],
         )
         .unwrap();
-    // A property the comparison with Git does not model.
+    // A definition that pulls other content into the branch. The current
+    // engine holds a pair that carries one.
     let wc = &site.pair("release-2").wc;
     run("svn", Some(wc), &["update", "-q"]);
     run(
         "svn",
         Some(wc),
-        &["propset", "-q", "svn:ignore", "*.o", "."],
+        &["propset", "-q", "svn:externals", "^/trunk vendor", "."],
     );
-    run("svn", Some(wc), &["commit", "-q", "-m", "ignore objects"]);
+    run("svn", Some(wc), &["commit", "-q", "-m", "pull in vendor"]);
     // The old bridge recorded it as a revision that changed nothing in Git.
     site.legacy_cycle("release-2");
     site.refresh_mirror();
@@ -482,8 +500,9 @@ async fn divergent_content_unhandled_git_work_and_unpaused_pairs_are_refused_by_
     assert_eq!(verified.review_sha256(), None);
     assert_eq!(
         refusal(&site, &verified, "release-2"),
-        Some(SiteRefusal::SvnTreeUnsupported)
+        Some(SiteRefusal::SvnExternalsPresent)
     );
+    assert_eq!(refused_paths(&site, &verified, "release-2"), ["."]);
     assert_eq!(
         refusal(&site, &verified, "release-1"),
         Some(SiteRefusal::UnsyncedGitCommits)
@@ -491,6 +510,10 @@ async fn divergent_content_unhandled_git_work_and_unpaused_pairs_are_refused_by_
     assert_eq!(
         refusal(&site, &verified, "feature-y"),
         Some(SiteRefusal::ContentDiffers)
+    );
+    assert_eq!(
+        refused_paths(&site, &verified, "feature-y"),
+        ["content differs: a.txt"]
     );
     assert_eq!(
         refusal(&site, &verified, "feature-x"),
@@ -505,16 +528,31 @@ async fn divergent_content_unhandled_git_work_and_unpaused_pairs_are_refused_by_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn branch_created_while_its_parent_had_unsynced_git_work_is_refused_at_the_copy_point() {
+async fn branch_created_while_its_parent_had_unsynced_git_work_forks_where_both_sides_agreed() {
     let mut site = Site::six_pairs();
     // A team commit reaches trunk's Git branch, and before the old bridge
     // carries it to SVN a branch pair is created: the SVN copy lacks the
     // commit and the Git branch has it.
-    site.git_commit("main", "early.txt", "team early\n");
+    let agreed = site.git_tip("main");
+    let early = site.git_commit("main", "early.txt", "team early\n");
     site.create_branch_pair("main", "late");
     site.legacy_cycle("main");
-    // The company later adds the same file to the SVN branch by hand. The
-    // sides are equal now, and the old bridge recorded an unchanged revision.
+    // Nothing brings the file to the SVN branch: the sides differ, and the
+    // preview names the file.
+    site.pause_all();
+    site.refresh_mirror();
+    let verified = preview(&site).await.unwrap();
+    assert_eq!(verified.review_sha256(), None);
+    assert_eq!(
+        refusal(&site, &verified, "late"),
+        Some(SiteRefusal::ContentDiffers)
+    );
+    assert_eq!(
+        refused_paths(&site, &verified, "late"),
+        ["only in Git: early.txt"]
+    );
+    // The company adds the same file to the SVN branch by hand. The sides
+    // are equal now, and the old bridge recorded an unchanged revision.
     site.svn_commit("late", "early.txt", "team early\n");
     site.legacy_cycle("late");
     site.pause_all();
@@ -522,11 +560,72 @@ async fn branch_created_while_its_parent_had_unsynced_git_work_is_refused_at_the
     let [svn, git] = site.sides("late");
     assert_eq!(svn, git);
 
+    // The SVN branch at its creation is trunk before the team commit, and
+    // that commit is in both Git branches: it is the fork. The team commit
+    // above it is trunk's history, and its content is in the SVN branch.
+    let verified = preview(&site).await.unwrap();
+    let digest = reviewed(&site, &verified);
+    let late = verified_proof(&site, &verified, "late");
+    assert_eq!(late.fork_git_sha.as_deref(), Some(agreed.as_str()));
+    assert_ne!(early, agreed);
+    assert_eq!(
+        (
+            late.git_commits.shared_with_parent,
+            late.git_commits.content_only
+        ),
+        (1, 0)
+    );
+    apply(&site, verified.reviewed_svn_floor(), &digest)
+        .await
+        .unwrap();
+    let _db = start_upgraded(&site);
+    syncs_both_ways_without_replay(&site, "late", 0).await;
+    syncs_both_ways_without_replay(&site, "main", 0).await;
+}
+
+/// A branch whose Git side is other history than its parent's is refused,
+/// with the paths that differ at the copy point.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn branch_whose_git_side_never_held_the_copied_tree_is_refused_at_the_copy_point() {
+    let mut site = Site::six_pairs();
+    // Trunk's Git branch gets a file SVN never had, with the cursor moved
+    // over it, and trunk's SVN path gets the same file by hand later. A
+    // branch copied in between has no Git commit with its SVN tree.
+    site.git_commit("main", "early.txt", "team early\n");
+    site.create_branch_pair("main", "late");
+    site.legacy_cycle("main");
+    site.svn_commit("late", "early.txt", "team early\n");
+    site.legacy_cycle("late");
+    // Every commit the two branches share holds the file once the branch
+    // ref starts at a root commit of its own.
+    let clone = &site.pair("late").clone;
+    run("git", Some(clone), &["fetch", "-q", "origin"]);
+    run("git", Some(clone), &["checkout", "-q", "--orphan", "other"]);
+    run("git", Some(clone), &["commit", "-q", "-m", "other history"]);
+    run(
+        "git",
+        Some(clone),
+        &["push", "-q", "-f", "origin", "other:late"],
+    );
+    site.conn()
+        .execute(
+            "UPDATE repositories SET last_git_sha=?2 WHERE id=?1",
+            rusqlite::params![site.pair("late").id, site.git_tip("late")],
+        )
+        .unwrap();
+    site.conn()
+        .execute(
+            "DELETE FROM sync_records WHERE repo_id=?1",
+            [&site.pair("late").id],
+        )
+        .unwrap();
+    site.pause_all();
+    site.refresh_mirror();
     let verified = preview(&site).await.unwrap();
     assert_eq!(verified.review_sha256(), None);
     assert_eq!(
         refusal(&site, &verified, "late"),
-        Some(SiteRefusal::CopyPointDiffersFromGitFork)
+        Some(SiteRefusal::GitBranchUnrelatedToParent)
     );
     for name in [
         "main",

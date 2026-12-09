@@ -118,6 +118,21 @@ fn read_pair(
     if unfinished {
         block(SiteRefusal::UnfinishedWork);
     }
+    // The installed release never wrote a handled Git baseline or a
+    // no-target receipt. Enrollment writes its own for this pair and does not
+    // overwrite one it cannot account for, so the preview refuses it by name.
+    if installed {
+        let handled: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM kv_state WHERE key='handled_git_baseline_'||?1
+                OR substr(key,1,length('handled_git_no_target_'||?1||'_'))='handled_git_no_target_'||?1||'_'
+                OR substr(key,1,length('handled_svn_no_target_'||?1||'_'))='handled_svn_no_target_'||?1||'_')",
+            [&id],
+            |r| r.get(0),
+        )?;
+        if handled {
+            block(SiteRefusal::HandledStatePresent);
+        }
+    }
     let mut stmt = conn.prepare(
         "SELECT svn_rev,git_sha,direction,status FROM sync_records WHERE repo_id=?1 ORDER BY svn_rev,id",
     )?;

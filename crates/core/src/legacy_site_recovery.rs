@@ -18,16 +18,19 @@
 //!    without one is recognized by its marker, checked against the named
 //!    counterpart in this pair's own SVN path or Git branch.
 //! 3. The complete SVN tree at a frontier revision equals the Git branch
-//!    tip. The frontier is the last branch revision that is at or below the
+//!    tip: the same paths, each a file or a link on both sides, with the
+//!    bytes SVN stores equal to the bytes Git holds (`legacy_site_tree`).
+//!    The frontier is the last branch revision that is at or below the
 //!    stored SVN cursor or is the bridge's own commit. Every later revision
 //!    is company work the bridge had not read, and none of those precedes
 //!    the frontier. Every commit above the stored Git cursor is the bridge's
 //!    own. Commits at or below it are counted by kind; one that is neither
 //!    the bridge's own nor carried by it is accounted for by the equal trees
 //!    alone and is reported.
-//! 4. For a copy, the Git branch forks from the parent pair's branch at a
-//!    commit whose tree equals the SVN branch at its creation, and none of the
-//!    pair's records lies at or below that fork.
+//! 4. For a copy, the Git branch and the parent pair's branch share a commit
+//!    whose tree equals the SVN branch at its creation, and none of the
+//!    pair's records lies at or below that commit. It is the fork. A later
+//!    fast-forward or merge between the two branches does not move it.
 //! 5. A full import retained in `commit_map` still passes the single-pair
 //!    revision-by-revision replay.
 //!
@@ -42,7 +45,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use git2::{Oid, Repository};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -50,13 +53,11 @@ use serde_json::{json, Value};
 use crate::db::historical_transport::RegisteredTransport;
 use crate::db::legacy_site_enrollment::{LegacySitePair, LegacySitePins};
 use crate::db::lineage_checkpoints::CanonicalLineage;
-use crate::errors::SvnError;
+use crate::legacy_site_tree::{read_svn_snapshot, PathList, SvnSnapshot, TreeRefusal};
 use crate::legacy_svn_recovery::{
     branch_log_at, branch_url, digest, history_digest, mapped_trees, observe_svn, oid, open_mirror,
     registered_ref, BranchLog,
 };
-use crate::pair_refresh::svn_preparation::{verify_refresh_svn_tree, visible_checkout_properties};
-use crate::pair_refresh::svn_visibility::{observe_subtree, require_empty_visible_ancestors};
 use crate::svn::{SvnClient, SvnInfo};
 
 const MARKER: &str = "[reposync]";
@@ -146,8 +147,18 @@ site_refusals! {
         "The retained full import does not replay: an imported revision's tree and its Git commit differ, or the imported Git history is not linear.";
     ContentDiffers => "content_differs",
         "The files of the SVN branch at its verified frontier and of the Git branch tip differ.";
-    SvnTreeUnsupported => "svn_tree_unsupported",
-        "The SVN branch, or a directory above it, carries properties or entries this verification cannot compare with Git, such as svn:mergeinfo, svn:ignore, svn:eol-style, svn:keywords or svn:externals.";
+    ExecutableBitDiffers => "executable_bit_differs",
+        "The newest Git commit changed a file that is executable on one side only.";
+    SvnExternalsPresent => "svn_externals_present",
+        "The SVN branch carries svn:externals, which the current engine does not sync.";
+    PathNameUnsupported => "path_name_unsupported",
+        "The SVN branch holds a name the current engine does not write to Git.";
+    GitEntryUnsupported => "git_entry_unsupported",
+        "The Git branch holds a submodule or a name the current engine does not write to SVN.";
+    SvnTreeIncomplete => "svn_tree_incomplete",
+        "The SVN branch could not be checked out completely with the registered credential.";
+    HandledStatePresent => "handled_state_present",
+        "The old database already holds handled-commit records for this pair that the installed release never wrote.";
     CopyModifiedAtCreation => "copy_modified_at_creation",
         "The revision that copied the SVN branch also changed files inside it.";
     CopySourceUnregistered => "copy_source_unregistered",
@@ -184,7 +195,19 @@ impl SiteRefusal {
     /// VCS and SQLite errors may contain private locations or output. Only a
     /// fixed name crosses the proof boundary.
     pub fn classify(error: &anyhow::Error, fallback: Self) -> Self {
-        error.downcast_ref::<Self>().copied().unwrap_or(fallback)
+        error
+            .downcast_ref::<TreeRefusal>()
+            .map(|refusal| refusal.reason)
+            .or_else(|| error.downcast_ref::<Self>().copied())
+            .unwrap_or(fallback)
+    }
+
+    /// The paths a refusal is about, when it names any.
+    pub fn paths(error: &anyhow::Error) -> PathList {
+        error
+            .downcast_ref::<TreeRefusal>()
+            .map(|refusal| refusal.paths.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -212,6 +235,15 @@ pub struct SitePairProof {
     /// The paths the tip commit itself changed, in the form of the engine's
     /// no-SVN-delta receipt. Empty when the tip changed no file.
     pub tip_delta: serde_json::Map<String, Value>,
+    /// Files with equal bytes that are executable on one side only, each
+    /// with the side. The engine changes the bit only where a change decides
+    /// it, so these stay as they are.
+    pub executable_only: PathList,
+    /// Directories of the SVN branch that hold no file. Git has no such
+    /// thing and the engine does not look at them.
+    pub svn_only_directories: PathList,
+    /// How many nodes of the SVN branch carry each property. They stay in SVN.
+    pub svn_properties: BTreeMap<String, usize>,
     pub provenance: Value,
 }
 
@@ -228,6 +260,9 @@ pub struct GitAccounting {
     pub content_only: usize,
     /// The newest of those, at most twenty.
     pub content_only_sample: Vec<String>,
+    /// Commits above the fork that the parent pair's branch also holds: they
+    /// came in by a merge or a fast-forward and are the parent's history.
+    pub shared_with_parent: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -244,6 +279,9 @@ pub struct SitePairReport {
     pub svn_branch: String,
     pub git_branch: String,
     pub outcome: SitePairOutcome,
+    /// The paths a refusal is about, each with its class. Empty for a
+    /// refusal that is not about files.
+    pub refused_paths: PathList,
 }
 
 #[derive(Debug)]
@@ -453,7 +491,7 @@ fn tip_delta(repo: &Repository, tip: Oid) -> Result<serde_json::Map<String, Valu
             git2::FileMode::BlobExecutable => (33261, "svn_executable", true),
             git2::FileMode::Link => (40960, "svn_special", true),
             // Git has entries, such as submodules, that SVN cannot hold.
-            _ => anyhow::bail!(SiteRefusal::SvnTreeUnsupported),
+            _ => anyhow::bail!(SiteRefusal::GitEntryUnsupported),
         };
         let sha256 = hex::encode(Sha256::digest(repo.find_blob(new.id())?.content()));
         let entry = json!({"sha256": sha256, "git_mode": git_mode, kind: flag});
@@ -473,52 +511,20 @@ fn names_revision(message: &str, revision: i64) -> bool {
         })
 }
 
-/// One complete pegged checkout compared with one Git tree: all bytes,
-/// executable bits, directories and visible properties.
-async fn snapshot_equals(
-    seen: &Observed<'_>,
-    revision: i64,
-    mirror: &Path,
+/// The evidence one equal snapshot leaves in the review.
+fn snapshot_evidence(
+    snapshot: &SvnSnapshot,
     tree: Oid,
+    matched: &crate::legacy_site_tree::TreeMatch,
 ) -> Result<Value> {
-    let checkout = observe_subtree(&seen.client, revision).await?;
-    let pinned = checkout.info();
-    ensure!(
-        pinned.uuid == seen.info.uuid
-            && pinned.url == seen.info.url
-            && pinned.root_url == seen.info.root_url,
-        "pegged SVN snapshot identity differs"
-    );
-    require_empty_visible_ancestors(&seen.client, pinned).await?;
-    let properties = visible_checkout_properties(&seen.client, checkout.path(), pinned).await?;
-    verify_refresh_svn_tree(
-        mirror,
-        &tree.to_string(),
-        checkout.path(),
-        &properties,
-        None,
-        &format!("/{}", seen.pair.pins.svn_branch),
-    )?;
-    Ok(json!({"revision": revision, "git_tree": tree.to_string(),
-        "nodes": checkout.node_count(), "properties_sha256": digest(&properties)?}))
-}
-
-/// Name why a snapshot comparison failed without passing on its text.
-fn snapshot_refusal(error: anyhow::Error, differs: SiteRefusal) -> SiteRefusal {
-    match error.downcast_ref::<SvnError>() {
-        Some(SvnError::LineageRefused { detail, .. })
-            if matches!(
-                detail.as_str(),
-                "SVN and Git tree paths differ"
-                    | "SVN content differs from pinned Git tree"
-                    | "SVN executable property differs from Git mode"
-            ) =>
-        {
-            differs
-        }
-        Some(SvnError::LineageRefused { .. }) => SiteRefusal::SvnTreeUnsupported,
-        _ => SiteRefusal::SvnHistoryUnreadable,
-    }
+    Ok(
+        json!({"revision": snapshot.revision(), "git_tree": tree.to_string(),
+        "comparison": "stored_form_paths_kinds_bytes_v1",
+        "nodes": snapshot.node_count(), "files": matched.files,
+        "svn_properties": snapshot.properties(),
+        "executable_only_sha256": digest(&matched.executable_only)?,
+        "svn_only_directories_sha256": digest(&snapshot.empty_directories())?}),
+    )
 }
 
 fn first_parent_chain(repo: &Repository, tip: Oid) -> Result<Vec<Oid>> {
@@ -791,12 +797,29 @@ async fn prove(
 
     // Content: complete SVN tree at the frontier equals the Git tip.
     let tip_tree = repo.find_commit(tip)?.tree_id();
-    let frontier_snapshot = snapshot_equals(seen, frontier, mirror, tip_tree)
-        .await
-        .map_err(|e| snapshot_refusal(e, SiteRefusal::ContentDiffers))?;
+    let at_frontier = read_svn_snapshot(&seen.client, &seen.info, frontier).await?;
+    let matched = at_frontier.compare(repo, tip_tree, SiteRefusal::ContentDiffers, true)?;
+    let frontier_snapshot = snapshot_evidence(&at_frontier, tip_tree, &matched)?;
+    // The receipt enrollment writes for the tip states, for each path the
+    // tip commit changed, that SVN holds it with Git's bytes and Git's
+    // executable bit. It cannot say so for a file whose bit differs.
+    let tip_delta = tip_delta(repo, tip)?;
+    let undecided: Vec<String> = matched
+        .executable_only
+        .iter()
+        .filter(|(path, _)| tip_delta.contains_key(path))
+        .map(|(path, side)| format!("{side}: {path}"))
+        .collect();
+    if !undecided.is_empty() {
+        return Err(anyhow::Error::new(TreeRefusal {
+            reason: SiteRefusal::ExecutableBitDiffers,
+            paths: PathList::of(undecided),
+        }));
+    }
 
     // Copy origin: source, revision, relation to the parent pair, Git fork.
     let mut lineage_parent = None;
+    let mut parent_history = HashSet::new();
     let mut fork = None;
     let mut copy_snapshot = Value::Null;
     match (&identity.copy_from_path, identity.copy_from_rev) {
@@ -830,26 +853,74 @@ async fn prove(
                 revision >= verified.created && revision < created,
                 SiteRefusal::CopySourceOutsideParentHistory
             );
-            let trunk: HashSet<Oid> = first_parent_chain(repo, verified.tip)?
+            // The fork: a commit both branches hold whose tree is the SVN
+            // branch at its creation, with all of this pair's recorded work
+            // above it. The first commit the two first-parent lines share is
+            // tried first. A fast-forward or a merge between the branches
+            // moves that commit and leaves the fork where it was, so every
+            // other shared commit is tried after it, newest first.
+            parent_history = {
+                let mut walk = repo.revwalk()?;
+                walk.push(verified.tip)?;
+                walk.collect::<Result<HashSet<Oid>, _>>()?
+            };
+            let at_creation = read_svn_snapshot(&seen.client, &seen.info, created).await?;
+            let direct = first_parent_chain(repo, tip)?
                 .into_iter()
-                .collect();
-            let base = first_parent_chain(repo, tip)?
-                .into_iter()
-                .find(|id| trunk.contains(id))
-                .context(SiteRefusal::GitBranchUnrelatedToParent)?;
-            // Work recorded for this pair lies above the fork. A record at
-            // or below it would belong to the parent's history.
-            for (id, named) in &commits {
-                // A revision recorded as changing nothing may sit on the fork itself.
-                ensure!(
-                    (!named && *id == base) || !within(base, *id).unwrap_or(true),
-                    SiteRefusal::GitHistoryMismatch
-                );
+                .find(|id| parent_history.contains(id));
+            let mut walk = repo.revwalk()?;
+            walk.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::TIME)?;
+            walk.push(tip)?;
+            let mut trees: HashMap<Oid, bool> = HashMap::new();
+            let mut first_difference = None;
+            let mut below_records = false;
+            let mut found = None;
+            let shared = walk.filter(|id| id.as_ref().is_ok_and(|id| parent_history.contains(id)));
+            for id in direct.map(Ok).into_iter().chain(shared) {
+                let id = id?;
+                let tree = repo.find_commit(id)?.tree_id();
+                let equal = match trees.get(&tree) {
+                    Some(equal) => *equal,
+                    None => {
+                        let compared = at_creation.compare(
+                            repo,
+                            tree,
+                            SiteRefusal::CopyPointDiffersFromGitFork,
+                            false,
+                        );
+                        let equal = compared.is_ok();
+                        if let Err(error) = compared {
+                            first_difference.get_or_insert(error);
+                        }
+                        trees.insert(tree, equal);
+                        equal
+                    }
+                };
+                if !equal {
+                    continue;
+                }
+                // Work recorded for this pair lies above the fork. A record
+                // at or below it would belong to the parent's history. A
+                // revision recorded as changing nothing may sit on the fork.
+                if commits.iter().all(|(commit, named)| {
+                    (!named && *commit == id) || !within(id, *commit).unwrap_or(true)
+                }) {
+                    found = Some(id);
+                    break;
+                }
+                below_records = true;
             }
-            copy_snapshot =
-                snapshot_equals(seen, created, mirror, repo.find_commit(base)?.tree_id())
-                    .await
-                    .map_err(|e| snapshot_refusal(e, SiteRefusal::CopyPointDiffersFromGitFork))?;
+            let base = match (found, first_difference) {
+                (Some(base), _) => base,
+                (None, _) if below_records => bail!(SiteRefusal::GitHistoryMismatch),
+                (None, Some(difference)) => return Err(difference),
+                (None, None) => bail!(SiteRefusal::GitBranchUnrelatedToParent),
+            };
+            // The chosen commit once more, byte for byte.
+            let tree = repo.find_commit(base)?.tree_id();
+            let matched =
+                at_creation.compare(repo, tree, SiteRefusal::CopyPointDiffersFromGitFork, true)?;
+            copy_snapshot = snapshot_evidence(&at_creation, tree, &matched)?;
             lineage_parent = Some(parent.pins.repo_id.clone());
             fork = Some(base.to_string());
         }
@@ -873,6 +944,8 @@ async fn prove(
             git_commits.emitted += 1;
         } else if carried.contains(&id) {
             git_commits.applied += 1;
+        } else if parent_history.contains(&id) {
+            git_commits.shared_with_parent += 1;
         } else {
             git_commits.content_only += 1;
             if git_commits.content_only_sample.len() < 20 {
@@ -880,7 +953,6 @@ async fn prove(
             }
         }
     }
-    let tip_delta = tip_delta(repo, tip)?;
     let enrolled_svn_rev = pins.last_svn_rev.max(frontier);
 
     let through: Vec<_> = entries
@@ -890,7 +962,7 @@ async fn prove(
         .collect();
     let log_digest = history_digest(&seen.log.xml, &through, frontier)?;
     let provenance = json!({
-        "profile": "legacy_site_pair_v2",
+        "profile": "legacy_site_pair_v3",
         "source": "planned_cutover",
         "credential_context_sha256": seen.transport.context_digest(),
         "svn_uuid": identity.uuid,
@@ -948,6 +1020,14 @@ async fn prove(
             git_commits,
             marker_proved,
             tip_delta,
+            executable_only: PathList::of(
+                matched
+                    .executable_only
+                    .iter()
+                    .map(|(path, side)| format!("{side}: {path}")),
+            ),
+            svn_only_directories: PathList::of(at_frontier.empty_directories().iter().cloned()),
+            svn_properties: at_frontier.properties().clone(),
             provenance,
         },
         Proved {
@@ -1029,6 +1109,7 @@ pub(crate) async fn verify_site(
 
     let mut site = None;
     let mut outcomes: Vec<Option<SitePairOutcome>> = Vec::with_capacity(pins.pairs.len());
+    let mut refused_paths: HashMap<usize, PathList> = HashMap::new();
     let mut observed = Vec::new();
     for (index, (pair, transport)) in pins.pairs.iter().zip(transports).enumerate() {
         let outcome = if let Some(reason) = pair.blocked {
@@ -1062,10 +1143,13 @@ pub(crate) async fn verify_site(
                     proved.insert(seen.pair.pins.repo_id.clone(), state);
                     SitePairOutcome::Verified(Box::new(proof))
                 }
-                Err(error) => SitePairOutcome::Refused(SiteRefusal::classify(
-                    &error,
-                    SiteRefusal::SvnHistoryUnreadable,
-                )),
+                Err(error) => {
+                    refused_paths.insert(*index, SiteRefusal::paths(&error));
+                    SitePairOutcome::Refused(SiteRefusal::classify(
+                        &error,
+                        SiteRefusal::SvnHistoryUnreadable,
+                    ))
+                }
             },
         );
     }
@@ -1079,6 +1163,7 @@ pub(crate) async fn verify_site(
                 outcomes[*index] = Some(SitePairOutcome::Refused(
                     SiteRefusal::SourceChangedDuringReview,
                 ));
+                refused_paths.remove(index);
             }
         }
     }
@@ -1087,7 +1172,9 @@ pub(crate) async fn verify_site(
         .pairs
         .iter()
         .zip(outcomes)
-        .map(|(pair, outcome)| SitePairReport {
+        .enumerate()
+        .map(|(index, (pair, outcome))| SitePairReport {
+            refused_paths: refused_paths.remove(&index).unwrap_or_default(),
             repo_id: pair.pins.repo_id.clone(),
             svn_branch: pair.pins.svn_branch.clone(),
             git_branch: pair.pins.git_branch.clone(),
@@ -1311,7 +1398,7 @@ mod tests {
         let refused = tip_delta(&repo, fourth).unwrap_err();
         assert_eq!(
             refused.downcast_ref::<SiteRefusal>(),
-            Some(&SiteRefusal::SvnTreeUnsupported)
+            Some(&SiteRefusal::GitEntryUnsupported)
         );
     }
 }

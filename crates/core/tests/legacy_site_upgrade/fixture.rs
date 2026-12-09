@@ -20,6 +20,12 @@ use tempfile::TempDir;
 pub const MARKER: &str = "[reposync]";
 
 pub fn run(tool: &str, dir: Option<&Path>, args: &[&str]) -> String {
+    run_untrimmed(tool, dir, args).trim().to_owned()
+}
+
+/// The command's output with its leading and trailing blanks, which carry
+/// meaning in a column format.
+fn run_untrimmed(tool: &str, dir: Option<&Path>, args: &[&str]) -> String {
     let mut command = Command::new(tool);
     command
         .args(args)
@@ -39,7 +45,7 @@ pub fn run(tool: &str, dir: Option<&Path>, args: &[&str]) -> String {
         "{tool} {args:?}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    String::from_utf8(output.stdout).unwrap()
 }
 
 /// Stage the whole work tree from its bytes. Git's index remembers each
@@ -52,6 +58,32 @@ pub fn stage_all(work: &Path) {
     run("git", Some(work), &["read-tree", "--empty"]);
     run("git", Some(work), &["add", "-A"]);
 }
+
+/// Decode the percent escapes of a URL path.
+fn percent_decode(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%' {
+            out.push(u8::from_str_radix(&path[at + 1..at + 3], 16).unwrap());
+            at += 3;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+/// A repository URL for a path given as plain text.
+fn url_join(base: &str, path: &str) -> String {
+    let mut url = reqwest::Url::parse(base).unwrap();
+    url.path_segments_mut().unwrap().extend(path.split('/'));
+    url.to_string()
+}
+
+type Nodes = std::collections::BTreeMap<String, (char, Vec<u8>)>;
 
 pub struct Pair {
     pub id: String,
@@ -492,6 +524,34 @@ impl Site {
         self.youngest()
     }
 
+    /// A company developer changes the pair's SVN working copy and commits.
+    pub fn svn_work(&self, pair: &str, message: &str, change: impl FnOnce(&Path)) -> i64 {
+        let pair = self.pair(pair);
+        run("svn", Some(&pair.wc), &["update", "-q"]);
+        change(&pair.wc);
+        run("svn", Some(&pair.wc), &["commit", "-q", "-m", message]);
+        self.youngest()
+    }
+
+    /// A team developer changes the pair's clone, commits everything and pushes.
+    pub fn git_work(&self, pair: &str, message: &str, change: impl FnOnce(&Path)) -> String {
+        let pair = self.pair(pair);
+        run(
+            "git",
+            Some(&pair.clone),
+            &["pull", "-q", "--ff-only", "origin", &pair.git_branch],
+        );
+        change(&pair.clone);
+        stage_all(&pair.clone);
+        run("git", Some(&pair.clone), &["commit", "-q", "-m", message]);
+        run(
+            "git",
+            Some(&pair.clone),
+            &["push", "-q", "origin", &pair.git_branch],
+        );
+        run("git", Some(&pair.clone), &["rev-parse", "HEAD"])
+    }
+
     /// Two company revisions with an empty diff: an empty directory is added,
     /// then removed. The fixture treats both as the installed engine treats
     /// a metadata-only revision (empty diff and no changed file listed): the
@@ -630,7 +690,7 @@ impl Site {
                 .unwrap();
                 continue;
             }
-            let changed = run(
+            let changed = run_untrimmed(
                 "svn",
                 None,
                 &[
@@ -642,11 +702,19 @@ impl Site {
                 ],
             );
             for line in changed.lines() {
-                // A property change on the branch itself names no file.
+                // A change of properties alone has nothing in the first
+                // column and carries no content. A property change on the
+                // branch itself names no file.
+                if line.starts_with(' ') {
+                    continue;
+                }
                 let Some(path) = line[1..].trim().strip_prefix(&format!("{url}/")) else {
                     continue;
                 };
+                // The summary names each path as a URL.
+                let path = &percent_decode(path);
                 let target = pair.bridge.join(path);
+                std::fs::create_dir_all(target.parent().unwrap()).unwrap();
                 if line.starts_with('D') {
                     if target.is_dir() {
                         std::fs::remove_dir_all(target).unwrap();
@@ -662,8 +730,12 @@ impl Site {
                         "export",
                         "-q",
                         "--force",
-                        &format!("{url}/{path}@{rev}"),
-                        target.to_str().unwrap(),
+                        // The installed bridge applied the revision's diff,
+                        // which is in SVN's stored form.
+                        "--ignore-keywords",
+                        &format!("{}@{rev}", url_join(&url, path)),
+                        // A local name may hold an `@` of its own.
+                        &format!("{}@", target.display()),
                     ],
                 );
             }
@@ -736,10 +808,21 @@ impl Site {
                 return;
             }
             run("svn", Some(&pair.wc), &["update", "-q"]);
+            // The first parent's side of a merge, as the installed bridge read it.
             let files = run(
                 "git",
                 Some(&pair.bridge),
-                &["diff-tree", "--no-commit-id", "--name-only", "-r", &sha],
+                &[
+                    "-c",
+                    "core.quotepath=false",
+                    "diff-tree",
+                    "--no-commit-id",
+                    "--name-only",
+                    "-r",
+                    "-m",
+                    "--first-parent",
+                    &sha,
+                ],
             );
             for file in files.lines() {
                 let body = Command::new("git")
@@ -748,8 +831,16 @@ impl Site {
                     .output()
                     .unwrap();
                 assert!(body.status.success());
-                std::fs::write(pair.wc.join(file), body.stdout).unwrap();
-                run("svn", Some(&pair.wc), &["add", "-q", "--force", file]);
+                // The installed bridge wrote the bytes and never set
+                // `svn:executable`.
+                let target = pair.wc.join(file);
+                std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+                std::fs::write(target, body.stdout).unwrap();
+                run(
+                    "svn",
+                    Some(&pair.wc),
+                    &["add", "-q", "--force", "--parents", &format!("{file}@")],
+                );
             }
             if run("svn", Some(&pair.wc), &["status", "-q"]).is_empty() {
                 // "Nothing to commit": SVN already holds these files. The
@@ -863,59 +954,102 @@ impl Site {
         .unwrap();
     }
 
-    /// Every file of the pair's SVN branch at HEAD and of its Git branch tip.
+    /// Every file of the pair's SVN branch at HEAD, as SVN stores it, and of
+    /// its Git branch tip, as Git stores it. A link is its target.
     pub fn sides(&self, pair: &str) -> [std::collections::BTreeMap<String, Vec<u8>>; 2] {
+        let [svn, git] = self.nodes(pair);
+        let content = |nodes: Nodes| nodes.into_iter().map(|(k, v)| (k, v.1)).collect();
+        [content(svn), content(git)]
+    }
+
+    /// The files each side marks executable.
+    pub fn executables(&self, pair: &str) -> [std::collections::BTreeSet<String>; 2] {
+        self.nodes(pair).map(|nodes| {
+            nodes
+                .into_iter()
+                .filter(|(_, (kind, _))| *kind == 'x')
+                .map(|(path, _)| path)
+                .collect()
+        })
+    }
+
+    /// Each side's files: `x` executable, `l` link, `-` plain, and the bytes.
+    fn nodes(&self, pair: &str) -> [Nodes; 2] {
         let pair = self.pair(pair);
-        let root = self
+        let svn = self
             .tmp
             .path()
             .join(format!("sides-{}", uuid::Uuid::new_v4()));
-        let (svn, git) = (root.join("svn"), root.join("git"));
-        std::fs::create_dir_all(&git).unwrap();
         run(
             "svn",
             None,
             &[
                 "export",
                 "-q",
+                "--ignore-keywords",
+                "--native-eol",
+                "LF",
                 &self.branch_url(&pair.svn_branch),
                 svn.to_str().unwrap(),
             ],
         );
-        run(
-            "git",
-            Some(&self.bare),
-            &[
-                &format!("--work-tree={}", git.display()),
-                "checkout",
-                "-q",
-                "-f",
-                &format!("refs/heads/{}", pair.git_branch),
-                "--",
-                ".",
-            ],
-        );
-        fn files(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+        fn files(root: &Path, dir: &Path, out: &mut Nodes) {
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::fs::PermissionsExt;
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
-                if path.is_dir() {
+                let meta = std::fs::symlink_metadata(&path).unwrap();
+                let name = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                if meta.file_type().is_symlink() {
+                    let target = std::fs::read_link(&path).unwrap();
+                    out.insert(name, ('l', target.as_os_str().as_bytes().to_vec()));
+                } else if meta.is_dir() {
                     files(root, &path, out);
                 } else {
-                    let name = path
-                        .strip_prefix(root)
-                        .unwrap()
-                        .to_str()
-                        .unwrap()
-                        .to_owned();
-                    out.insert(name, std::fs::read(&path).unwrap());
+                    let kind = if meta.permissions().mode() & 0o111 != 0 {
+                        'x'
+                    } else {
+                        '-'
+                    };
+                    out.insert(name, (kind, std::fs::read(&path).unwrap()));
                 }
             }
         }
-        [svn, git].map(|dir| {
-            let mut out = Default::default();
-            files(&dir, &dir, &mut out);
-            out
-        })
+        let mut in_svn = Nodes::new();
+        files(&svn, &svn, &mut in_svn);
+        let mut in_git = Nodes::new();
+        let listing = run(
+            "git",
+            Some(&self.bare),
+            &[
+                "ls-tree",
+                "-r",
+                "-z",
+                &format!("refs/heads/{}", pair.git_branch),
+            ],
+        );
+        for entry in listing.split('\0').filter(|entry| !entry.is_empty()) {
+            let (head, path) = entry.split_once('\t').unwrap();
+            let fields: Vec<&str> = head.split(' ').collect();
+            let body = Command::new("git")
+                .current_dir(&self.bare)
+                .args(["cat-file", "blob", fields[2]])
+                .output()
+                .unwrap();
+            assert!(body.status.success());
+            let kind = match fields[0] {
+                "100755" => 'x',
+                "120000" => 'l',
+                _ => '-',
+            };
+            in_git.insert(path.to_owned(), (kind, body.stdout));
+        }
+        [in_svn, in_git]
     }
 
     /// Pause every pair the way an operator does before stopping the service.
