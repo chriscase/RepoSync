@@ -83,7 +83,7 @@ async fn apply(site: &Site, floor: i64, digest: &str) -> Result<usize, DatabaseE
     .unwrap()
 }
 
-fn refusal<'a>(site: &Site, verified: &'a VerifiedSite, pair: &str) -> Option<SiteRefusal> {
+fn refusal(site: &Site, verified: &VerifiedSite, pair: &str) -> Option<SiteRefusal> {
     let id = &site.pair(pair).id;
     let report = verified
         .reports()

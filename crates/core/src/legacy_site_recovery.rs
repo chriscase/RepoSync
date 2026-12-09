@@ -832,24 +832,31 @@ pub(crate) async fn verify_site(
     let head = site.as_ref().map(|(head, _)| *head);
     let mut proved = BTreeMap::new();
     for (index, seen) in &observed {
-        let result = async {
-            let (proof, state) = prove(seen, &pins.pairs, &proved, &mirror, &repo).await?;
-            still_current(seen, &state, head.unwrap_or(0), &repo)
+        outcomes[*index] = Some(
+            match prove(seen, &pins.pairs, &proved, &mirror, &repo).await {
+                Ok((proof, state)) => {
+                    proved.insert(seen.pair.pins.repo_id.clone(), state);
+                    SitePairOutcome::Verified(Box::new(proof))
+                }
+                Err(error) => SitePairOutcome::Refused(SiteRefusal::classify(
+                    &error,
+                    SiteRefusal::SvnHistoryUnreadable,
+                )),
+            },
+        );
+    }
+    // After the last pair is read, every verified pair must still be as verified.
+    for (index, seen) in &observed {
+        if let Some(state) = proved.get(&seen.pair.pins.repo_id) {
+            if still_current(seen, state, head.unwrap_or(0), &repo)
                 .await
-                .context(SiteRefusal::SourceChangedDuringReview)?;
-            Ok::<_, anyhow::Error>((proof, state))
-        }
-        .await;
-        outcomes[*index] = Some(match result {
-            Ok((proof, state)) => {
-                proved.insert(seen.pair.pins.repo_id.clone(), state);
-                SitePairOutcome::Verified(Box::new(proof))
+                .is_err()
+            {
+                outcomes[*index] = Some(SitePairOutcome::Refused(
+                    SiteRefusal::SourceChangedDuringReview,
+                ));
             }
-            Err(error) => SitePairOutcome::Refused(SiteRefusal::classify(
-                &error,
-                SiteRefusal::SvnHistoryUnreadable,
-            )),
-        });
+        }
     }
 
     let reports: Vec<SitePairReport> = pins

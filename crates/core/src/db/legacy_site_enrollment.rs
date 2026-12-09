@@ -476,3 +476,140 @@ where
     )?;
     Ok(enrolled)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TRUNK: &str = "23bb65a0-df0b-4d69-b9f3-1f344c13e274";
+    const BRANCH: &str = "17cec3c5-56f7-48f2-bba8-c1e59bdf6db7";
+    const TIP: &str = "0123456789012345678901234567890123456789";
+
+    fn installed() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../daemon/tests/fixtures/schema-v12.sql"
+        )))
+        .unwrap();
+        conn.execute_batch(super::super::schema::installed_team::INSTALLED_V13)
+            .unwrap();
+        conn.execute_batch(super::super::schema::installed_team::INSTALLED_V14)
+            .unwrap();
+        conn.pragma_update(None, "user_version", 14).unwrap();
+        for (id, branch, parent) in [(TRUNK, "trunk", None), (BRANCH, "branches/b", Some(TRUNK))] {
+            conn.execute(
+                "INSERT INTO repositories(id,name,svn_url,svn_branch,git_api_url,git_repo,git_branch,
+                    enabled,created_at,updated_at,last_svn_rev,last_git_sha,parent_id)
+                 VALUES(?1,?1,'file:///svn',?2,'file:///git','fixture/project',?2,0,'t','t',2,?3,?4)",
+                params![id, branch, TIP, parent],
+            )
+            .unwrap();
+        }
+        record(&conn, "one", TRUNK, Some(2), "svn_to_git", "applied");
+        conn.execute(
+            "INSERT INTO commit_map(repo_id,svn_rev,git_sha,direction,synced_at) VALUES(?1,2,?2,'svn_to_git','t')",
+            params![TRUNK, TIP],
+        )
+        .unwrap();
+        conn
+    }
+
+    fn record(
+        conn: &Connection,
+        id: &str,
+        repo: &str,
+        rev: Option<i64>,
+        direction: &str,
+        status: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO sync_records(id,repo_id,svn_rev,git_sha,direction,timestamp,synced_at,status)
+             VALUES(?1,?2,?3,?4,?5,'t','t',?6)",
+            params![id, repo, rev, TIP, direction, status],
+        )
+        .unwrap();
+    }
+
+    fn blocked(conn: &Connection, id: &str) -> Option<SiteRefusal> {
+        let pins = read_legacy_site_pins(conn).unwrap();
+        pins.pairs
+            .iter()
+            .find(|p| p.pins.repo_id == id)
+            .unwrap()
+            .blocked
+    }
+
+    #[test]
+    fn every_registration_is_read_with_its_parent_records_and_import() {
+        let conn = installed();
+        let pins = read_legacy_site_pins(&conn).unwrap();
+        let [branch, trunk] = pins.pairs.as_slice() else {
+            panic!("pairs are ordered by registration id")
+        };
+        assert_eq!(trunk.pins.mappings, [(2, TIP.to_owned())]);
+        assert_eq!(trunk.records.len(), 1);
+        assert!(trunk.retained && trunk.blocked.is_none() && trunk.parent_id.is_none());
+        assert_eq!(branch.parent_id.as_deref(), Some(TRUNK));
+        assert!(branch.retained && branch.records.is_empty() && branch.blocked.is_none());
+        assert!(branch.pins.scope_uuid.is_empty() && branch.pins.generation == 0);
+        // Any change to the retained rows changes the storage digest.
+        record(&conn, "two", BRANCH, Some(3), "git_to_svn", "applied");
+        let changed = read_legacy_site_pins(&conn).unwrap();
+        assert_ne!(changed.storage_sha256, pins.storage_sha256);
+        assert!(changed.pairs[0].records[0].outbound);
+    }
+
+    #[test]
+    fn stored_state_that_cannot_be_verified_blocks_only_its_pair() {
+        for (sql, reason) in [
+            ("UPDATE repositories SET enabled=1 WHERE id=?1", SiteRefusal::PairNotPaused),
+            ("UPDATE repositories SET allowed_paths='[\"src\"]' WHERE id=?1", SiteRefusal::PairFilteredOrIndirect),
+            ("UPDATE repositories SET sync_mode='pr' WHERE id=?1", SiteRefusal::PairFilteredOrIndirect),
+            ("INSERT INTO conflicts(id,repo_id,file_path,conflict_type,status,created_at) VALUES('c',?1,'a','content','detected','t')", SiteRefusal::UnfinishedWork),
+            ("INSERT INTO sync_records(id,repo_id,svn_rev,git_sha,direction,timestamp,synced_at,status) VALUES('f',?1,3,'abc','svn_to_git','t','t','applied')", SiteRefusal::UnsupportedSyncRecord),
+            ("INSERT INTO sync_records(id,repo_id,svn_rev,git_sha,direction,timestamp,synced_at,status) VALUES('f',?1,3,'0123456789012345678901234567890123456789','svn_to_git','t','t','failed')", SiteRefusal::UnsupportedSyncRecord),
+            ("INSERT INTO commit_map(repo_id,svn_rev,git_sha,direction,synced_at) VALUES(?1,9,'0123456789012345678901234567890123456789','svn_to_git','t')", SiteRefusal::ImportMappingMismatch),
+            ("INSERT INTO kv_state(key,value,updated_at) VALUES('last_svn_rev_'||?1,'7','t')", SiteRefusal::CursorContradiction),
+        ] {
+            let conn = installed();
+            conn.execute(sql, [BRANCH]).unwrap();
+            assert_eq!(blocked(&conn, BRANCH), Some(reason), "{sql}");
+            assert_eq!(blocked(&conn, TRUNK), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn history_without_a_registration_or_a_converted_catalog_refuses_the_site() {
+        let refused = |conn: &Connection| read_legacy_site_pins(conn).unwrap_err().to_string();
+        let conn = installed();
+        record(
+            &conn,
+            "orphan",
+            "deleted-registration",
+            Some(1),
+            "svn_to_git",
+            "applied",
+        );
+        assert!(refused(&conn).ends_with("unattributed_history"));
+        for sql in [
+            "INSERT INTO sync_records(id,svn_rev,git_sha,direction,timestamp,synced_at,status) VALUES('n',1,'a','svn_to_git','t','t','applied')",
+            "INSERT INTO kv_state(key,value,updated_at) VALUES('last_git_sha_deleted','abc','t')",
+            "INSERT INTO kv_state(key,value,updated_at) VALUES('independently_established_svn_uuid:x','u','t')",
+        ] {
+            let conn = installed();
+            conn.execute_batch(sql).unwrap();
+            assert!(refused(&conn).ends_with("unattributed_history"), "{sql}");
+        }
+        let conn = installed();
+        conn.execute_batch(
+            "DELETE FROM commit_map; DELETE FROM sync_records; DELETE FROM repositories",
+        )
+        .unwrap();
+        assert!(refused(&conn).ends_with("no_registered_pairs"));
+        let conn = installed();
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        super::super::schema::installed_team::upgrade_on_claim(&conn).unwrap();
+        assert!(refused(&conn).ends_with("not_original_install"));
+    }
+}
