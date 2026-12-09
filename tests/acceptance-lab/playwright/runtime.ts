@@ -610,6 +610,81 @@ fi
     return child;
   }
 
+  /// Stop or resume the scheduler for one registration, and read it back. A
+  /// stopped registration is skipped by the timer and by webhooks.
+  async setScheduling(pair: Pair, enabled: boolean): Promise<void> {
+    const saved = await this.api("PUT", `/api/repos/${pair.id}`, {enabled});
+    const readback = await this.api("GET", `/api/repos/${pair.id}`);
+    const row = readback.json as {id?: string; enabled?: boolean} | null;
+    if (saved.status !== 200 || readback.status !== 200 || row?.id !== pair.id || row.enabled !== enabled) {
+      throw new Error(`scheduling of ${pair.id} was not ${enabled ? "resumed" : "stopped"} (${saved.status}/${readback.status})`);
+    }
+  }
+
+  /// Pair an SVN-derived Git branch on the parent's repository page: preview,
+  /// publish the reviewed result, and follow that one operation to the end.
+  /// Nothing here publishes through the API behind the page's back.
+  async createChildPairUi(parent: Pair, branchName: string): Promise<Pair> {
+    const branch = safe(branchName, "branch");
+    if ((await this.repos()).some(row => row.parent_id === parent.id && row.git_branch === branch)) {
+      throw new Error(`child ${branch} already exists; pairing through the page was not exercised`);
+    }
+    const parentBefore = await this.snap(parent);
+    await this.commitGit(parent, `git branch ${branch}\ngit push origin refs/heads/${branch}:refs/heads/${branch}\n`);
+    const heads = await this.gitRemoteHeads(parent);
+    if (heads[`refs/heads/${branch}`] !== parentBefore.git) throw new Error("child Git seed is not the observed SVN-derived parent tip");
+    const login = await this.uiLogin(this.adminUser, this.adminPassword);
+    if (login.status !== 200) throw new Error("administrator browser login failed");
+    await expect(this.page).toHaveURL(/\/$/);
+    await this.page.goto(`/repos/${parent.id}?section=branches`);
+    await this.page.getByRole("button", {name: "Add Branch Pair", exact: true}).click();
+    const dialog = this.page.getByRole("dialog", {name: "Review Branch Pair", exact: true});
+    await dialog.getByLabel(/Branch Name/).fill(branch);
+    await dialog.getByLabel(/SVN Branch Path/).fill(`branches/${branch}`);
+    const endpoint = `/api/repos/${parent.id}/branches`;
+    const reply = (action: string) => this.page.waitForResponse(response => {
+      if (new URL(response.url()).pathname !== endpoint || response.request().method() !== "POST") return false;
+      return response.request().postDataJSON()?.action === action;
+    });
+    const previewResponse = reply("preview");
+    await dialog.getByRole("button", {name: "Preview Pair", exact: true}).click();
+    const preview = await previewResponse; const plan = await preview.json();
+    if (preview.status() !== 200 || !plan.admitted || !plan.review_pin || plan.conflicts?.length || plan.git_branch !== branch || plan.svn_branch !== `branches/${branch}`) {
+      this.observation(`${parent.name}-page-pair-preview-refused`, {status: preview.status(), plan});
+      throw new Error(`the page's pair preview did not admit ${branch} (${preview.status()}): ${JSON.stringify(plan).slice(0, 300)}`);
+    }
+    const publishResponse = reply("publish");
+    await dialog.getByRole("button", {name: "Publish reviewed result", exact: true}).click();
+    const published = await publishResponse; let result = await published.json();
+    if (published.status() !== 200 || result.review_pin !== plan.review_pin || !result.operation_id) {
+      this.observation(`${parent.name}-page-pair-publish-refused`, {status: published.status(), result});
+      throw new Error(`the page's publish did not keep the reviewed operation (${published.status()}): ${JSON.stringify(result).slice(0, 300)}`);
+    }
+    // Follow only the admitted operation. No resume and no replacement.
+    await this.waitUntil(async () => {
+      if (result.published === true && result.scheduler_active === true) return true;
+      if (["failed", "reconciliation_required", "cancelled"].includes(result.pair_state)) {
+        throw new Error(`pair publication ended ${result.pair_state}: ${JSON.stringify(result).slice(0, 300)}`);
+      }
+      const response = reply("status");
+      await dialog.getByRole("button", {name: "Inspect operation", exact: true}).click();
+      const observed = await response;
+      if (observed.status() !== 200) throw new Error("pair operation inspection failed");
+      const next = await observed.json();
+      if (next.operation_id !== result.operation_id) throw new Error("pair operation identity changed");
+      result = next; return result.published === true && result.scheduler_active === true;
+    }, 120_000);
+    const rows = (await this.repos()).filter(row => row.parent_id === parent.id && row.git_branch === branch);
+    if (rows.length !== 1 || rows[0].svn_url !== parent.svnUrl || rows[0].svn_branch !== `branches/${branch}` || rows[0].git_repo !== parent.gitRepo) {
+      throw new Error("the pair published from the page has different remotes than the reviewed request");
+    }
+    const pair: Pair = {id: rows[0].id, name: parent.name, svnUrl: parent.svnUrl, gitRepo: parent.gitRepo, parentId: parent.id, gitBranch: branch, svnBranch: `branches/${branch}`};
+    const head = await this.snap(pair);
+    if (head.git !== parentBefore.git || !/^[0-9]+$/.test(head.svn)) throw new Error("the pair published from the page has no remote pins");
+    this.observation(`${parent.name}-page-pair`, {parentBefore, seedTip: heads[`refs/heads/${branch}`], plan, published: result, pair});
+    return pair;
+  }
+
   async gitRemoteHeads(pair: Pair): Promise<Record<string, string>> {
     if (!/^lab\/[A-Za-z0-9_.-]+$/.test(pair.gitRepo)) throw new Error("unsafe fixture Git repository");
     const output = await this.observer(`set -eu\nauth=$(printf '%s:%s' "$GIT_USER" "$GIT_TOKEN" | base64 | tr -d '\\n')\ngit -c http.extraHeader="Authorization: Basic $auth" -c http.sslCAInfo=/certs/ca.crt ls-remote --heads https://gitea:3000/${pair.gitRepo}.git\n`);
