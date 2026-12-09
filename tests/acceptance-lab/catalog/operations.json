@@ -498,7 +498,7 @@
         "R19",
         "R01"
       ],
-      "contract": "SAFE_REFUSAL_REQUIRED",
+      "contract": "SUPPORTED",
       "mode": "team",
       "audit_evidence": "PARTIAL"
     },
@@ -511,7 +511,7 @@
       "r_criteria": [
         "R19"
       ],
-      "contract": "SAFE_REFUSAL_REQUIRED",
+      "contract": "SUPPORTED",
       "mode": "team+personal",
       "audit_evidence": "PARTIAL"
     },
@@ -1061,12 +1061,12 @@
       "title": "svn:eol-style, svn:keywords, svn:executable, and other file properties",
       "suite": "full",
       "disposition": "execute",
-      "supports_workflow": false,
+      "supports_workflow": true,
       "r_criteria": [
         "R19",
         "R15"
       ],
-      "contract": "NOT_IMPLEMENTED",
+      "contract": "SUPPORTED",
       "mode": "team+personal",
       "audit_evidence": "NOT_RUN"
     },
@@ -1079,7 +1079,7 @@
       "r_criteria": [
         "R19"
       ],
-      "contract": "SAFE_REFUSAL_REQUIRED",
+      "contract": "SUPPORTED",
       "mode": "team",
       "audit_evidence": "PARTIAL"
     },
@@ -1120,7 +1120,7 @@
         "R01",
         "R15"
       ],
-      "contract": "SAFE_REFUSAL_REQUIRED",
+      "contract": "SUPPORTED",
       "mode": "team",
       "audit_evidence": "PARTIAL"
     },

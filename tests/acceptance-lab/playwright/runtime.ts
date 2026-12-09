@@ -981,6 +981,37 @@ fi
 `));
   }
 
+  // The Git tree entry mode of a published path: 100644, 100755 or 120000.
+  async gitEntryMode(pair: Pair, path: string): Promise<string> {
+    const rel = safeRelativePath(path);
+    const branch = safe(pair.gitBranch || "main", "ref");
+    const dir = `/work/read-${safe(pair.id, "repo id")}`;
+    const mode = (await this.observer(`
+set -eu
+auth=$(printf '%s:%s' "$GIT_USER" "$GIT_TOKEN" | base64 | tr -d '\\n')
+if [ ! -d ${dir}/.git ]; then
+  git -c http.extraHeader="Authorization: Basic $auth" -c http.sslCAInfo=/certs/ca.crt \\
+    clone --branch ${branch} https://gitea:3000/${pair.gitRepo}.git ${dir}
+fi
+git -C ${dir} -c http.extraHeader="Authorization: Basic $auth" -c http.sslCAInfo=/certs/ca.crt fetch origin ${branch}
+git -C ${dir} ls-tree FETCH_HEAD -- ${rel} | awk '{print $1}'
+`)).trim();
+    if (!/^[0-9]{6}$/.test(mode)) throw new Error(`published Git path has no tree entry: ${path}`);
+    return mode;
+  }
+
+  // One SVN property of a published path at HEAD; empty when it is not set.
+  async svnProperty(pair: Pair, path: string, name: string): Promise<string> {
+    const rel = safeRelativePath(path);
+    if (!/^svn:[a-z-]+$/.test(name)) throw new Error("invalid SVN property name");
+    return (await this.observer(`
+set -eu
+export LC_ALL=C
+svn info --non-interactive --config-dir "$HOME/.svn" --username svc-sync --password "$SVN_PASSWORD" ${svnTarget(pair)}/${rel} >/dev/null
+svn propget ${name} --non-interactive --config-dir "$HOME/.svn" --username svc-sync --password "$SVN_PASSWORD" ${svnTarget(pair)}/${rel} 2>/dev/null || true
+`)).trim();
+  }
+
   async commitSvn(pair: Pair, script: string, username = "svc-sync"): Promise<string> {
     const dir = `/work/svn-${pair.name}-${randomBytes(3).toString("hex")}`;
     const user = safe(username, "svn user");
