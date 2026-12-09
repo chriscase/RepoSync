@@ -3,7 +3,7 @@ import { readFile, writeFile, readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { assessBrowser, assessServices, compareTrees, directoryUsable, duplicateMappings, missingMappings } from "./oracle.mjs";
-import { accountReport, collectExecutionRows, operationSelected, validateCatalogOperations, validateExecutionInputs, validateIdentityList, validateQualificationPlan } from "./report-accounting.mjs";
+import { accountReport, collectExecutionRows, LAB_PROFILES, operationInInvocation, operationProfile, operationSelected, validateCatalogOperations, validateExecutionInputs, validateIdentityList, validateQualificationPlan } from "./report-accounting.mjs";
 
 const PASS = "PASS";
 const FAIL = "FAIL";
@@ -240,6 +240,19 @@ export async function buildReport(options) {
     if (!loaded.error) playwright = loaded.value;
     else playwrightParseError = `playwright.json: ${loaded.error}`;
   }
+  // The profile invocation writes its own Playwright report. Its rows join
+  // the same validation as the main report, so a case present in both is a
+  // duplicate and fails instead of being counted twice.
+  const invocationProfile = options.profile || "";
+  if (invocationProfile && (!Object.hasOwn(LAB_PROFILES, invocationProfile) || options.profilePlaywrightPath)) {
+    throw new Error("--profile must name a known profile and cannot be combined with --profile-playwright");
+  }
+  let profilePlaywright = { suites: [] };
+  if (options.profilePlaywrightPath) {
+    const loaded = await readGeneratedJson(options.profilePlaywrightPath);
+    if (!loaded.error) profilePlaywright = loaded.value;
+    else playwrightParseError = `${playwrightParseError ? playwrightParseError + "; " : ""}profile playwright.json: ${loaded.error}`;
+  }
   const engine = options.enginePath ? JSON.parse(await readFile(options.enginePath, "utf8")) : null;
   const selfTest = options.selfTestPath ? JSON.parse(await readFile(options.selfTestPath, "utf8")) : { cases: [] };
   const selfInput = collectExecutionRows(selfTest, "self-test", ["cases"], Boolean(options.selfTestPath));
@@ -252,7 +265,19 @@ export async function buildReport(options) {
   } catch {
     frozenCatalogSha256 = "";
   }
-  const walked = walkPlaywright(playwright);
+  const walkedMain = walkPlaywright(playwright);
+  const walkedProfile = options.profilePlaywrightPath ? walkPlaywright(profilePlaywright) : null;
+  for (const row of walkedMain.cases) row.invocation = invocationProfile || "default";
+  for (const row of walkedProfile?.cases || []) row.invocation = "profile";
+  const walked = !walkedProfile ? walkedMain : {
+    ...walkedMain,
+    cases: [...walkedMain.cases, ...walkedProfile.cases],
+    skipped: [...walkedMain.skipped, ...walkedProfile.skipped],
+    attempts: [...walkedMain.attempts, ...walkedProfile.attempts],
+    validation_errors: [...walkedMain.validation_errors, ...walkedProfile.validation_errors],
+    runner_error: walkedMain.runner_error || walkedProfile.runner_error,
+    discovered: walkedMain.discovered + walkedProfile.discovered,
+  };
   const requiredGate = [
     "HARNESS_BAD_BASELINE", "HARNESS_DUPLICATE_CONTENT", "HARNESS_MISSING_MAPPING",
     "HARNESS_FAILED_DIRECTORY", "HARNESS_ZERO_DISCOVERY", "HARNESS_OMITTED_CASE",
@@ -273,6 +298,15 @@ export async function buildReport(options) {
       inputs.errors.push({ source: row.source, id: row.id, code: "unexpected_execution_identity" });
       row.status = FAIL; row.qualification = FAIL;
       row.reason = "Execution identity is not declared for this evidence source.";
+    } else if (row.source === "playwright") {
+      // A result counts only from the invocation whose stack the case needs.
+      const needs = operationProfile(operationById.get(row.id));
+      const wrong = row.invocation === "profile" ? needs === "" : needs !== (invocationProfile || "");
+      if (wrong) {
+        inputs.errors.push({ source: row.source, id: row.id, code: "execution_profile_mismatch" });
+        row.reported_status = row.status; row.status = FAIL; row.qualification = FAIL;
+        row.reason = `Result came from the ${row.invocation} invocation; the case needs ${needs || "the default"} profile.`;
+      }
     }
   }
   const engines = engineIndex(inputs.rows.filter((row) => row.source === "real-engine-suite"));
@@ -345,14 +379,19 @@ export async function buildReport(options) {
       }
       continue;
     }
-    const selected = operationSelected(suite, operation);
+    const inInvocation = operationInInvocation(operation, invocationProfile, options.profilePlaywrightPath);
+    const selected = operationSelected(suite, operation) && inInvocation;
     put({
       id: operation.id,
       title: operation.title,
       status: NOT_RUN,
       reason: selected
         ? "selected by this suite but no Playwright result or explicit disposition was recorded"
-        : `not selected by suite ${suite}`,
+        : operationSelected(suite, operation)
+          ? (operationProfile(operation)
+            ? `needs the ${operationProfile(operation)} profile invocation, which supplied no report to this aggregation`
+            : `not part of the ${invocationProfile} profile invocation`)
+          : `not selected by suite ${suite}`,
       qualification: NOT_RUN,
       supports_workflow: false,
       r_criteria: operation.r_criteria || [],
@@ -441,12 +480,14 @@ export async function buildReport(options) {
   const gate = requiredGate.map((id) => byId.get(id) || { id, status: FAIL, reason: "gate case missing" });
   const gateFailed = gate.filter((row) => row.status !== PASS);
   const discovered = walked.discovered + selfInput.rows.length;
-  const zeroDiscovery = suite !== "self-test" && options.playwrightPath && walked.discovered === 0;
+  const zeroDiscovery = suite !== "self-test" && ((options.playwrightPath && walkedMain.discovered === 0)
+    || (walkedProfile && walkedProfile.discovered === 0));
   const flaky = walked.attempts.filter((item) => item.flaky);
 
   const selectedIds = suite === "self-test" ? requiredGate : (catalog.operations || [])
-    .filter((op) => (op.disposition === "execute" && operationSelected(suite, op))
-      || (op.disposition === "engine" && suite === "full"))
+    .filter((op) => (op.disposition === "execute" && operationSelected(suite, op)
+        && operationInInvocation(op, invocationProfile, options.profilePlaywrightPath))
+      || (op.disposition === "engine" && suite === "full" && !invocationProfile))
     .map((op) => op.id);
   const inputErrors = [...declarationErrors, ...audit.errors, ...walked.validation_errors,
     ...selfInput.errors, ...engineInput.errors, ...inputs.errors];
@@ -457,7 +498,9 @@ export async function buildReport(options) {
   });
   // Preserve report.v1 consumers and CLI/CI exit semantics: full still requires
   // every obligation; smoke and soak gate their selected executors plus controls.
-  const suiteResult = suite === "full" ? accounting.overall : accounting.selected_suite_result;
+  // A profile invocation runs only its own cases, so it gates those; the
+  // whole-plan result belongs to the aggregation that joins both reports.
+  const suiteResult = suite === "full" && !invocationProfile ? accounting.overall : accounting.selected_suite_result;
   const fullQualification = suite !== "full" ? NOT_RUN : suiteResult === PASS ? PASS : FAIL;
   const inspectedSha = catalog.inspected_sha || "";
   const candidate = options.candidate || "";
@@ -476,6 +519,8 @@ export async function buildReport(options) {
     suite_result: suiteResult,
     full_qualification: fullQualification,
     ...accounting,
+    invocation_profile: invocationProfile,
+    profile_evidence: Boolean(options.profilePlaywrightPath),
     qualification_plan: {
       schema: plan.schema,
       sha256: createHash("sha256").update(planText).digest("hex"),
@@ -595,7 +640,7 @@ export function detectorSelfTest(fixture) {
 }
 
 function usage() {
-  console.error("usage: node aggregate.mjs --catalog --matrix --rules --out --markdown --suite [--playwright] [--engine] [--self-test] [--audit-dir] [--candidate] [--seed] [--run-id]");
+  console.error("usage: node aggregate.mjs --catalog --matrix --rules --out --markdown --suite [--playwright] [--profile <name> | --profile-playwright <report>] [--engine] [--self-test] [--audit-dir] [--candidate] [--seed] [--run-id]");
   process.exit(2);
 }
 
@@ -611,6 +656,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     matrixPath: get("--matrix"),
     rulesPath: get("--rules"),
     playwrightPath: get("--playwright") || "",
+    profile: get("--profile") || "",
+    profilePlaywrightPath: get("--profile-playwright") || "",
     enginePath: get("--engine") || "",
     selfTestPath: get("--self-test") || "",
     auditDir: get("--audit-dir") || "",

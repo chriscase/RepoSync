@@ -349,12 +349,105 @@ jobs:
         if: always() && steps.lab.outcome == 'failure'
         run: exit 1
 
+  # The four archive cases (LAB_PAIR_DELETE_*) need a daemon whose global
+  # scheduler timer is one hour, so that only the webhook they send starts a
+  # cycle. That setting applies to the whole stack and the default cases
+  # cannot run on it, so these cases get a stack of their own. The launcher
+  # runs only the rows marked with this profile, and the default job leaves
+  # them out, so the joined report counts each case once.
+  browser-archive199:
+    name: Browser and stack (manual-poll profile)
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.suite == 'full'
+    needs: build-daemon
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      LAB_EVENT_NAME: ${{ github.event_name }}
+      LAB_SUITE_INPUT: ${{ github.event.inputs.suite }}
+      LAB_SEED_INPUT: ${{ github.event.inputs.seed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Record runner resources
+        run: |
+          echo "documented public runner: 4 vCPU, 16 GB RAM, 14 GB SSD"
+          nproc
+          head -n 8 /proc/meminfo
+          df -h
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: acceptance-lab-daemon-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/daemon-image
+
+      - name: Load daemon image
+        run: docker load --input "${{ runner.temp }}/daemon-image/reposync-image.tar.gz"
+
+      - name: Install lab package
+        run: npm --prefix tests/acceptance-lab ci --ignore-scripts --cache "${{ runner.temp }}/npm-cache"
+
+      - name: Install Chromium
+        run: npm --prefix tests/acceptance-lab exec -- playwright install --with-deps chromium
+
+      - name: Run acceptance lab
+        id: lab
+        continue-on-error: true
+        env:
+          ACCEPTANCE_LAB_SKIP_REPOSYNC_BUILD: "1"
+          ACCEPTANCE_LAB_SKIP_ENGINE: "1"
+          ACCEPTANCE_LAB_ARCHIVE199_MANUAL_POLL: "1"
+          ACCEPTANCE_LAB_ARTIFACT_ROOT: ${{ runner.temp }}/acceptance-lab
+          LAB_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          LAB_GITHUB_SHA: ${{ github.sha }}
+          LAB_GITHUB_EVENT: ${{ github.event_name }}
+        run: |
+          sha="$(git rev-parse HEAD)"
+          resolved="${RUNNER_TEMP}/acceptance-lab-selection.env"
+          node tests/acceptance-lab/src/ci-gate.mjs resolve --out "$resolved"
+          # resolve writes only an allowlisted suite and an integer seed.
+          . "$resolved"
+          scripts/acceptance-lab.sh test --suite "$SUITE" --candidate "$sha" --seed "$SEED"
+
+      - name: Record missing runtime artifacts
+        if: always()
+        run: node tests/acceptance-lab/src/ci-gate.mjs note-publish --root "${RUNNER_TEMP}/acceptance-lab"
+
+      - name: Upload scrubbed publish directory
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: acceptance-lab-profile-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/acceptance-lab/*/publish
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Fail when required runtime artifacts are missing
+        if: always()
+        run: node tests/acceptance-lab/src/ci-gate.mjs require-publish --root "${RUNNER_TEMP}/acceptance-lab"
+
+      - name: Clean this run
+        if: always()
+        env:
+          ACCEPTANCE_LAB_ARTIFACT_ROOT: ${{ runner.temp }}/acceptance-lab
+        run: |
+          id_file="${RUNNER_TEMP}/acceptance-lab-run-id"
+          if [ -f "$id_file" ]; then
+            scripts/acceptance-lab.sh clean --run-id "$(cat "$id_file")"
+          fi
+
+      - name: Preserve lab exit
+        if: always() && steps.lab.outcome == 'failure'
+        run: exit 1
+
   report:
     name: Candidate report
     if: always()
     needs:
       - build-daemon
       - browser
+      - browser-archive199
       - engine
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -373,6 +466,15 @@ jobs:
           name: acceptance-lab-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           path: evidence
 
+      # Evidence from the manual-poll profile job. A full run requires it; the
+      # gate binds it to the same candidate, suite and seed as the main run.
+      - uses: actions/download-artifact@v4
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.suite == 'full'
+        continue-on-error: true
+        with:
+          name: acceptance-lab-profile-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: profile-evidence
+
       - uses: actions/download-artifact@v4
         if: github.event_name == 'workflow_dispatch' && (github.event.inputs.suite == 'full' || github.event.inputs.suite == 'soak')
         continue-on-error: true
@@ -384,7 +486,7 @@ jobs:
         id: report
         run: |
           sha="$(git rev-parse HEAD)"
-          node tests/acceptance-lab/src/ci-gate.mjs aggregate --evidence evidence --engine engine --report-dir "${RUNNER_TEMP}/acceptance-lab-report" --candidate "$sha"
+          node tests/acceptance-lab/src/ci-gate.mjs aggregate --evidence evidence --profile-evidence profile-evidence --engine engine --report-dir "${RUNNER_TEMP}/acceptance-lab-report" --candidate "$sha"
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -416,4 +518,4 @@ jobs:
 
       - name: Fail on infrastructure gaps or a suite that did not pass
         if: always()
-        run: node tests/acceptance-lab/src/ci-gate.mjs enforce --evidence evidence --engine engine --report-dir "${RUNNER_TEMP}/acceptance-lab-report"
+        run: node tests/acceptance-lab/src/ci-gate.mjs enforce --evidence evidence --profile-evidence profile-evidence --engine engine --report-dir "${RUNNER_TEMP}/acceptance-lab-report"
