@@ -78,7 +78,7 @@ fn report(site: &VerifiedSite) -> usize {
                     ),
                 }
                 println!(
-                    "  {} retained records; SVN r{} equals Git commit {}; {} later SVN revisions wait for resumed sync",
+                    "  retained records: {}; SVN r{} equals Git commit {}; later SVN revisions waiting for resumed sync: {}",
                     proof.record_count,
                     proof.frontier_svn_rev,
                     proof.git_tip,

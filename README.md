@@ -241,7 +241,7 @@ For a pair with retained history, keep it paused. If the known-good installation
 
 Use `recover-svn-lineage` to rehearse an upgrade for a pair that brings changes from company SVN into the team’s Git repository. Qualification covers both historical Team binaries against disposable repositories and a private-CA HTTPS fixture using Apache Subversion and Git smart HTTP with separate credentials. A company’s actual tenant, permissions, credential stores, branch history and cutover duration still need on-site rehearsal.
 
-For a **planned cutover**, begin while you can identify the working old installation, its company SVN repository and the team’s Git repository. This live pair is the starting point for continuity going forward. You can use it without a historical SVN backup. Arrange a maintenance window. Pause the pair, stop the supervised RepoSync service and hold other CLI jobs or automation that can still write on behalf of this installation. Confirm the service and its children have exited and in-flight work has finished. Keep company SVN and team Git reachable. Ordinary new SVN revisions above the retained revision can wait for resumed sync. The named team Git ref must still point to the reviewed commit during this workflow. A changed Git ref, replaced SVN branch or changed historical evidence requires investigation. This workflow covers direct, unfiltered SVN-to-Git imports with a linear Git history. It holds copied branch origins, incomplete mappings with unproved changes, and other unsupported histories for separate review.
+For a **planned cutover**, begin while you can identify the working old installation, its company SVN repository and the team’s Git repository. This live pair is the starting point for continuity going forward. You can use it without a historical SVN backup. Arrange a maintenance window. Pause the pair, stop the supervised RepoSync service and hold other CLI jobs or automation that can still write on behalf of this installation. Confirm the service and its children have exited and in-flight work has finished. Keep company SVN and team Git reachable. Ordinary new SVN revisions above the retained revision can wait for resumed sync. The named team Git ref must still point to the reviewed commit during this workflow. A changed Git ref, replaced SVN branch or changed historical evidence requires investigation. This workflow covers direct, unfiltered SVN-to-Git imports with a linear Git history. It holds copied branch origins, incomplete mappings with unproved changes, and other unsupported histories for separate review. For several pairs, or branches created by `svn copy`, use the site workflow below.
 
 Keep a checkpointed copy of the old database before applying changes. Set `DATABASE` to the stopped installation’s `reposync.db`, `PAIR` to its registration UUID from `upgrade-preflight`, and `GIT_MIRROR` to a complete local **bare Git mirror** containing the configured branch and its full history. To prepare one, set `TEAM_GIT_URL` to the registered team repository and run `git clone --mirror --no-local "$TEAM_GIT_URL" "$GIT_MIRROR"` into a new directory. The bridge’s normal working checkout, a shallow clone, and mirrors that borrow objects from another directory do not qualify. These paths depend on the installation. The tool reads the registered company SVN location and branch from that database. Rehearse on an independently consistent database copy first. Measure preview and apply against repositories that represent the full imported history. Verification checks every relevant SVN branch revision through the original import boundary. It compares the complete versioned tree with each mapped Git tree. An empty initial trunk or later SVN revision without a Git commit is accepted only when its unchanged Git projection is independently verified. Preview reads them once. Apply repeats that work before and during the database transaction and keeps the local writer lock through the final pass. With a historical restore, each pass also reads the restored SVN tree. Use those measured times to plan the pause. Large imports can take substantially longer than the examples. The SVN client gives each native command up to five minutes, so a single large checkout or history request can also cause the preview to stop.
 
@@ -282,6 +282,46 @@ reposync recover-svn-lineage apply \
 ```
 
 Planned apply performs the first migration of the old database and records the selected pair’s verified SVN identity in the same transaction. The single-pair workflow requires any other registrations to have no retained or ambiguous history requiring their own capture. If another pair needs continuity proof, the upgrade must preserve the original database until those pairs can be handled together. In restored-backup mode, apply records verified continuity on an already-migrated database. A changed digest or incomplete evidence requires a new review. The pair stays paused after apply. Review the result and check the expected SVN revision and team Git commit before using the normal pair controls to re-enable sync. Keep the database backup and reviewed evidence for the cutover record.
+
+### Upgrade a whole legacy site together
+
+Use the site commands when the stopped installation has more than one pair with retained history, or branch pairs whose SVN path was created by `svn copy`. The single-pair workflow above refuses both. The site workflow verifies every registered pair in one run, against one SVN repository UUID at one pinned HEAD revision, and enrolls all of them in one transaction or none.
+
+It applies to an original, unmigrated `legacy/team-install` or `legacy/team-install-hotfix` database whose pairs all use one SVN repository root and one Git repository. It has no restored-backup mode. Every pair must be direct, unfiltered and paused.
+
+1. Let the old bridge finish its work, pause every pair and stop the service as for a planned cutover. Team Git branches must stay where the old bridge left them until apply has finished: a new team commit invalidates the review. New company SVN revisions are allowed. They wait for the resumed sync.
+2. Keep a checkpointed copy of the old database. Prepare one complete bare mirror of the team repository with `git clone --mirror --no-local "$TEAM_GIT_URL" "$GIT_MIRROR"`. It must contain every registered branch.
+3. Run `reposync upgrade-preflight --database "$DATABASE"` on a consistent copy and note the registrations.
+4. Preview. It is read-only.
+
+```bash
+reposync recover-svn-lineage site-preview \
+  --database "$DATABASE" --git-mirror "$GIT_MIRROR"
+```
+
+The preview prints one block for each pair and, when every pair is verified, one review token in the form `r<revision>.<sha256>`. The revision is the pinned SVN HEAD. For a verified pair it prints the revision that created the SVN branch, the copy source and revision and the parent pair for a copied branch, the Git commit where the branch forks from its parent, the number of retained records and the SVN revision whose complete tree equals the Git branch tip. A pair that cannot be verified is printed as `REFUSED (<name>)` with one sentence. One refused pair fails the whole preview, no token is printed and nothing is written. [Troubleshooting](docs/troubleshooting.md#recover-svn-lineage-site-preview-refuses-a-pair) lists each name. A registration that never published is reported as having no retained history and is left as it is.
+
+5. Review the report against the installation you intend to replace, then apply with the whole token.
+
+```bash
+reposync recover-svn-lineage site-apply \
+  --database "$DATABASE" --git-mirror "$GIT_MIRROR" \
+  --reviewed-digest "$REVIEWED_DIGEST" --confirm-stopped-writers --attest-known-good-install
+```
+
+Apply repeats the complete verification inside the transaction that migrates the old database. It then records, for each verified pair, its SVN identity (repository UUID, branch path, creation revision, copy source and revision) and one `historical_site_lineage_enrolled` audit entry holding the reviewed evidence. A pair that only ever published from SVN to Git also gets the handled Git baseline record the current engine needs for it. If any pair no longer matches the review, the database is left byte for byte as it was. Every pair stays paused. Start the new service, check each pair's expected SVN revision and Git commit, and re-enable the pairs with the normal controls. The workflow runs once: a second run reports `not_original_install`.
+
+Append `--review-key-file "$REVIEW_KEY"` to both commands when the old bridge uses registered HTTPS credentials and has no credential review key, as in the single-pair workflow. A branch pair uses its own stored credential, then its parent pairs', then the installation's.
+
+What the site run proves for each pair:
+
+- The SVN branch path is one incarnation that was never replaced. It was created by a plain add, or by an unmodified copy of another registered pair's path at a revision inside that pair's own verified history.
+- Every retained sync record names a revision of that branch and a commit in the registered Git branch. The old bridge's own SVN commits name their Git commits and its own Git commits name their SVN revisions.
+- Up to a frontier revision nothing is unaccounted for, and the complete SVN tree at that revision equals the Git branch tip.
+- For a copied branch, the Git branch forks from the parent pair's Git branch at a commit whose files equal the SVN branch at its creation.
+- A retained full import is still checked revision by revision, as in the single-pair workflow. Its time grows with the imported history, and each SVN command still has five minutes.
+
+The tree comparison is the single-pair one. It refuses an SVN branch, or a directory above it, that carries `svn:mergeinfo`, `svn:ignore`, `svn:eol-style`, `svn:keywords`, `svn:externals` or other properties it cannot compare with Git, and SVN-only empty directories. Rehearse on a copy of the real site to find such pairs before the maintenance window. For a pair that cannot be verified, the fallback is to remove that registration from the old installation, upgrade the rest, and pair the branch again from a fresh import.
 
 ### Personal Mode Commands
 

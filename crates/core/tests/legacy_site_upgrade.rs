@@ -182,6 +182,13 @@ async fn six_pair_site_is_verified_upgraded_together_and_every_pair_syncs_both_w
         assert_eq!(proof(name).pending_svn_revisions, 0, "{name}");
     }
 
+    // Company work may also arrive between review and apply.
+    site.svn_commit(
+        "release-2",
+        "between.txt",
+        "company between review and apply\n",
+    );
+
     // A wrong token changes nothing.
     let error = apply(&site, verified.reviewed_svn_floor(), &"0".repeat(64))
         .await
@@ -231,7 +238,7 @@ async fn six_pair_site_is_verified_upgraded_together_and_every_pair_syncs_both_w
         let name = pair.git_branch.as_str();
         let engine = engine(&site, &pair.id);
         // The first cycle publishes only what waited: nothing is replayed.
-        let waiting = usize::from(name == "feature-x");
+        let waiting = usize::from(matches!(name, "feature-x" | "release-2"));
         assert_eq!(
             cycle_counts(engine.run_sync_cycle().await),
             (waiting, 0),
@@ -265,9 +272,8 @@ async fn six_pair_site_is_verified_upgraded_together_and_every_pair_syncs_both_w
         let [svn, git] = site.sides(name);
         assert_eq!(svn, git, "{name}");
         assert!(svn.contains_key("upgraded-svn.txt") && svn.contains_key("upgraded-git.txt"));
-        if waiting == 1 {
-            assert!(git.contains_key("after-stop.txt"));
-        }
+        assert_eq!(git.contains_key("after-stop.txt"), name == "feature-x");
+        assert_eq!(git.contains_key("between.txt"), name == "release-2");
         let status: String = db
             .conn()
             .query_row(
@@ -447,4 +453,40 @@ async fn divergent_content_unhandled_git_work_and_unpaused_pairs_are_refused_by_
         Some(SiteRefusal::ParentPairRefused)
     );
     assert_eq!(refusal(&site, &verified, "main"), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn branch_created_while_its_parent_had_unsynced_git_work_is_refused_at_the_copy_point() {
+    let mut site = Site::six_pairs();
+    // A team commit reaches trunk's Git branch, and before the old bridge
+    // carries it to SVN a branch pair is created: the SVN copy lacks the
+    // commit and the Git branch has it.
+    site.git_commit("main", "early.txt", "team early\n");
+    site.create_branch_pair("main", "late");
+    site.legacy_cycle("main");
+    // The company later adds the same file to the SVN branch by hand. The
+    // sides are equal now, and the old bridge recorded an unchanged revision.
+    site.svn_commit("late", "early.txt", "team early\n");
+    site.legacy_cycle("late");
+    site.pause_all();
+    site.refresh_mirror();
+    let [svn, git] = site.sides("late");
+    assert_eq!(svn, git);
+
+    let verified = preview(&site).await.unwrap();
+    assert_eq!(verified.review_sha256(), None);
+    assert_eq!(
+        refusal(&site, &verified, "late"),
+        Some(SiteRefusal::CopyPointDiffersFromGitFork)
+    );
+    for name in [
+        "main",
+        "release-1",
+        "release-2",
+        "hotfix-1",
+        "feature-x",
+        "feature-y",
+    ] {
+        assert_eq!(refusal(&site, &verified, name), None, "{name}");
+    }
 }

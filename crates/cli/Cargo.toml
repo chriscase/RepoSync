@@ -28,3 +28,6 @@ tempfile = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+rusqlite = { workspace = true }
+uuid = { workspace = true }
+reqwest = { workspace = true }

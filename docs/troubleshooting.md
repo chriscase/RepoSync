@@ -169,6 +169,57 @@ keyword lines changed to the stored form, and a Git edit to it is held as
 Snapshot import, pair refresh, late pair publish and Personal mode still refuse
 an SVN tree that holds a link, and still write keywords in expanded form.
 
+### `recover-svn-lineage site-preview` refuses a pair
+
+**Symptom**: the site preview or apply of a legacy Team upgrade prints `REFUSED (<name>)` for a pair, or stops with `Site verification refused (<name>)`.
+
+One refused pair refuses the whole site. Nothing is written, and the old database can still be started with the old binaries. The names are fixed. Raw SVN, Git and SQLite messages are kept out of the report because they can hold private locations.
+
+"Pair the branch again from a fresh import" means: remove that registration in the old installation, run the site workflow for the remaining pairs, and register the branch as a new pair in the upgraded installation.
+
+| Name | Meaning | What to do |
+| --- | --- | --- |
+| `not_original_install` | The database is not an original, unmigrated legacy/team-install catalog. | Run the site workflow on the stopped original database, before any newer binary has opened it. Restore the checkpointed copy if it was migrated by mistake. |
+| `database_not_quiet` | The database records an unfinished writer window, refresh or import journal. | Start the old service once so it finishes or clears its work, pause every pair and stop it again. |
+| `unattributed_history` | The database holds history, cursors or identity records that name no current registration. | Old single-repository rows or cursors of a deleted registration remain. They need a manual review of the old deployment before any upgrade. |
+| `no_registered_pairs` | The database has no registered pair. | Nothing to verify. |
+| `several_repositories` | The pairs do not all use one SVN repository root and one Git repository. | The site workflow covers one SVN repository and one Git repository. Handle other pairs separately. |
+| `git_mirror_unusable` | The supplied directory is not a complete, standalone bare Git mirror. | Create a new mirror with `git clone --mirror --no-local`. A working checkout, a shallow clone or a mirror that borrows objects does not qualify. |
+| `source_changed_during_review` | SVN, Git or the database differs from the reviewed evidence, or changed while it was read. | Run `site-preview` again and review the new report. Keep team Git branches frozen until apply has finished. |
+| `registration` | The registration's identifier, endpoints, branch names or credential context are not supported. | Check the pair in the old installation. Branch names may hold letters, digits, `-`, `_` and `.`, and endpoints must be `https` or local `file` URLs without credentials. |
+| `pair_filtered_or_indirect` | The pair is not a direct, unfiltered pair. | Pairs with path filters or another sync mode are outside this workflow. |
+| `pair_not_paused` | The pair is not paused. | Pause the pair in the old installation, let the service finish and stop it. |
+| `unfinished_work` | The pair has an unresolved conflict or an unfinished import. | Resolve or dismiss the conflict, or let the import finish, in the old installation. |
+| `unsupported_sync_record` | A retained sync record is not a complete applied SVN-to-Git or Git-to-SVN mapping. | The old database holds a record this workflow does not understand. Pair the branch again from a fresh import. |
+| `import_mapping_mismatch` | The retained full-import mappings and sync records disagree. | The full-import tables disagree. Pair the branch again from a fresh import. |
+| `cursor_contradiction` | Two stored copies of one cursor disagree. | The old installation stored two different values for one cursor. Start it once and let the pair sync, or pair the branch again. |
+| `cursor_missing` | The pair has retained history but no usable SVN revision and Git commit cursor. | The pair never completed a first sync or import. Complete it in the old installation or remove the registration. |
+| `svn_history_unreadable` | The registered SVN branch could not be read at the pinned revision of the one site repository. | Check that the registered SVN branch exists and is readable with the registered credential, and that every pair points at the same repository. |
+| `svn_branch_replaced` | The SVN branch path, or one of its parent directories, was replaced, copied over or restored from its own history. | The path is not the one the old bridge synced. Pair the branch again from a fresh import. |
+| `history_predates_branch` | A retained cursor or mapping is older than the current SVN branch path, which was deleted and recreated or recorded against other history. | The path was deleted and created again after the old bridge synced it. Pair the branch again from a fresh import. |
+| `mapping_outside_branch_history` | A retained mapping names a revision that did not change this SVN branch. | The old bridge recorded revisions of another path for this pair. Pair the branch again from a fresh import. |
+| `sync_record_mismatch` | The retained sync records contradict each other or the stored SVN cursor. | The retained records are inconsistent. Pair the branch again from a fresh import. |
+| `svn_history_mismatch` | A revision recorded as the bridge's own commit does not name the recorded Git commit. | SVN history or its log messages were changed after the old bridge wrote them. Investigate before any upgrade. |
+| `git_ref_unreadable` | The registered Git branch could not be read, or the mirror and the registered repository disagree about its tip. | Refresh the mirror and check the branch exists in the registered repository with the registered token. |
+| `git_history_mismatch` | The Git branch does not contain the recorded commits, or they do not name their recorded SVN revisions. | The Git branch was rewritten, replaced or is not the one the old bridge wrote. Investigate. Pair the branch again if the rewrite was intended. |
+| `unsynced_git_commits` | The Git branch has commits the old bridge had not handled, or its stored Git cursor is not in the branch. | Start the old service, let it carry the team commits to SVN, pause and stop it, refresh the mirror and preview again. |
+| `interleaved_pending_revision` | An SVN revision the old bridge had not handled precedes one of its own commits. | Start the old service and let it carry the waiting SVN revision, then pause and stop it and preview again. |
+| `git_cursor_unproven` | The stored Git cursors are in a shape the current engine would hold as ambiguous_checkpoint. | Start the old service and let the pair complete one sync in each direction, then pause, stop and preview again. |
+| `import_on_copied_branch` | A full import was recorded for a branch whose SVN path began as a copy. | Pair the branch again from a fresh import. |
+| `import_history_mismatch` | The retained full import does not replay: an imported revision's tree and its Git commit differ, or the imported Git history is not linear. | The original import cannot be reproduced from SVN and Git as they are now. Investigate, or pair again from a fresh import. |
+| `content_differs` | The files of the SVN branch at its verified frontier and of the Git branch tip differ. | Compare the two sides. Reconcile them through the old bridge, or pair the branch again from a fresh import. |
+| `svn_tree_unsupported` | The SVN branch, or a directory above it, carries properties or entries this verification cannot compare with Git, such as svn:mergeinfo, svn:ignore, svn:eol-style, svn:keywords or svn:externals. | Remove the property or empty directory in SVN if it is not needed, let the old bridge record that revision and preview again. Otherwise pair the branch again after the upgrade. |
+| `copy_modified_at_creation` | The revision that copied the SVN branch also changed files inside it. | The branch was created from an edited working copy. Pair the branch again from a fresh import. |
+| `copy_source_unregistered` | The SVN branch is a copy of a path that is not a registered pair. | Register the source path as a pair in the old installation first, or pair the branch again from a fresh import. |
+| `copy_source_differs_from_recorded_parent` | The SVN branch is a copy of a different pair's path than the parent the database recorded. | The branch pair was created under the wrong parent. Pair the branch again under the pair it was copied from. |
+| `parent_without_copy` | The database records a parent pair, but the SVN branch was not created as a copy. | The SVN branch was created by hand without `svn copy`. Pair the branch again from a fresh import. |
+| `copy_source_outside_parent_history` | The SVN branch was copied from a revision older than the parent pair's current SVN path. | The parent path was replaced after the copy. Pair both again from a fresh import. |
+| `git_branch_unrelated_to_parent` | The Git branch does not fork from the parent pair's Git branch. | The Git branch was not created from the parent pair's branch. Pair the branch again from a fresh import. |
+| `copy_point_differs_from_git_fork` | The files of the SVN branch at its creation and of the Git commit where its branch forks from the parent differ. | The branch pair was created while its parent had unsynced work, or the Git branch was created from another commit. Pair the branch again from a fresh import. |
+| `parent_pair_refused` | The pair this branch was copied from was not verified. | Fix the parent pair first. This pair is checked again once the parent verifies. |
+
+After a successful site apply no pair is expected to be held with `svn_identity_changed` or `ambiguous_checkpoint`. If one is, keep it paused, compare SVN and Git with its `historical_site_lineage_enrolled` audit entry, and report it.
+
 ### Webhook not received
 
 **Symptom**: Changes sync only on poll interval, not immediately

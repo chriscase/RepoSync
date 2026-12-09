@@ -54,6 +54,7 @@ macro_rules! site_refusals {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum SiteRefusal { $($variant,)* }
         impl SiteRefusal {
+            pub const ALL: &'static [Self] = &[$(Self::$variant,)*];
             pub fn name(self) -> &'static str {
                 match self { $(Self::$variant => $name,)* }
             }
@@ -892,4 +893,47 @@ pub(crate) async fn verify_site(
         reports,
         review,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_refusal_has_one_stable_name_and_an_operator_entry() {
+        let guide = include_str!("../../../docs/troubleshooting.md");
+        let mut names = BTreeSet::new();
+        for refusal in SiteRefusal::ALL {
+            let name = refusal.name();
+            assert!(names.insert(name), "{name}");
+            assert_eq!(SiteRefusal::from_name(name), Some(*refusal));
+            assert_eq!(refusal.to_string(), name);
+            assert!(
+                name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+                "{name}"
+            );
+            assert!(
+                guide.contains(&format!("| `{name}` | {} |", refusal.explain())),
+                "{name}"
+            );
+        }
+        assert_eq!(SiteRefusal::from_name("content differs"), None);
+    }
+
+    #[test]
+    fn a_bridge_commit_names_exactly_its_own_revision() {
+        for message in [
+            "work\n\n[reposync] synced from SVN r42",
+            "work\n\n[reposync] imported from SVN r42\nSVN-Author: a\nSVN-Date: d",
+        ] {
+            assert!(names_revision(message, 42));
+            assert!(!names_revision(message, 4));
+            assert!(!names_revision(message, 421));
+        }
+        assert!(!names_revision("merged from SVN r42 by hand", 42));
+        assert!(!names_revision(
+            "work\n\n[reposync] synced from Git 0123abcd",
+            42
+        ));
+    }
 }

@@ -9,6 +9,8 @@
 //! directions; an SVN revision the bridge committed is never added to
 //! `last_svn_rev`.
 
+#![allow(dead_code)] // Shared with the CLI's binary test, which uses part of it.
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
