@@ -11,8 +11,9 @@
 //!    plain add, or an unmodified copy of another registered pair's path at a
 //!    revision inside that pair's own verified incarnation.
 //! 2. Every retained record names a revision of that incarnation and a commit
-//!    in the registered Git branch, and the two live histories name each other
-//!    with the installed release's own markers.
+//!    in the registered Git branch. The bridge's own SVN commits name their
+//!    Git commits, and its own Git commits name their SVN revisions, with the
+//!    installed release's markers.
 //! 3. Nothing is unaccounted for up to a frontier revision, and the complete
 //!    SVN tree at that frontier equals the Git branch tip.
 //! 4. For a copy, the Git branch forks from the parent pair's branch at a
@@ -34,6 +35,7 @@ use serde_json::{json, Value};
 use crate::db::historical_transport::RegisteredTransport;
 use crate::db::legacy_site_enrollment::{LegacySitePair, LegacySitePins};
 use crate::db::lineage_checkpoints::CanonicalLineage;
+use crate::errors::SvnError;
 use crate::legacy_svn_recovery::{
     branch_log_at, branch_url, digest, history_digest, mapped_trees, observe_svn, oid, open_mirror,
     registered_ref, BranchLog,
@@ -123,7 +125,9 @@ site_refusals! {
     ImportHistoryMismatch => "import_history_mismatch",
         "The retained full import does not replay: an imported revision's tree and its Git commit differ, or the imported Git history is not linear.";
     ContentDiffers => "content_differs",
-        "The SVN branch at its verified frontier and the Git branch tip differ, or could not be compared completely.";
+        "The files of the SVN branch at its verified frontier and of the Git branch tip differ.";
+    SvnTreeUnsupported => "svn_tree_unsupported",
+        "The SVN branch, or a directory above it, carries properties or entries this verification cannot compare with Git, such as svn:mergeinfo, svn:ignore, svn:eol-style, svn:keywords or svn:externals.";
     CopyModifiedAtCreation => "copy_modified_at_creation",
         "The revision that copied the SVN branch also changed files inside it.";
     CopySourceUnregistered => "copy_source_unregistered",
@@ -137,7 +141,7 @@ site_refusals! {
     GitBranchUnrelatedToParent => "git_branch_unrelated_to_parent",
         "The Git branch does not fork from the parent pair's Git branch.";
     CopyPointDiffersFromGitFork => "copy_point_differs_from_git_fork",
-        "The SVN branch at its creation and the Git commit where its branch forks from the parent differ, or could not be compared completely.";
+        "The files of the SVN branch at its creation and of the Git commit where its branch forks from the parent differ.";
     ParentPairRefused => "parent_pair_refused",
         "The pair this branch was copied from was not verified.";
 }
@@ -393,6 +397,24 @@ async fn snapshot_equals(
         "nodes": checkout.node_count(), "properties_sha256": digest(&properties)?}))
 }
 
+/// Name why a snapshot comparison failed without passing on its text.
+fn snapshot_refusal(error: anyhow::Error, differs: SiteRefusal) -> SiteRefusal {
+    match error.downcast_ref::<SvnError>() {
+        Some(SvnError::LineageRefused { detail, .. })
+            if matches!(
+                detail.as_str(),
+                "SVN and Git tree paths differ"
+                    | "SVN content differs from pinned Git tree"
+                    | "SVN executable property differs from Git mode"
+            ) =>
+        {
+            differs
+        }
+        Some(SvnError::LineageRefused { .. }) => SiteRefusal::SvnTreeUnsupported,
+        _ => SiteRefusal::SvnHistoryUnreadable,
+    }
+}
+
 fn first_parent_chain(repo: &Repository, tip: Oid) -> Result<Vec<Oid>> {
     let mut chain = Vec::new();
     let mut next = Some(tip);
@@ -443,6 +465,7 @@ async fn prove(
     let mut revisions = BTreeSet::new();
     let mut emitted = HashSet::new();
     let mut commits = Vec::with_capacity(pair.records.len());
+    let mut unchanged = 0;
     for record in &pair.records {
         ensure!(
             revisions.insert(record.svn_rev),
@@ -460,6 +483,7 @@ async fn prove(
             within(tip, id).unwrap_or(false),
             SiteRefusal::GitHistoryMismatch
         );
+        let mut named = record.outbound;
         if record.outbound {
             // The bridge's own SVN commit names the Git commit it carried.
             let named = format!("{MARKER} synced from Git {}", &record.git_sha[..8]);
@@ -473,16 +497,20 @@ async fn prove(
                 record.svn_rev <= pins.last_svn_rev,
                 SiteRefusal::SyncRecordMismatch
             );
-            ensure!(
-                names_revision(
-                    &String::from_utf8_lossy(commit.message_bytes()),
-                    record.svn_rev
-                ),
-                SiteRefusal::GitHistoryMismatch
-            );
-            emitted.insert(id);
+            // The installed release also recorded a revision that changed
+            // nothing in Git, at the Git head of that moment. Such a commit
+            // names no revision and is never counted as the bridge's own.
+            if names_revision(
+                &String::from_utf8_lossy(commit.message_bytes()),
+                record.svn_rev,
+            ) {
+                emitted.insert(id);
+                named = true;
+            } else {
+                unchanged += 1;
+            }
         }
-        commits.push(id);
+        commits.push((id, named));
     }
 
     // The frontier: the last branch revision the old bridge had handled.
@@ -574,7 +602,7 @@ async fn prove(
     let tip_tree = repo.find_commit(tip)?.tree_id();
     let frontier_snapshot = snapshot_equals(seen, frontier, mirror, tip_tree)
         .await
-        .context(SiteRefusal::ContentDiffers)?;
+        .map_err(|e| snapshot_refusal(e, SiteRefusal::ContentDiffers))?;
 
     // Copy origin: source, revision, relation to the parent pair, Git fork.
     let mut lineage_parent = None;
@@ -620,16 +648,17 @@ async fn prove(
                 .context(SiteRefusal::GitBranchUnrelatedToParent)?;
             // Work recorded for this pair lies above the fork. A record at
             // or below it would belong to the parent's history.
-            for id in &commits {
+            for (id, named) in &commits {
+                // A revision recorded as changing nothing may sit on the fork itself.
                 ensure!(
-                    !within(base, *id).unwrap_or(true),
+                    (!named && *id == base) || !within(base, *id).unwrap_or(true),
                     SiteRefusal::GitHistoryMismatch
                 );
             }
             copy_snapshot =
                 snapshot_equals(seen, created, mirror, repo.find_commit(base)?.tree_id())
                     .await
-                    .context(SiteRefusal::CopyPointDiffersFromGitFork)?;
+                    .map_err(|e| snapshot_refusal(e, SiteRefusal::CopyPointDiffersFromGitFork))?;
             lineage_parent = Some(parent.pins.repo_id.clone());
             fork = Some(base.to_string());
         }
@@ -662,6 +691,7 @@ async fn prove(
         "last_git_sha": pins.last_git_sha,
         "handled_git_baseline": handled_git_baseline,
         "record_count": pair.records.len(),
+        "unchanged_record_count": unchanged,
         "frontier": frontier_snapshot,
         "branch_log_sha256": log_digest,
         "import": import,

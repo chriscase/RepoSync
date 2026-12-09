@@ -410,10 +410,25 @@ async fn divergent_content_unhandled_git_work_and_unpaused_pairs_are_refused_by_
             [&site.pair("feature-x").id],
         )
         .unwrap();
+    // A property the comparison with Git does not model.
+    let wc = &site.pair("release-2").wc;
+    run("svn", Some(wc), &["update", "-q"]);
+    run(
+        "svn",
+        Some(wc),
+        &["propset", "-q", "svn:ignore", "*.o", "."],
+    );
+    run("svn", Some(wc), &["commit", "-q", "-m", "ignore objects"]);
+    // The old bridge recorded it as a revision that changed nothing in Git.
+    site.legacy_cycle("release-2");
     site.refresh_mirror();
 
     let verified = preview(&site).await.unwrap();
     assert_eq!(verified.review_sha256(), None);
+    assert_eq!(
+        refusal(&site, &verified, "release-2"),
+        Some(SiteRefusal::SvnTreeUnsupported)
+    );
     assert_eq!(
         refusal(&site, &verified, "release-1"),
         Some(SiteRefusal::UnsyncedGitCommits)
@@ -431,7 +446,5 @@ async fn divergent_content_unhandled_git_work_and_unpaused_pairs_are_refused_by_
         refusal(&site, &verified, "hotfix-1"),
         Some(SiteRefusal::ParentPairRefused)
     );
-    for name in ["main", "release-2"] {
-        assert_eq!(refusal(&site, &verified, name), None, "{name}");
-    }
+    assert_eq!(refusal(&site, &verified, "main"), None);
 }

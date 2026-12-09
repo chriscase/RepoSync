@@ -479,6 +479,24 @@ impl Site {
         self.youngest()
     }
 
+    /// Two company revisions that change nothing in Git: an empty directory
+    /// is added, then removed. The installed engine records both.
+    pub fn svn_empty_directory_round_trip(&self, pair: &str) {
+        let url = format!("{}/scratch", self.branch_url(&self.pair(pair).svn_branch));
+        run(
+            "svn",
+            None,
+            &["mkdir", "-q", "-m", "scratch directory", &url],
+        );
+        self.legacy_cycle(pair);
+        run(
+            "svn",
+            None,
+            &["rm", "-q", "-m", "drop scratch directory", &url],
+        );
+        self.legacy_cycle(pair);
+    }
+
     /// A team developer commits one file to the pair's Git branch and pushes.
     pub fn git_commit(&self, pair: &str, file: &str, body: &str) -> String {
         let pair = self.pair(pair);
@@ -568,7 +586,19 @@ impl Site {
                 ],
             );
             for line in changed.lines() {
-                let path = line[1..].trim().strip_prefix(&format!("{url}/")).unwrap();
+                // A property change on the branch itself names no file.
+                let Some(path) = line[1..].trim().strip_prefix(&format!("{url}/")) else {
+                    continue;
+                };
+                let target = pair.bridge.join(path);
+                if line.starts_with('D') {
+                    if target.is_dir() {
+                        std::fs::remove_dir_all(target).unwrap();
+                    } else if target.exists() {
+                        std::fs::remove_file(target).unwrap();
+                    }
+                    continue;
+                }
                 run(
                     "svn",
                     None,
@@ -577,9 +607,28 @@ impl Site {
                         "-q",
                         "--force",
                         &format!("{url}/{path}@{rev}"),
-                        pair.bridge.join(path).to_str().unwrap(),
+                        target.to_str().unwrap(),
                     ],
                 );
+            }
+            run("git", Some(&pair.bridge), &["add", "-A"]);
+            if run("git", Some(&pair.bridge), &["status", "--porcelain"]).is_empty() {
+                // The installed engine recorded a revision that changed nothing
+                // in Git as applied at the unchanged Git head.
+                let head = run("git", Some(&pair.bridge), &["rev-parse", "HEAD"]);
+                self.record(&conn, &pair.id, rev, &head, "svn_to_git");
+                self.set_kv(
+                    &conn,
+                    &format!("last_svn_rev_{}", pair.id),
+                    &rev.to_string(),
+                );
+                conn.execute(
+                    "UPDATE repositories SET last_svn_rev=?2,last_git_sha=?3,last_sync_at=datetime('now'),
+                        total_syncs=total_syncs+1 WHERE id=?1",
+                    params![pair.id, rev, head],
+                )
+                .unwrap();
+                continue;
             }
             run("git", Some(&pair.bridge), &["add", "-A"]);
             run(
@@ -776,6 +825,10 @@ impl Site {
             ("main", "feature-y", false, false),
         ] {
             site.create_branch_pair(parent, name);
+            if name == "hotfix-1" {
+                // Recorded at the unchanged Git head, which is still the fork.
+                site.svn_empty_directory_round_trip(name);
+            }
             if company {
                 site.svn_commit(name, &format!("{name}-svn.txt"), "company branch\n");
                 site.legacy_cycle(name);
@@ -791,6 +844,7 @@ impl Site {
         // release-2 last published from SVN to Git, release-1 from Git to SVN.
         site.svn_commit("release-2", "late.txt", "company late\n");
         site.legacy_cycle("release-2");
+        site.svn_empty_directory_round_trip("release-1");
         // Trunk had work on both sides in its last cycle. The old engine then
         // leaves its Git cursor on the team commit, below the branch tip.
         site.svn_commit("main", "e.txt", "company same cycle\n");
