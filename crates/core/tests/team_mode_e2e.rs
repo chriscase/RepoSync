@@ -306,18 +306,13 @@ mod svn_trunk_projection_196 {
         assert!(!tree.keys().any(|path| path.contains("outside.txt")));
         let checkpoint = pair.engine.db().get_repo_watermark(&pair.repo_id).unwrap();
         write(&root_wc, "trunk-other/outside.txt", "later outside\n");
-        let outside = commit_all(&root_wc, &pair.svn_repo_root);
+        commit_all(&root_wc, &pair.svn_repo_root);
         let (result, events) = cycle(&pair).await;
         let stats = result.unwrap();
         assert_eq!((stats.svn_to_git_count, stats.git_to_svn_count), (0, 0));
-        // Git is not written. The SVN position moves past the outside revision.
         assert_eq!(
             pair.engine.db().get_repo_watermark(&pair.repo_id).unwrap(),
-            (outside, checkpoint.1.clone())
-        );
-        assert_eq!(
-            git_output(&pair.bare, &["rev-parse", "refs/heads/main"]),
-            checkpoint.1
+            checkpoint
         );
         assert_no_path_warnings(&events);
     }

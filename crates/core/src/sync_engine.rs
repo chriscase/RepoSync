@@ -968,15 +968,18 @@ impl SyncEngine {
         Ok(())
     }
 
-    /// Pass the revisions `first..=last`, which the SVN log does not list for the
-    /// pair's path. The path's content is compared across the whole run first: a
-    /// difference means the log was incomplete, and nothing is recorded.
-    async fn pass_outside_path_revisions(
-        &self,
-        svn: &SvnClient,
-        first: i64,
-        last: i64,
-    ) -> Result<(), SyncError> {
+    /// Record the run of revisions `first..=last`, which the SVN log does not list
+    /// for the pair's path, with one `svn_to_git_no_target` audit row at `last`.
+    /// The path's content is compared across the whole run first: a difference
+    /// means the log was incomplete, and the pair stops instead of recording it.
+    /// Neither Git nor the pair's checkpoints are written.
+    async fn record_outside_path_run(&self, run: &OutsidePathRun) -> Result<(), SyncError> {
+        let OutsidePathRun { first, last } = *run;
+        let svn = self
+            .svn_client
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
         let changes = svn
             .revision_changes(first - 1, last)
             .await
@@ -995,12 +998,25 @@ impl SyncEngine {
         } else {
             format!("r{first}..r{last}")
         };
-        info!(first, last, "passing SVN revisions outside the pair's path");
-        self.record_svn_no_target(
-            last,
-            "",
-            &format!("No change under the pair's SVN path in {span}"),
-        )
+        info!(
+            first,
+            last, "SVN revisions outside the pair's path leave nothing to write to Git"
+        );
+        self.db
+            .insert_audit_log_with_repo(AuditLogInput {
+                action: "svn_to_git_no_target",
+                direction: Some("svn_to_git"),
+                svn_rev: Some(last),
+                git_sha: None,
+                author: None,
+                details: Some(&format!(
+                    "No change under the pair's SVN path in {span}; Git and the pair's checkpoints are unchanged"
+                )),
+                success: true,
+                repo_id: self.effective_repo_id(),
+            })
+            .map_err(SyncError::DatabaseError)?;
+        Ok(())
     }
 
     /// Stop at a revision that sets `svn:externals` on a directory in the pair's
@@ -2979,7 +2995,7 @@ impl SyncEngine {
         let admission = tokio::task::block_in_place(|| self.inspect_team_history())?;
 
         // 1. Fetch changes from both sides.
-        let svn_changes = self.fetch_svn_changes().await?;
+        let (svn_changes, outside_runs) = self.fetch_svn_changes().await?;
         let git_fetch = self.fetch_git_changes(&admission, &svn_changes).await?;
 
         stats.git_replay_has_more = git_fetch.has_more;
@@ -3158,8 +3174,13 @@ impl SyncEngine {
             None
         };
         let _ = self.persist_sync_state("applying");
-        self.sync_svn_to_git(&svn_changes, &mut stats.svn_to_git_count, writer_window)
-            .await?;
+        self.sync_svn_to_git(
+            &svn_changes,
+            &outside_runs,
+            &mut stats.svn_to_git_count,
+            writer_window,
+        )
+        .await?;
 
         // Keep the durable mapped baseline distinct from the inbound cursor.
         // Convergence below additionally requires the captured old state and
@@ -3291,10 +3312,7 @@ impl SyncEngine {
         }
 
         // Collect commit details for notifications (max 10 commits)
-        for change in svn_changes
-            .iter()
-            .filter(|change| change.outside_path_from.is_none())
-        {
+        for change in &svn_changes {
             let first_line = change.message.lines().next().unwrap_or("").to_string();
             if !first_line.is_empty() && stats.recent_messages.len() < 5 {
                 stats.recent_messages.push(first_line);
@@ -3357,6 +3375,7 @@ impl SyncEngine {
     async fn sync_svn_to_git(
         &self,
         svn_changes: &[SvnChangeSet],
+        outside_runs: &[OutsidePathRun],
         applied: &mut usize,
         writer_window: &crate::db::ordinary_writer_windows::OrdinaryWriterWindow<'_>,
     ) -> Result<(), SyncError> {
@@ -3384,7 +3403,18 @@ impl SyncEngine {
             None
         };
 
+        // Runs of revisions outside the pair's path are recorded in revision order
+        // with the content revisions, so a revision that stops the pair also stops
+        // the record. While one held push resumes, nothing else is consumed.
+        let mut outside_runs = outside_runs
+            .iter()
+            .filter(|_| resume_svn_rev.is_none())
+            .peekable();
+
         for change in svn_changes {
+            while let Some(run) = outside_runs.next_if(|run| run.last < change.revision) {
+                self.record_outside_path_run(run).await?;
+            }
             if let Some(allowed) = resume_svn_rev {
                 if change.revision != allowed {
                     debug!(
@@ -3394,16 +3424,6 @@ impl SyncEngine {
                     );
                     continue;
                 }
-            }
-            let svn = self
-                .svn_client
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
-            if let Some(first) = change.outside_path_from {
-                self.pass_outside_path_revisions(&svn, first, change.revision)
-                    .await?;
-                continue;
             }
             if self.should_skip_incoming_svn_revision(change.revision, &change.message)? {
                 continue;
@@ -3415,6 +3435,11 @@ impl SyncEngine {
                 .map_err(SyncError::IdentityError)?;
 
             // 1. Read which paths this revision changed.
+            let svn = self
+                .svn_client
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
             let revision_changes = svn
                 .revision_changes(change.revision - 1, change.revision)
                 .await
@@ -3907,6 +3932,9 @@ impl SyncEngine {
                 change.revision,
                 &git_sha[..8.min(git_sha.len())]
             );
+        }
+        for run in outside_runs {
+            self.record_outside_path_run(run).await?;
         }
 
         Ok(())
@@ -5621,7 +5649,9 @@ impl SyncEngine {
             .map_err(SyncError::DatabaseError)
     }
 
-    async fn fetch_svn_changes(&self) -> Result<Vec<SvnChangeSet>, SyncError> {
+    async fn fetch_svn_changes(
+        &self,
+    ) -> Result<(Vec<SvnChangeSet>, Vec<OutsidePathRun>), SyncError> {
         let last_rev = if let Some(rid) = self.effective_repo_id() {
             // Team mode: scoped import baseline is the only SVN checkpoint
             // authority. Global `last_svn_rev`, git-log auto-detect, and
@@ -5727,7 +5757,7 @@ impl SyncEngine {
 
         if head_rev <= last_rev {
             debug!("SVN is up to date");
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
 
         let entries = svn
@@ -5749,23 +5779,27 @@ impl SyncEngine {
 
         // The log lists only revisions that changed this path. Every other
         // revision up to the head (a tag, a commit to another branch or project)
-        // is passed as a run, so that the pair's SVN position moves past it and
-        // an audit row records it. Personal mode keeps its own bookkeeping.
-        let record_outside_runs = self.effective_repo_id().is_some();
-        let outside_run = |first: i64, last: i64| SvnChangeSet {
-            revision: last,
-            author: String::new(),
-            date: String::new(),
-            message: String::new(),
-            changed_files: Vec::new(),
-            diff_content: None,
-            outside_path_from: Some(first),
+        // belongs to a run that is recorded once in the audit log. The pair's SVN
+        // checkpoint stays on the last revision that changed its path: pair
+        // refresh and late pairing compare it with the path's own history.
+        let already_passed = match self.effective_repo_id() {
+            Some(rid) => Some(self.outside_path_revisions_passed(rid)?.max(last_rev)),
+            None => None, // Personal mode keeps its own bookkeeping.
+        };
+        let mut outside_runs: Vec<OutsidePathRun> = Vec::new();
+        let mut note_outside = |first: i64, last: i64| {
+            if let Some(passed) = already_passed {
+                let first = first.max(passed + 1);
+                if first <= last {
+                    outside_runs.push(OutsidePathRun { first, last });
+                }
+            }
         };
         let mut next_expected = last_rev + 1;
         let mut change_sets: Vec<SvnChangeSet> = Vec::new();
         for e in entries {
-            if record_outside_runs && e.revision > next_expected {
-                change_sets.push(outside_run(next_expected, e.revision - 1));
+            if e.revision > next_expected {
+                note_outside(next_expected, e.revision - 1);
             }
             next_expected = next_expected.max(e.revision + 1);
             if self.should_skip_incoming_svn_revision(e.revision, &e.message)? {
@@ -5804,15 +5838,33 @@ impl SyncEngine {
                     })
                     .collect(),
                 diff_content: None,
-                outside_path_from: None,
             });
         }
-        if record_outside_runs && next_expected <= head_rev {
-            change_sets.push(outside_run(next_expected, head_rev));
+        if next_expected <= head_rev {
+            note_outside(next_expected, head_rev);
         }
 
-        debug!(count = change_sets.len(), "fetched SVN change sets");
-        Ok(change_sets)
+        debug!(
+            count = change_sets.len(),
+            outside_runs = outside_runs.len(),
+            "fetched SVN change sets"
+        );
+        Ok((change_sets, outside_runs))
+    }
+
+    /// The newest SVN revision this pair has recorded as leaving nothing to write
+    /// to Git, read from its `svn_to_git_no_target` audit rows.
+    fn outside_path_revisions_passed(&self, repo_id: &str) -> Result<i64, SyncError> {
+        self.db
+            .conn()
+            .query_row(
+                "SELECT COALESCE(MAX(svn_rev), 0) FROM audit_log
+                 WHERE repo_id = ?1 AND action = 'svn_to_git_no_target' AND success = 1",
+                [repo_id],
+                |row| row.get(0),
+            )
+            .map_err(crate::errors::DatabaseError::from)
+            .map_err(SyncError::DatabaseError)
     }
 
     fn load_git_replay_continuation(&self) -> Result<Option<GitReplayContinuation>, SyncError> {
@@ -7220,11 +7272,14 @@ pub struct SvnChangeSet {
     pub message: String,
     pub changed_files: Vec<ChangedFile>,
     pub diff_content: Option<String>,
-    /// Set when this entry stands for a run of revisions that changed nothing
-    /// under the pair's SVN path (a tag, a commit to another branch): the first
-    /// revision of the run. `revision` is the last, and there is no author,
-    /// message or file.
-    pub outside_path_from: Option<i64>,
+}
+
+/// A run of consecutive SVN revisions that changed nothing under the pair's SVN
+/// path: a tag, a commit to another branch or project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutsidePathRun {
+    pub first: i64,
+    pub last: i64,
 }
 
 /// A set of changes from a single Git commit.

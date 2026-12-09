@@ -8,9 +8,12 @@
 //! whole tree on both sides after the operation, and then makes one more ordinary
 //! change on each side to show that the pair keeps syncing.
 //!
-//! A revision that changes nothing under the pair's SVN path (a tag, a commit to
-//! another branch, a merge record alone) writes nothing to Git: the pair's SVN
-//! position moves past it and one `svn_to_git_no_target` audit row records it.
+//! A revision that leaves nothing to write to Git is recorded by one
+//! `svn_to_git_no_target` audit row. For a revision outside the pair's SVN path (a
+//! tag, a commit to another branch) the row covers the whole run of such revisions,
+//! and the pair's SVN checkpoint stays on the last revision that changed its path.
+//! A merge record alone is a property change inside the path: the checkpoint moves
+//! to it.
 //!
 //! `svn:externals` is the one thing here that does not cross. The pair stops at the
 //! revision with the named hold `svn_externals` until SVN no longer declares one.
@@ -96,10 +99,20 @@ fn audit_rows(pair: &QualifiedPair, action: &str, revision: i64, success: bool) 
     rows.map(Result::unwrap).collect()
 }
 
-/// A cycle over revisions that change nothing in the pair's path: Git is not written,
-/// the SVN position reaches `revision`, and exactly one audit row records it.
-async fn sync_nothing_for_git(pair: &QualifiedPair, revision: i64, step: &str) {
+/// Where a revision that leaves nothing for Git lies.
+#[derive(Clone, Copy, PartialEq)]
+enum Nothing {
+    /// Outside the pair's SVN path: the checkpoint does not move.
+    OutsideThePath,
+    /// A property change inside the path: the checkpoint moves to the revision.
+    InsideThePath,
+}
+
+/// A cycle over revisions that leave nothing to write to Git: Git is not written, the
+/// checkpoint is where `kind` says, and exactly one audit row records `revision`.
+async fn sync_nothing_for_git(pair: &QualifiedPair, revision: i64, kind: Nothing, step: &str) {
     let tip = git_tip(pair);
+    let position = svn_position(pair);
     let stats = pair
         .engine
         .run_sync_cycle()
@@ -111,11 +124,11 @@ async fn sync_nothing_for_git(pair: &QualifiedPair, revision: i64, step: &str) {
         "{step}: unexpected cycle counts"
     );
     assert_eq!(git_tip(pair), tip, "{step}: Git was written");
-    assert_eq!(
-        svn_position(pair),
-        revision,
-        "{step}: the SVN position did not reach r{revision}"
-    );
+    let expected = match kind {
+        Nothing::OutsideThePath => position,
+        Nothing::InsideThePath => revision,
+    };
+    assert_eq!(svn_position(pair), expected, "{step}: SVN checkpoint");
     assert_eq!(
         audit_rows(pair, "svn_to_git_no_target", revision, true).len(),
         1,
@@ -123,6 +136,7 @@ async fn sync_nothing_for_git(pair: &QualifiedPair, revision: i64, step: &str) {
     );
     assert_sides_equal(pair, step);
     assert_quiet(pair, step).await;
+    assert_eq!(svn_position(pair), expected, "{step}: SVN checkpoint");
     assert_eq!(
         audit_rows(pair, "svn_to_git_no_target", revision, true).len(),
         1,
@@ -252,7 +266,13 @@ async fn svn_copies_from_outside_the_pair_path_arrive_as_new_files() {
     ]);
     let vendor_revision = svn_youngest(&pair.svn_repo_root);
     // The vendor drop itself is outside the pair's path.
-    sync_nothing_for_git(&pair, vendor_revision, "vendor drop outside the path").await;
+    sync_nothing_for_git(
+        &pair,
+        vendor_revision,
+        Nothing::OutsideThePath,
+        "vendor drop outside the path",
+    )
+    .await;
 
     // From a working copy: a file and a directory copied in from outside.
     svn(&pair, &["update", "--quiet"]);
@@ -458,7 +478,13 @@ async fn branched(pair: &QualifiedPair) -> PathBuf {
         &url(pair, "branches/feature"),
     ]);
     let branch_revision = svn_youngest(&pair.svn_repo_root);
-    sync_nothing_for_git(pair, branch_revision, "branch creation").await;
+    sync_nothing_for_git(
+        pair,
+        branch_revision,
+        Nothing::OutsideThePath,
+        "branch creation",
+    )
+    .await;
     checkout_of(pair, "branches/feature", "feature-wc")
 }
 
@@ -485,7 +511,7 @@ async fn an_svn_merge_from_a_branch_arrives_as_its_file_changes() {
     svn_cli(&feature, &["mv", "--quiet", "readme.txt", "README.md"]);
     let third = commit_in(&feature, "feature: delete and rename");
     // Branch work is outside the pair's path.
-    sync_nothing_for_git(&pair, third, "branch commits").await;
+    sync_nothing_for_git(&pair, third, Nothing::OutsideThePath, "branch commits").await;
 
     // Trunk moves on meanwhile.
     put(&pair, "trunk-only.txt", b"written on trunk\n");
@@ -577,7 +603,13 @@ async fn a_merge_record_alone_changes_nothing_in_git() {
     );
     let recorded = commit(&pair, "record a merge");
     assert!(has_mergeinfo(&pair));
-    sync_nothing_for_git(&pair, recorded, "merge record alone").await;
+    sync_nothing_for_git(
+        &pair,
+        recorded,
+        Nothing::InsideThePath,
+        "merge record alone",
+    )
+    .await;
     assert!(git_file(&pair, "src/feature.c").is_none());
 
     // A merge record on a subdirectory and a file, with one real edit beside it.
@@ -615,7 +647,7 @@ async fn an_svn_tag_of_the_pair_path_changes_nothing_in_git() {
         &url(&pair, "tags/1.0"),
     ]);
     let tagged = svn_youngest(&pair.svn_repo_root);
-    sync_nothing_for_git(&pair, tagged, "tag").await;
+    sync_nothing_for_git(&pair, tagged, Nothing::OutsideThePath, "tag").await;
     let row = &audit_rows(&pair, "svn_to_git_no_target", tagged, true)[0];
     assert!(
         row.contains(&format!("r{tagged}")),
@@ -634,12 +666,12 @@ async fn an_svn_tag_of_the_pair_path_changes_nothing_in_git() {
         &["cp", "--quiet", ".", "^/tags/1.1", "-m", "tag 1.1"],
     );
     let tagged = svn_youngest(&pair.svn_repo_root);
-    sync_nothing_for_git(&pair, tagged, "second tag").await;
+    sync_nothing_for_git(&pair, tagged, Nothing::OutsideThePath, "second tag").await;
 
     // Deleting a tag is outside the path too.
     svn_remote(&["rm", "--quiet", "-m", "drop tag", &url(&pair, "tags/1.0")]);
     let dropped = svn_youngest(&pair.svn_repo_root);
-    sync_nothing_for_git(&pair, dropped, "tag deletion").await;
+    sync_nothing_for_git(&pair, dropped, Nothing::OutsideThePath, "tag deletion").await;
 
     keeps_syncing(&pair, "tags").await;
 }
@@ -659,7 +691,13 @@ async fn revisions_outside_the_pair_path_are_passed_and_recorded() {
     write_in(&other, "outside.txt", b"outside\n");
     let outside = commit_in(&other, "outside the pair path");
     // Two revisions in a row touched nothing in the path: one row, at the last of them.
-    sync_nothing_for_git(&pair, outside, "revisions outside the path").await;
+    sync_nothing_for_git(
+        &pair,
+        outside,
+        Nothing::OutsideThePath,
+        "revisions outside the path",
+    )
+    .await;
     assert!(
         audit_rows(&pair, "svn_to_git_no_target", outside - 1, true).is_empty(),
         "a run of outside revisions is recorded once"
@@ -680,6 +718,7 @@ async fn revisions_outside_the_pair_path_are_passed_and_recorded() {
     let second = commit(&pair, "second content revision");
     sync_to_git(&pair, 2, "content around an outside revision").await;
     assert_eq!(svn_position(&pair), second);
+    assert_eq!(first + 2, second);
     assert_eq!(
         audit_rows(&pair, "svn_to_git_no_target", between, true).len(),
         1,
@@ -710,7 +749,13 @@ async fn revisions_outside_the_pair_path_are_passed_and_recorded() {
     sync_to_svn(&pair, 1, "Git change before an outside revision").await;
     write_in(&other, "outside.txt", b"outside a fourth time\n");
     let after_own = commit_in(&other, "outside, after the service's own revision");
-    sync_nothing_for_git(&pair, after_own, "outside revision after the service's own").await;
+    sync_nothing_for_git(
+        &pair,
+        after_own,
+        Nothing::OutsideThePath,
+        "outside revision after the service's own",
+    )
+    .await;
 
     keeps_syncing(&pair, "outside-revisions").await;
 }
@@ -741,7 +786,13 @@ async fn svn_externals_hold_the_pair_until_they_are_removed() {
         &url(&pair, "shared/lib"),
     ]);
     let shared = svn_youngest(&pair.svn_repo_root);
-    sync_nothing_for_git(&pair, shared, "shared library outside the path").await;
+    sync_nothing_for_git(
+        &pair,
+        shared,
+        Nothing::OutsideThePath,
+        "shared library outside the path",
+    )
+    .await;
 
     svn(&pair, &["update", "--quiet"]);
     svn(
@@ -758,6 +809,7 @@ async fn svn_externals_hold_the_pair_until_they_are_removed() {
     put(&pair, "readme.txt", b"edited with the externals revision\n");
     let revision = commit(&pair, "pull a shared library in as an external");
     let tip = git_tip(&pair);
+    let position = svn_position(&pair);
     for attempt in ["first", "second"] {
         let error = pair.engine.run_sync_cycle().await.unwrap_err();
         assert_held_on_externals(&error, revision, "src");
@@ -766,7 +818,7 @@ async fn svn_externals_hold_the_pair_until_they_are_removed() {
         assert_eq!(git_output(&pair.bridge, &["status", "--porcelain"]), "");
         assert_eq!(
             svn_position(&pair),
-            revision - 1,
+            position,
             "{attempt} cycle: the revision stays pending"
         );
     }
