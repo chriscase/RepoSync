@@ -326,7 +326,7 @@ impl Database {
     ) -> Result<i64, DatabaseError> {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn();
-        let tx = conn.unchecked_transaction()?;
+        let tx = super::write_transaction(&conn)?;
         tx.execute(
             "INSERT INTO commit_map (svn_rev, git_sha, direction, synced_at, svn_author, git_author, repo_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -1386,7 +1386,7 @@ impl Database {
     pub fn set_watermark(&self, source: &str, value: &str) -> Result<(), DatabaseError> {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn();
-        let tx = conn.unchecked_transaction()?;
+        let tx = super::write_transaction(&conn)?;
         super::pair_refresh_operations::require_no_pair_refresh_hold(&tx, None)?;
         tx.execute(
             "INSERT INTO watermarks (source, value, updated_at) VALUES (?1, ?2, ?3)
@@ -1540,7 +1540,7 @@ impl Database {
     /// Delete audit log entries beyond the most recent `keep` rows.
     pub fn prune_audit_log(&self, keep: u32) -> Result<u64, DatabaseError> {
         let conn = self.conn();
-        let conn = conn.unchecked_transaction()?;
+        let conn = super::write_transaction(&conn)?;
         let archived = archived_repository_ids(&conn)?;
         let preservation = if archived.is_empty() {
             String::new()
@@ -1898,7 +1898,7 @@ impl Database {
     pub fn set_state(&self, key: &str, value: &str) -> Result<(), DatabaseError> {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn();
-        let tx = conn.unchecked_transaction()?;
+        let tx = super::write_transaction(&conn)?;
         super::pair_refresh_operations::require_no_pair_refresh_state_mutation(&tx, key)?;
         tx.execute(
             "INSERT INTO kv_state (key, value, updated_at) VALUES (?1, ?2, ?3)
@@ -1980,7 +1980,7 @@ impl Database {
     /// computing scoped keys (the connection mutex is not re-entrant).
     pub fn delete_kv_state(&self, key: &str) -> Result<(), DatabaseError> {
         let conn = self.conn();
-        let tx = conn.unchecked_transaction()?;
+        let tx = super::write_transaction(&conn)?;
         super::pair_refresh_operations::require_no_pair_refresh_state_mutation(&tx, key)?;
         tx.execute("DELETE FROM kv_state WHERE key = ?1", params![key])?;
         tx.commit()?;
@@ -2069,7 +2069,7 @@ impl Database {
     /// Delete all sync records for a specific repository (used during reset/reimport).
     pub fn delete_sync_records_for_repo(&self, repo_id: &str) -> Result<usize, DatabaseError> {
         let conn = self.conn();
-        let tx = conn.unchecked_transaction()?;
+        let tx = super::write_transaction(&conn)?;
         require_mutable_pair(&tx, repo_id)?;
         super::pair_refresh_operations::require_no_pair_refresh_hold_for_writer(&tx, repo_id)?;
         let count = tx.execute(
@@ -2084,7 +2084,7 @@ impl Database {
     /// Delete all commit_map entries for a specific repository (used during reset/reimport).
     pub fn delete_commit_map_for_repo(&self, repo_id: &str) -> Result<usize, DatabaseError> {
         let conn = self.conn();
-        let tx = conn.unchecked_transaction()?;
+        let tx = super::write_transaction(&conn)?;
         require_mutable_pair(&tx, repo_id)?;
         super::pair_refresh_operations::require_no_pair_refresh_hold_for_writer(&tx, repo_id)?;
         let count = tx.execute(
@@ -2267,7 +2267,7 @@ impl Database {
         reason: &str,
     ) -> Result<(), DatabaseError> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         require_mutable_pair(&tx, repo_id)?;
         super::pair_refresh_operations::require_no_pair_refresh_hold_for_writer(&tx, repo_id)?;
         let now = chrono::Utc::now().to_rfc3339();
@@ -2331,7 +2331,7 @@ impl Database {
             None
         };
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         require_mutable_pair(&tx, repo_id)?;
         super::pair_refresh_operations::require_no_pair_refresh_hold_for_writer(&tx, repo_id)?;
 
@@ -2389,7 +2389,7 @@ impl Database {
     /// Increment consecutive permanent error count. Returns the new count.
     pub fn increment_consecutive_errors(&self, repo_id: &str) -> Result<i64, DatabaseError> {
         let conn = self.conn();
-        let conn = conn.unchecked_transaction()?;
+        let conn = super::write_transaction(&conn)?;
         require_mutable_pair(&conn, repo_id)?;
         conn.execute(
             "UPDATE repositories SET consecutive_errors = consecutive_errors + 1 WHERE id = ?1",
@@ -2407,7 +2407,7 @@ impl Database {
     /// Reset consecutive error counter (called on successful sync).
     pub fn reset_consecutive_errors(&self, repo_id: &str) -> Result<(), DatabaseError> {
         let conn = self.conn();
-        let conn = conn.unchecked_transaction()?;
+        let conn = super::write_transaction(&conn)?;
         require_mutable_pair(&conn, repo_id)?;
         conn.execute(
             "UPDATE repositories SET consecutive_errors = 0 WHERE id = ?1",
@@ -3476,7 +3476,7 @@ impl Database {
     /// Update a repository's configuration.
     pub fn update_repository(&self, repo: &models::Repository) -> Result<(), DatabaseError> {
         let conn = self.conn();
-        let tx = conn.unchecked_transaction()?;
+        let tx = super::write_transaction(&conn)?;
         Self::update_repository_tx(&tx, repo)?;
         tx.commit()?;
         debug!(id = %repo.id, name = %repo.name, "updated repository");
@@ -3563,7 +3563,7 @@ impl Database {
         git_sha: &str,
     ) -> Result<(), DatabaseError> {
         let conn = self.conn();
-        let tx = conn.unchecked_transaction()?;
+        let tx = super::write_transaction(&conn)?;
         require_mutable_pair(&tx, repo_id)?;
         super::pair_refresh_operations::require_no_pair_refresh_hold_for_writer(&tx, repo_id)?;
         tx.execute(
@@ -3586,7 +3586,7 @@ impl Database {
         git_sha: &str,
     ) -> Result<(), DatabaseError> {
         let conn = self.conn();
-        let tx = conn.unchecked_transaction()?;
+        let tx = super::write_transaction(&conn)?;
         require_mutable_pair(&tx, repo_id)?;
         super::pair_refresh_operations::require_no_pair_refresh_hold_for_writer(&tx, repo_id)?;
         tx.execute(
@@ -3612,7 +3612,7 @@ impl Database {
     /// Used when skipping metadata-only SVN revisions that produce no git commit.
     pub fn advance_svn_watermark(&self, repo_id: &str, svn_rev: i64) -> Result<(), DatabaseError> {
         let conn = self.conn();
-        let tx = conn.unchecked_transaction()?;
+        let tx = super::write_transaction(&conn)?;
         require_mutable_pair(&tx, repo_id)?;
         super::pair_refresh_operations::require_no_pair_refresh_hold_for_writer(&tx, repo_id)?;
         tx.execute(
@@ -3662,7 +3662,7 @@ impl Database {
     /// Increment the total_syncs counter for a repository.
     pub fn increment_repo_sync_count(&self, repo_id: &str) -> Result<(), DatabaseError> {
         let conn = self.conn();
-        let conn = conn.unchecked_transaction()?;
+        let conn = super::write_transaction(&conn)?;
         require_mutable_pair(&conn, repo_id)?;
         conn.execute(
             "UPDATE repositories SET total_syncs = total_syncs + 1 WHERE id = ?1",
@@ -3861,7 +3861,7 @@ impl Database {
     /// retained while the legacy checkpoint reader relies on them.
     pub fn run_maintenance(&self, retention_days: u32) -> Result<(), DatabaseError> {
         let conn = self.conn();
-        let conn = conn.unchecked_transaction()?;
+        let conn = super::write_transaction(&conn)?;
         let cutoff = format!("-{} days", retention_days);
         let archived = archived_repository_ids(&conn)?;
         // Bind IDs, never interpolate them. NULL/global diagnostics remain eligible.
@@ -3912,7 +3912,7 @@ impl Database {
     ) -> Result<(), DatabaseError> {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn();
-        let tx = conn.unchecked_transaction()?;
+        let tx = super::write_transaction(&conn)?;
         super::pair_refresh_operations::require_no_pair_refresh_state_mutation(&tx, key)?;
         tx.execute(
             "INSERT OR REPLACE INTO encrypted_secrets (key, ciphertext, nonce, updated_at) VALUES (?1, ?2, ?3, ?4)",
@@ -3942,7 +3942,7 @@ impl Database {
     /// Delete an encrypted secret by key.
     pub fn delete_secret(&self, key: &str) -> Result<(), DatabaseError> {
         let conn = self.conn();
-        let tx = conn.unchecked_transaction()?;
+        let tx = super::write_transaction(&conn)?;
         super::pair_refresh_operations::require_no_pair_refresh_state_mutation(&tx, key)?;
         tx.execute("DELETE FROM encrypted_secrets WHERE key = ?1", params![key])?;
         tx.commit()?;

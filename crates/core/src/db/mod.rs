@@ -399,7 +399,11 @@ impl Database {
     where
         F: FnOnce(&Connection) -> Result<T, DatabaseError>,
     {
-        self.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred, f)
+        // Immediate, like every write in this module: a deferred transaction
+        // that reads and then writes fails at once with "database is locked"
+        // when another of the daemon's connections commits in between, and
+        // the busy timeout does not apply to that failure.
+        self.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate, f)
     }
 
     pub(crate) fn immediate_transaction<F, T>(&self, f: F) -> Result<T, DatabaseError>
@@ -423,6 +427,14 @@ impl Database {
         tx.commit()?;
         Ok(result)
     }
+}
+
+/// Start a write transaction that takes the write lock up front and so waits
+/// for another connection's write (up to the busy timeout). A deferred
+/// transaction that reads before it writes does not wait: SQLite fails it at
+/// once when another connection has committed since its read.
+pub(crate) fn write_transaction(conn: &Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
 }
 
 #[cfg(test)]

@@ -1022,7 +1022,7 @@ impl Database {
         pins: &RefreshJobPins,
     ) -> Result<(), DatabaseError> {
         let conn = self.conn();
-        let tx = conn.unchecked_transaction()?;
+        let tx = super::write_transaction(&conn)?;
         let current =
             crate::pair_refresh::execution_configuration::capture_execution_configuration(
                 &tx,
@@ -1096,7 +1096,7 @@ impl Database {
         configuration: &crate::pair_refresh::execution_configuration::LiveExecutionConfiguration,
     ) -> Result<Option<PairRefreshOperation>, DatabaseError> {
         let conn = self.conn();
-        let tx = conn.unchecked_transaction()?;
+        let tx = super::write_transaction(&conn)?;
         let current =
             crate::pair_refresh::execution_configuration::capture_execution_configuration(
                 &tx,
@@ -1714,7 +1714,7 @@ impl Database {
             ));
         }
         let conn = self.conn();
-        let tx = conn.unchecked_transaction()?;
+        let tx = super::write_transaction(&conn)?;
         let current =
             crate::pair_refresh::execution_configuration::capture_execution_configuration(
                 &tx,
@@ -1851,7 +1851,7 @@ impl Database {
         expected: &crate::pair_refresh::execution_configuration::LiveExecutionConfiguration,
     ) -> Result<ChangedChildBaselineCandidateReview, DatabaseError> {
         let conn = self.conn();
-        let tx = conn.unchecked_transaction()?;
+        let tx = super::write_transaction(&conn)?;
         let current =
             crate::pair_refresh::execution_configuration::capture_execution_configuration(
                 &tx,
@@ -2073,7 +2073,7 @@ impl Database {
         candidate: &ChangedChildBaselineCandidateReview,
     ) -> Result<ChangedChildMappingReview, DatabaseError> {
         let conn = self.conn();
-        let tx = conn.unchecked_transaction()?;
+        let tx = super::write_transaction(&conn)?;
         let current =
             crate::pair_refresh::execution_configuration::capture_execution_configuration(
                 &tx,

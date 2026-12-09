@@ -715,7 +715,7 @@ impl Database {
         data_dir: &Path,
     ) -> Result<SetupImportOwnership, DatabaseError> {
         let conn = self.conn();
-        let tx = conn.unchecked_transaction()?;
+        let tx = super::write_transaction(&conn)?;
         let owner = observe_setup_import_owner(&tx, data_dir)?;
         tx.commit()?;
         Ok(owner)
@@ -723,7 +723,7 @@ impl Database {
 
     pub fn setup_import_owner(&self) -> Result<Option<SetupImportOwner>, DatabaseError> {
         let conn = self.conn();
-        let tx = conn.unchecked_transaction()?;
+        let tx = super::write_transaction(&conn)?;
         let owner = read_setup_import_owner(&tx)?;
         tx.commit()?;
         Ok(owner)
