@@ -909,6 +909,188 @@ impl SyncEngine {
         )))
     }
 
+    /// Record that SVN `revision` leaves nothing to write to Git: the pair's SVN
+    /// position moves to it and one `svn_to_git_no_target` audit row is written.
+    fn record_svn_no_target(
+        &self,
+        revision: i64,
+        author: &str,
+        detail: &str,
+    ) -> Result<(), SyncError> {
+        if let Some(rid) = self.effective_repo_id() {
+            let (pre_svn_rev, pre_git_sha) = self.cycle_mapping_pre_write_watermarks(rid)?;
+            let projection = self.no_target_projection();
+            let fingerprint = team_cycle_mapping_fingerprint(rid, &projection);
+            self.record_team_cycle_mapping(
+                TeamCycleMappingIntent {
+                    repo_id: rid,
+                    initiator_id: "team_worker",
+                    request_id: &format!("svn-r{}", revision),
+                    target_fingerprint: &fingerprint,
+                    direction: TeamCycleMappingDirection::SvnToGit,
+                    outcome: TeamCycleMappingOutcome::SvnNoTargetContent,
+                    source_svn_rev: Some(revision),
+                    source_git_sha: None,
+                    pre_write_svn_rev: pre_svn_rev,
+                    pre_write_git_sha: &pre_git_sha,
+                    projection: &projection,
+                    intended_target_proof: None,
+                },
+                None,
+            )?;
+        } else {
+            let per_repo_key = self
+                .effective_repo_id()
+                .map(|rid| format!("last_svn_rev_{}", rid));
+            if let Some(ref key) = per_repo_key {
+                self.db
+                    .set_state(key, &revision.to_string())
+                    .map_err(SyncError::DatabaseError)?;
+            }
+            if let Some(ref rid) = self.repo_id {
+                self.db
+                    .advance_svn_watermark(rid, revision)
+                    .map_err(SyncError::DatabaseError)?;
+            }
+        }
+        self.db
+            .insert_audit_log_with_repo(AuditLogInput {
+                action: "svn_to_git_no_target",
+                direction: Some("svn_to_git"),
+                svn_rev: Some(revision),
+                git_sha: None,
+                author: Some(author),
+                details: Some(detail),
+                success: true,
+                repo_id: self.effective_repo_id(),
+            })
+            .map_err(SyncError::DatabaseError)?;
+        Ok(())
+    }
+
+    /// Record the run of revisions `first..=last`, which the SVN log does not list
+    /// for the pair's path, with one `svn_to_git_no_target` audit row at `last`.
+    /// The path's content is compared across the whole run first: a difference
+    /// means the log was incomplete, and the pair stops instead of recording it.
+    /// Neither Git nor the pair's checkpoints are written.
+    async fn record_outside_path_run(&self, run: &OutsidePathRun) -> Result<(), SyncError> {
+        let OutsidePathRun { first, last } = *run;
+        let svn = self
+            .svn_client
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let changes = svn
+            .revision_changes(first - 1, last)
+            .await
+            .map_err(SyncError::SvnError)?;
+        if let Some(entry) = changes.entries.first() {
+            return Err(SyncError::GitError(crate::errors::GitError::ApplyFailed(
+                format!(
+                    "SVN r{last} could not be applied; later revisions remain pending: the SVN log lists no change under the pair's path in r{first}..r{last}, but '{}' differs between r{} and r{last}",
+                    entry.path,
+                    first - 1
+                ),
+            )));
+        }
+        let span = if first == last {
+            format!("r{last}")
+        } else {
+            format!("r{first}..r{last}")
+        };
+        info!(
+            first,
+            last, "SVN revisions outside the pair's path leave nothing to write to Git"
+        );
+        self.db
+            .insert_audit_log_with_repo(AuditLogInput {
+                action: "svn_to_git_no_target",
+                direction: Some("svn_to_git"),
+                svn_rev: Some(last),
+                git_sha: None,
+                author: None,
+                details: Some(&format!(
+                    "No change under the pair's SVN path in {span}; Git and the pair's checkpoints are unchanged"
+                )),
+                success: true,
+                repo_id: self.effective_repo_id(),
+            })
+            .map_err(SyncError::DatabaseError)?;
+        Ok(())
+    }
+
+    /// Stop at a revision that sets `svn:externals` on a directory in the pair's
+    /// path, with the named hold `svn_externals`: the revision adds the property,
+    /// changes its value, or adds a directory that declares one. A revision that
+    /// changes another property of a directory already carrying an external is
+    /// not held. The hold lifts once no directory in the path declares an
+    /// external any more: the revision then carries only its file changes, like
+    /// any other.
+    async fn hold_on_svn_externals(
+        &self,
+        svn: &SvnClient,
+        change: &SvnChangeSet,
+        changes: &crate::svn::client::SvnRevisionChanges,
+    ) -> Result<(), SyncError> {
+        // The log names a directory the revision put in the place of another; the
+        // content difference shows that as changed properties, or not at all.
+        let new_nodes: std::collections::BTreeSet<&str> = change
+            .changed_files
+            .iter()
+            .filter(|file| file.action == "R" || file.action == "A")
+            .map(|file| file.path.as_str())
+            .collect();
+        let declared =
+            svn_content::externals_set_by_revision(svn, change.revision, changes, &new_nodes)
+                .await
+                .map_err(SyncError::SvnError)?;
+        if declared.is_empty() {
+            return Ok(());
+        }
+        let still_declared = svn
+            .externals_declared("", None, true)
+            .await
+            .map_err(SyncError::SvnError)?;
+        if still_declared.is_empty() {
+            info!(
+                rev = change.revision,
+                "SVN no longer declares svn:externals; carrying the revision's file changes"
+            );
+            return Ok(());
+        }
+        let name = |path: &String| {
+            if path.is_empty() {
+                "'.'".to_string()
+            } else {
+                format!("'{path}'")
+            }
+        };
+        let list = |paths: &[String]| paths.iter().map(name).collect::<Vec<_>>().join(", ");
+        let reason = format!(
+            "svn_externals: SVN r{} sets svn:externals on {}. An external pulls content in from another location and does not cross to Git; nothing was written. The pair continues once SVN declares no external under its path (now on {}): remove the property with 'svn propdel svn:externals'",
+            change.revision,
+            list(&declared),
+            list(&still_declared)
+        );
+        warn!(rev = change.revision, reason = %reason, "SVN revision held on svn:externals");
+        let _ = self.db.insert_audit_log_with_repo(AuditLogInput {
+            action: "svn_to_git_externals_held",
+            direction: Some("svn_to_git"),
+            svn_rev: Some(change.revision),
+            git_sha: None,
+            author: Some(&change.author),
+            details: Some(&format!("Stopped at r{}: {reason}", change.revision)),
+            success: false,
+            repo_id: self.effective_repo_id(),
+        });
+        Err(SyncError::GitError(crate::errors::GitError::ApplyFailed(
+            format!(
+                "SVN r{} could not be applied; later revisions remain pending: {reason}",
+                change.revision
+            ),
+        )))
+    }
+
     /// Put the Git checkout back as it was before an SVN revision was written into it.
     fn undo_svn_content_write(&self, head_before: &str, created: &svn_content::WrittenPaths) {
         created.remove_created();
@@ -2825,7 +3007,7 @@ impl SyncEngine {
         let admission = tokio::task::block_in_place(|| self.inspect_team_history())?;
 
         // 1. Fetch changes from both sides.
-        let svn_changes = self.fetch_svn_changes().await?;
+        let (svn_changes, outside_runs) = self.fetch_svn_changes().await?;
         let git_fetch = self.fetch_git_changes(&admission, &svn_changes).await?;
 
         stats.git_replay_has_more = git_fetch.has_more;
@@ -3004,8 +3186,13 @@ impl SyncEngine {
             None
         };
         let _ = self.persist_sync_state("applying");
-        self.sync_svn_to_git(&svn_changes, &mut stats.svn_to_git_count, writer_window)
-            .await?;
+        self.sync_svn_to_git(
+            &svn_changes,
+            &outside_runs,
+            &mut stats.svn_to_git_count,
+            writer_window,
+        )
+        .await?;
 
         // Keep the durable mapped baseline distinct from the inbound cursor.
         // Convergence below additionally requires the captured old state and
@@ -3200,6 +3387,7 @@ impl SyncEngine {
     async fn sync_svn_to_git(
         &self,
         svn_changes: &[SvnChangeSet],
+        outside_runs: &[OutsidePathRun],
         applied: &mut usize,
         writer_window: &crate::db::ordinary_writer_windows::OrdinaryWriterWindow<'_>,
     ) -> Result<(), SyncError> {
@@ -3227,7 +3415,24 @@ impl SyncEngine {
             None
         };
 
+        // Runs of revisions outside the pair's path are recorded in revision order
+        // with the content revisions, so a revision that stops the pair also stops
+        // the record. While one held push resumes, nothing else is consumed.
+        let outside_runs: &[OutsidePathRun] = if resume_svn_rev.is_none() {
+            outside_runs
+        } else {
+            &[]
+        };
+        let mut next_outside_run = 0;
+
         for change in svn_changes {
+            while next_outside_run < outside_runs.len()
+                && outside_runs[next_outside_run].last < change.revision
+            {
+                self.record_outside_path_run(&outside_runs[next_outside_run])
+                    .await?;
+                next_outside_run += 1;
+            }
             if let Some(allowed) = resume_svn_rev {
                 if change.revision != allowed {
                     debug!(
@@ -3253,10 +3458,16 @@ impl SyncEngine {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
-            let entries = svn
-                .revision_entries(change.revision)
+            let revision_changes = svn
+                .revision_changes(change.revision - 1, change.revision)
                 .await
                 .map_err(SyncError::SvnError)?;
+            // 1b. svn:externals pulls content in from another location. Git has
+            // nothing to hold it, so the pair stops here, before Git is touched,
+            // until SVN no longer declares one.
+            self.hold_on_svn_externals(&svn, change, &revision_changes)
+                .await?;
+            let entries = revision_changes.entries;
 
             let (repo_path, head_before) = {
                 let git = self.git_client.lock().unwrap_or_else(|p| p.into_inner());
@@ -3406,55 +3617,7 @@ impl SyncEngine {
                     rev = change.revision,
                     "recording SVN revision with no Git target content (metadata-only)"
                 );
-                if let Some(rid) = self.effective_repo_id() {
-                    let (pre_svn_rev, pre_git_sha) =
-                        self.cycle_mapping_pre_write_watermarks(rid)?;
-                    let projection = self.no_target_projection();
-                    let fingerprint = team_cycle_mapping_fingerprint(rid, &projection);
-                    self.record_team_cycle_mapping(
-                        TeamCycleMappingIntent {
-                            repo_id: rid,
-                            initiator_id: "team_worker",
-                            request_id: &format!("svn-r{}", change.revision),
-                            target_fingerprint: &fingerprint,
-                            direction: TeamCycleMappingDirection::SvnToGit,
-                            outcome: TeamCycleMappingOutcome::SvnNoTargetContent,
-                            source_svn_rev: Some(change.revision),
-                            source_git_sha: None,
-                            pre_write_svn_rev: pre_svn_rev,
-                            pre_write_git_sha: &pre_git_sha,
-                            projection: &projection,
-                            intended_target_proof: None,
-                        },
-                        None,
-                    )?;
-                } else {
-                    let per_repo_key = self
-                        .effective_repo_id()
-                        .map(|rid| format!("last_svn_rev_{}", rid));
-                    if let Some(ref key) = per_repo_key {
-                        self.db
-                            .set_state(key, &change.revision.to_string())
-                            .map_err(SyncError::DatabaseError)?;
-                    }
-                    if let Some(ref rid) = self.repo_id {
-                        self.db
-                            .advance_svn_watermark(rid, change.revision)
-                            .map_err(SyncError::DatabaseError)?;
-                    }
-                }
-                self.db
-                    .insert_audit_log_with_repo(AuditLogInput {
-                        action: "svn_to_git_no_target",
-                        direction: Some("svn_to_git"),
-                        svn_rev: Some(change.revision),
-                        git_sha: None,
-                        author: Some(&change.author),
-                        details: Some(no_target_detail),
-                        success: true,
-                        repo_id: self.effective_repo_id(),
-                    })
-                    .map_err(SyncError::DatabaseError)?;
+                self.record_svn_no_target(change.revision, &change.author, no_target_detail)?;
                 continue;
             }
 
@@ -3787,6 +3950,9 @@ impl SyncEngine {
                 change.revision,
                 &git_sha[..8.min(git_sha.len())]
             );
+        }
+        for run in &outside_runs[next_outside_run..] {
+            self.record_outside_path_run(run).await?;
         }
 
         Ok(())
@@ -5501,7 +5667,9 @@ impl SyncEngine {
             .map_err(SyncError::DatabaseError)
     }
 
-    async fn fetch_svn_changes(&self) -> Result<Vec<SvnChangeSet>, SyncError> {
+    async fn fetch_svn_changes(
+        &self,
+    ) -> Result<(Vec<SvnChangeSet>, Vec<OutsidePathRun>), SyncError> {
         let last_rev = if let Some(rid) = self.effective_repo_id() {
             // Team mode: scoped import baseline is the only SVN checkpoint
             // authority. Global `last_svn_rev`, git-log auto-detect, and
@@ -5607,7 +5775,7 @@ impl SyncEngine {
 
         if head_rev <= last_rev {
             debug!("SVN is up to date");
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
 
         let entries = svn
@@ -5627,8 +5795,31 @@ impl SyncEngine {
                 })
             })?;
 
+        // The log lists only revisions that changed this path. Every other
+        // revision up to the head (a tag, a commit to another branch or project)
+        // belongs to a run that is recorded once in the audit log. The pair's SVN
+        // checkpoint stays on the last revision that changed its path: pair
+        // refresh and late pairing compare it with the path's own history.
+        let already_passed = match self.effective_repo_id() {
+            Some(rid) => Some(self.outside_path_revisions_passed(rid)?.max(last_rev)),
+            None => None, // Personal mode keeps its own bookkeeping.
+        };
+        let mut outside_runs: Vec<OutsidePathRun> = Vec::new();
+        let mut note_outside = |first: i64, last: i64| {
+            if let Some(passed) = already_passed {
+                let first = first.max(passed + 1);
+                if first <= last {
+                    outside_runs.push(OutsidePathRun { first, last });
+                }
+            }
+        };
+        let mut next_expected = last_rev + 1;
         let mut change_sets: Vec<SvnChangeSet> = Vec::new();
         for e in entries {
+            if e.revision > next_expected {
+                note_outside(next_expected, e.revision - 1);
+            }
+            next_expected = next_expected.max(e.revision + 1);
             if self.should_skip_incoming_svn_revision(e.revision, &e.message)? {
                 continue;
             }
@@ -5667,9 +5858,31 @@ impl SyncEngine {
                 diff_content: None,
             });
         }
+        if next_expected <= head_rev {
+            note_outside(next_expected, head_rev);
+        }
 
-        debug!(count = change_sets.len(), "fetched SVN change sets");
-        Ok(change_sets)
+        debug!(
+            count = change_sets.len(),
+            outside_runs = outside_runs.len(),
+            "fetched SVN change sets"
+        );
+        Ok((change_sets, outside_runs))
+    }
+
+    /// The newest SVN revision this pair has recorded as leaving nothing to write
+    /// to Git, read from its `svn_to_git_no_target` audit rows.
+    fn outside_path_revisions_passed(&self, repo_id: &str) -> Result<i64, SyncError> {
+        self.db
+            .conn()
+            .query_row(
+                "SELECT COALESCE(MAX(svn_rev), 0) FROM audit_log
+                 WHERE repo_id = ?1 AND action = 'svn_to_git_no_target' AND success = 1",
+                [repo_id],
+                |row| row.get(0),
+            )
+            .map_err(crate::errors::DatabaseError::from)
+            .map_err(SyncError::DatabaseError)
     }
 
     fn load_git_replay_continuation(&self) -> Result<Option<GitReplayContinuation>, SyncError> {
@@ -7077,6 +7290,14 @@ pub struct SvnChangeSet {
     pub message: String,
     pub changed_files: Vec<ChangedFile>,
     pub diff_content: Option<String>,
+}
+
+/// A run of consecutive SVN revisions that changed nothing under the pair's SVN
+/// path: a tag, a commit to another branch or project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutsidePathRun {
+    pub first: i64,
+    pub last: i64,
 }
 
 /// A set of changes from a single Git commit.

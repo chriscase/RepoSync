@@ -112,6 +112,33 @@ the path and the SVN revision or Git commit.
   stores (a later fix in Git alone does not release the hold, because the
   held commit is checked again first). A file whose Git
   content already matches what SVN stores (keywords unexpanded) syncs normally.
+- **"svn_externals"**: an SVN revision sets `svn:externals` on a folder in
+  the pair's SVN path: it adds the property, changes its value, or adds a
+  folder (new, copied or replaced) that has one. An external points at content
+  that lives somewhere else, and Git cannot hold that, so RepoSync does not
+  carry the revision and keeps the revisions after it pending. Nothing was
+  written to Git, and Git commits do not cross to SVN while the pair is held.
+  The message names the folder and the revision. Remove the property in SVN
+  (`svn propdel svn:externals FOLDER`, then commit) from every folder in the
+  pair's path that has one; the message lists them. The next cycle then
+  carries the file changes of the held revision and of the revisions after it.
+  - Use `svn propdel`. Setting the property to an empty value, or to comment
+    lines only, ends this hold, but the property is still there and Git
+    commits are still refused as described below.
+  - A revision that changes another property of a folder that has an external
+    (`svn:ignore`, or `svn:mergeinfo` from a merge) is not held.
+  - A pair whose SVN path already had an external before RepoSync checked for
+    them is not held by it: SVN revisions go on crossing to Git, without the
+    external's content. The first revision that sets an external again, on any
+    folder, holds the pair until every external in the path is removed, the
+    older one included.
+- **"unsupported SVN external or special node"**: a Git commit could not be
+  written to SVN because a folder in the pair's SVN path has an
+  `svn:externals` property, whatever its value and however long it has been
+  there. Nothing was written to SVN. The Git commit stays pending and the
+  message repeats each cycle; SVN revisions still cross to Git. Remove the
+  property from every folder that has one (`svn propdel svn:externals FOLDER`,
+  then commit). To find them: `svn propget -R svn:externals URL`.
 - **"git_submodule"**: a Git commit adds a submodule or moves its pointer. The
   message names the path, the Git commit, and the commit the submodule points
   at. Submodules do not cross to SVN and nothing was written. Skip the named

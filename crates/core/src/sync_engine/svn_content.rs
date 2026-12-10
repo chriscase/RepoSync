@@ -161,6 +161,74 @@ pub(super) async fn fetch_revision_content(
     })
 }
 
+/// The directories on which `revision` set `svn:externals` and that declare one at
+/// that revision, relative to the client URL (`""` is the URL itself).
+///
+/// A directory the revision added declares one newly, however it got there: it is
+/// read with everything below it, in one request. So is a path in `new_nodes`, the
+/// paths the SVN log says the revision added or replaced, that the content
+/// difference does not show as added: a directory put in the place of another one.
+/// A directory whose properties the revision changed is counted only when its
+/// `svn:externals` value is not the one it held in the revision before: a change
+/// to another property of a directory that already carried an external sets
+/// nothing.
+pub(super) async fn externals_set_by_revision(
+    svn: &SvnClient,
+    revision: i64,
+    changes: &crate::svn::client::SvnRevisionChanges,
+    new_nodes: &BTreeSet<&str>,
+) -> Result<Vec<String>, SvnError> {
+    let mut declared = BTreeSet::new();
+    let mut added: Vec<&str> = changes
+        .entries
+        .iter()
+        .filter(|entry| entry.is_dir && entry.added && !entry.deleted)
+        .map(|entry| entry.path.as_str())
+        .collect();
+    // A replaced directory shows in the content difference as changed, or not at
+    // all when the new one holds what the old one held.
+    added.extend(new_nodes.iter().copied().filter(|path| {
+        !path.is_empty()
+            && !changes
+                .entries
+                .iter()
+                .any(|entry| entry.path == *path && (!entry.is_dir || entry.added || entry.deleted))
+    }));
+    added.sort_unstable();
+    added.dedup();
+    let mut topmost: Vec<&str> = Vec::new();
+    for dir in added {
+        let below = |top: &&str| {
+            dir.strip_prefix(*top)
+                .is_some_and(|rest| rest.starts_with('/'))
+        };
+        if !topmost.iter().any(below) {
+            topmost.push(dir);
+        }
+    }
+    for dir in &topmost {
+        declared.extend(svn.externals_declared(dir, Some(revision), true).await?);
+    }
+    let mut props_modified: Vec<&str> = changes
+        .entries
+        .iter()
+        .filter(|entry| entry.is_dir && entry.props_modified && !entry.added && !entry.deleted)
+        .map(|entry| entry.path.as_str())
+        .collect();
+    if changes.root_props_modified {
+        props_modified.push("");
+    }
+    for dir in props_modified {
+        let Some(now) = svn.externals_value(dir, revision).await? else {
+            continue;
+        };
+        if svn.externals_value(dir, revision - 1).await? != Some(now) {
+            declared.insert(dir.to_string());
+        }
+    }
+    Ok(declared.into_iter().collect())
+}
+
 /// Whether SVN marks the exported file executable. An export sets the file's mode
 /// from `svn:executable`. A link has no such bit of its own.
 fn exported_as_executable(node: &Path) -> std::io::Result<bool> {

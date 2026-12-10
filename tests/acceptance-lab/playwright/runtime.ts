@@ -157,6 +157,19 @@ export async function reserveLoginAttempt(root: string, identity: string,
 
 function svnTarget(pair: Pair): string { return `${pair.svnUrl}/${pair.svnBranch || "trunk"}`; }
 
+// Lines of "<mode> <sha256> <path>" as svnTree and gitTree print them.
+export function parseTree(output: string): Record<string, string> {
+  const tree: Record<string, string> = {};
+  for (const line of output.split("\n")) {
+    if (!line) continue;
+    const match = line.match(/^(100644|100755|120000) ([0-9a-f]{64}) (.+)$/);
+    if (!match) throw new Error(`invalid tree observation line: ${line.slice(0, 120)}`);
+    if (match[3] in tree) throw new Error(`tree observation lists ${match[3]} twice`);
+    tree[match[3]] = `${match[1]} ${match[2]}`;
+  }
+  return tree;
+}
+
 function readResult(output: string): string | null {
   if (output === "LAB_READ_ABSENT\n") return null;
   if (!output.startsWith("LAB_READ_PRESENT\n")) throw new Error("invalid published-file observation");
@@ -968,6 +981,27 @@ git -C ${dir} rev-list --reverse ${ancestor}..FETCH_HEAD
     return commits;
   }
 
+  /// The bytes of `path` in `commit`, which must still be in the history of the
+  /// published branch tip and must not be the tip itself.
+  async gitBytesInHistory(pair: Pair, commit: string, path: string): Promise<string> {
+    if (!/^[0-9a-f]{40}$/.test(commit)) throw new Error("invalid history commit");
+    const rel = safeRelativePath(path);
+    const branch = safe(pair.gitBranch || "main", "ref");
+    const dir = `/work/read-${safe(pair.id, "repo id")}`;
+    return this.observer(`
+set -eu
+auth=$(printf '%s:%s' "$GIT_USER" "$GIT_TOKEN" | base64 | tr -d '\\n')
+if [ ! -d ${dir}/.git ]; then
+  git -c http.extraHeader="Authorization: Basic $auth" -c http.sslCAInfo=/certs/ca.crt \\
+    clone --branch ${branch} https://gitea:3000/${pair.gitRepo}.git ${dir}
+fi
+git -C ${dir} -c http.extraHeader="Authorization: Basic $auth" -c http.sslCAInfo=/certs/ca.crt fetch origin ${branch}
+[ "$(git -C ${dir} rev-parse FETCH_HEAD)" != ${commit} ] || { echo 'the commit is the branch tip, not an earlier commit' >&2; exit 1; }
+git -C ${dir} merge-base --is-ancestor ${commit} FETCH_HEAD || { echo 'the commit is no longer in the history of the published branch' >&2; exit 1; }
+git -C ${dir} show ${commit}:${rel}
+`);
+  }
+
   async waitOutboundGitHistory(pair: Pair, before: Snap, commits: string[], path: string, bytes: string): Promise<Snap> {
     // Finish every intended Git-to-SVN receipt, the selected tip, its bytes,
     // and both outbound Git checkpoints before any repeat-idleness baseline.
@@ -1183,6 +1217,54 @@ git -C ${dir} -c http.extraHeader="Authorization: Basic $auth" -c http.sslCAInfo
 git -C ${dir} ls-tree -r --name-only FETCH_HEAD
 `);
     return output.split("\n").map(line => line.trim()).filter(line => line.length > 0).sort();
+  }
+
+  // Every file and link under the pair's SVN path at HEAD, as "<Git mode> <sha256>"
+  // by path. The tree is read in the form SVN stores: keywords unexpanded, LF for
+  // svn:eol-style native, externals not fetched. A link's digest is of its target.
+  async svnTree(pair: Pair): Promise<Record<string, string>> {
+    return parseTree(await this.observer(`
+set -eu
+export LC_ALL=C
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+svn export --quiet --force --ignore-externals --ignore-keywords --native-eol LF --non-interactive \
+  --config-dir "$HOME/.svn" --username svc-sync --password "$SVN_PASSWORD" ${svnTarget(pair)} "$dir/tree"
+cd "$dir/tree"
+find . \\( -type f -o -type l \\) | sort | while IFS= read -r path; do
+  if [ -L "$path" ]; then
+    mode=120000; sum=$(printf %s "$(readlink "$path")" | sha256sum | awk '{print $1}')
+  else
+    if [ -x "$path" ]; then mode=100755; else mode=100644; fi
+    sum=$(sha256sum < "$path" | awk '{print $1}')
+  fi
+  printf '%s %s %s\\n' "$mode" "$sum" "\${path#./}"
+done
+`));
+  }
+
+  // Every entry of the published Git branch tip, in the same form as svnTree.
+  async gitTree(pair: Pair): Promise<Record<string, string>> {
+    const branch = safe(pair.gitBranch || "main", "ref");
+    const dir = `/work/read-${safe(pair.id, "repo id")}`;
+    return parseTree(await this.observer(`
+set -eu
+export LC_ALL=C
+auth=$(printf '%s:%s' "$GIT_USER" "$GIT_TOKEN" | base64 | tr -d '\\n')
+if [ ! -d ${dir}/.git ]; then
+  git -c http.extraHeader="Authorization: Basic $auth" -c http.sslCAInfo=/certs/ca.crt \\
+    clone --branch ${branch} https://gitea:3000/${pair.gitRepo}.git ${dir}
+fi
+git -C ${dir} -c http.extraHeader="Authorization: Basic $auth" -c http.sslCAInfo=/certs/ca.crt fetch origin ${branch}
+git -C ${dir} -c core.quotePath=false ls-tree -r FETCH_HEAD | while IFS= read -r line; do
+  meta=\${line%%"$(printf '\\t')"*}
+  path=\${line#*"$(printf '\\t')"}
+  mode=\${meta%% *}
+  object=\${meta##* }
+  sum=$(git -C ${dir} cat-file blob "$object" | sha256sum | awk '{print $1}')
+  printf '%s %s %s\\n' "$mode" "$sum" "$path"
+done
+`));
   }
 
   async svnSha256(pair: Pair, path: string): Promise<string | null> {
