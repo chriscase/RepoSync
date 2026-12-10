@@ -157,32 +157,27 @@ fn require_absent(pid: u32) -> Result<(), DatabaseError> {
 }
 
 #[cfg(target_os = "linux")]
-fn capture_domain() -> Option<(String, String, String, String)> {
+fn read_native(path: &str) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    fn read_native(path: &str) -> Option<Vec<u8>> {
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)
-            .ok()?;
-        let metadata = file.metadata().ok()?;
-        if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        file.by_ref().take(4097).read_to_end(&mut bytes).ok()?;
-        (bytes.len() <= 4096).then_some(bytes)
-    }
-    let machine = read_native("/etc/machine-id")?;
-    let machine = std::str::from_utf8(&machine).ok()?.trim();
-    if machine.len() != 32
-        || !machine
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
         return None;
     }
+    let mut bytes = Vec::new();
+    file.by_ref().take(4097).read_to_end(&mut bytes).ok()?;
+    (bytes.len() <= 4096).then_some(bytes)
+}
+
+/// Boot digest and PID-namespace id of this process, read from a real procfs.
+#[cfg(target_os = "linux")]
+fn capture_boot_and_pid_namespace() -> Option<(String, String)> {
+    use std::os::unix::fs::MetadataExt;
     let boot = read_native("/proc/sys/kernel/random/boot_id")?;
     let boot = uuid::Uuid::parse_str(std::str::from_utf8(&boot).ok()?.trim()).ok()?;
     if boot.is_nil() {
@@ -194,10 +189,28 @@ fn capture_domain() -> Option<(String, String, String, String)> {
     }
     let namespace = std::fs::metadata("/proc/self/ns/pid").ok()?;
     Some((
-        "linux".into(),
-        hash(machine.as_bytes()),
         hash(boot.as_bytes()),
         format!("{}:{}", namespace.dev(), namespace.ino()),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn capture_domain() -> Option<(String, String, String, String)> {
+    let machine = read_native("/etc/machine-id")?;
+    let machine = std::str::from_utf8(&machine).ok()?.trim();
+    if machine.len() != 32
+        || !machine
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return None;
+    }
+    let (boot_digest, pid_namespace) = capture_boot_and_pid_namespace()?;
+    Some((
+        "linux".into(),
+        hash(machine.as_bytes()),
+        boot_digest,
+        pid_namespace,
     ))
 }
 
@@ -251,6 +264,100 @@ fn capture_domain() -> Option<(String, String, String, String)> {
     None
 }
 
+/// Where a process start time was read: one kernel boot, one PID namespace and
+/// one time namespace. A start time compares only inside the same domain.
+///
+/// This serves the ordinary writer fence alone. It is not part of
+/// [`NativeProcessOwner`] and is never an input to authenticated recovery,
+/// whose rule stays "only ESRCH in the same native domain proves death".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProcessStartDomain {
+    platform: String,
+    boot_digest: String,
+    pid_namespace: String,
+    /// `/proc/<pid>/stat` reports start times shifted by the reader's time
+    /// namespace, so two readers compare only inside the same one. `"none"`
+    /// when the kernel has no time namespaces.
+    time_namespace: String,
+}
+
+impl ProcessStartDomain {
+    /// `None` when any part is missing or unsupported (always on non-Linux).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn capture() -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let (boot_digest, pid_namespace) = capture_boot_and_pid_namespace()?;
+        let time_namespace = match std::fs::metadata("/proc/self/ns/time") {
+            Ok(namespace) => format!("{}:{}", namespace.dev(), namespace.ino()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => "none".into(),
+            Err(_) => return None,
+        };
+        Some(Self {
+            platform: "linux".into(),
+            boot_digest,
+            pid_namespace,
+            time_namespace,
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn capture() -> Option<Self> {
+        None
+    }
+}
+
+/// Start time of the process (or thread) that has `pid` now, in clock ticks
+/// since boot: field 22 of `/proc/<pid>/stat`. `None` when it cannot be read,
+/// including when no such process exists or procfs does not describe this
+/// process's own PID namespace.
+#[cfg(target_os = "linux")]
+pub(crate) fn process_start_ticks(pid: u32) -> Option<u64> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    if pid == 0 || pid > i32::MAX as u32 {
+        return None;
+    }
+    let proc = rustix::fs::statfs("/proc").ok()?;
+    if proc.f_type != rustix::fs::PROC_SUPER_MAGIC {
+        return None;
+    }
+    // A procfs mounted for another PID namespace numbers processes differently.
+    let own = std::fs::read_link("/proc/self").ok()?;
+    if own.to_str()? != std::process::id().to_string() {
+        return None;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(format!("/proc/{pid}/stat"))
+        .ok()?;
+    let mut bytes = Vec::new();
+    file.by_ref().take(4097).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 4096 {
+        return None;
+    }
+    parse_stat_start_ticks(std::str::from_utf8(&bytes).ok()?, pid)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn process_start_ticks(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// The command name (field 2) may hold spaces, parentheses and newlines, so
+/// the fixed fields are counted from the last `)`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_stat_start_ticks(stat: &str, pid: u32) -> Option<u64> {
+    let (head, tail) = stat.rsplit_once(')')?;
+    let (stat_pid, _name) = head.split_once(" (")?;
+    if stat_pid.parse::<u32>().ok()? != pid {
+        return None;
+    }
+    // After the name: field 3 (state) is index 0, so field 22 is index 19.
+    tail.split_ascii_whitespace().nth(19)?.parse().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,5 +407,50 @@ mod tests {
         let mut changed_host = old;
         changed_host.host_digest = "0".repeat(64);
         assert!(NativeDeadOwnerProof::capture(Some(&changed_host)).is_err());
+    }
+
+    #[test]
+    fn stat_start_time_is_counted_after_the_last_parenthesis() {
+        let tail = "S 1 2 3 0 -1 4194304 115 0 0 0 0 0 0 0 20 0 1 0 498444 2932736 364";
+        assert_eq!(
+            parse_stat_start_ticks(&format!("42 (sleep) {tail}"), 42),
+            Some(498_444)
+        );
+        // A hostile name cannot shift the fields.
+        assert_eq!(
+            parse_stat_start_ticks(&format!("42 (a) R 1 (b 9 9 9\n) x) {tail}"), 42),
+            Some(498_444)
+        );
+        assert_eq!(
+            parse_stat_start_ticks(&format!("43 (sleep) {tail}"), 42),
+            None
+        );
+        assert_eq!(parse_stat_start_ticks("42 (sleep) S 1 2", 42), None);
+        assert_eq!(parse_stat_start_ticks("42 sleep S 1 2", 42), None);
+        assert_eq!(
+            parse_stat_start_ticks(&format!("42 (sleep) {}", tail.replace("498444", "-1")), 42),
+            None
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn start_time_is_stable_for_one_process_and_absent_for_none() {
+        let own = process_start_ticks(std::process::id()).expect("own start time is readable");
+        assert_eq!(process_start_ticks(std::process::id()), Some(own));
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let started = process_start_ticks(pid).expect("child start time is readable");
+        assert!(started >= own);
+        assert_eq!(process_start_ticks(pid), Some(started));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(process_start_ticks(pid), None);
+        assert_eq!(process_start_ticks(0), None);
+        let domain = ProcessStartDomain::capture().expect("standard Linux start domain");
+        assert_eq!(ProcessStartDomain::capture(), Some(domain));
     }
 }

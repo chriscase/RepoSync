@@ -13,6 +13,18 @@
 //! heartbeat loop (or explicit break-glass) exists — [`LEASE_TTL_SECS`] is
 //! reserved and inert for takeover today. Stale takeover is therefore a dead
 //! local PID (or break-glass), never idle TTL expiry of a remote holder.
+//!
+//! ## A reused PID
+//!
+//! A PID number alone cannot tell the holder from an unrelated process (or
+//! thread: `kill` accepts thread ids) that got the same number later. The
+//! holder of an ordinary claim therefore records its start time beside the
+//! lease ([`HolderStart`]). A claimant in the same boot, PID namespace and time
+//! namespace that reads a different start time for that PID has proof the
+//! holder no longer exists and takes over. The same start time, or anything
+//! it cannot read or compare, leaves the PID rule above unchanged. A holder
+//! recorded in another PID namespace cannot be proved dead from here: a second
+//! container with the same host name may still be running it.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -28,6 +40,10 @@ use crate::errors::DatabaseError;
 
 const LEASE_KEY: &str = "writer_fence_v1:lease";
 const NATIVE_LEASE_KEY: &str = "writer_fence_v1:native";
+/// Start identity of an ordinary lease holder. Its own row: the lease row's
+/// members and the strictly parsed native row stay exactly as older binaries
+/// and authenticated recovery read and write them.
+const HOLDER_START_KEY: &str = "writer_fence_v1:holder_start";
 /// Reserved for a future heartbeat loop. Not consulted for takeover yet.
 #[allow(dead_code)]
 const LEASE_TTL_SECS: i64 = 300;
@@ -145,7 +161,7 @@ impl RecoveryWriterFence {
                         "startup release acquisition evidence changed".into(),
                     ));
                 }
-                delete_lease(tx, self.epoch)
+                delete_lease_and_its_holder_start(tx, &lease)
             })
         })();
         if result.is_ok()
@@ -232,6 +248,158 @@ struct WriterLease {
 struct NativeLease {
     lease: WriterLease,
     owner: crate::pair_refresh::native_owner::NativeProcessOwner,
+}
+
+/// The holder's process start time, written by an ordinary claim of a new epoch
+/// and removed by the ordinary release.
+///
+/// Nothing else touches the row: not a renewal, not authenticated recovery,
+/// and not a binary that predates it. It therefore counts only while it names
+/// the current lease's exact acquisition. A row that does not parse, has
+/// another version or carries unknown fields is treated as absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HolderStart {
+    version: u8,
+    epoch: u64,
+    holder_pid: u32,
+    holder_host: String,
+    acquired_at: String,
+    domain: crate::pair_refresh::native_owner::ProcessStartDomain,
+    /// Field 22 of `/proc/<pid>/stat`: clock ticks since boot.
+    start_ticks: u64,
+}
+
+const HOLDER_START_VERSION: u8 = 1;
+
+type OwnStart = (crate::pair_refresh::native_owner::ProcessStartDomain, u64);
+
+/// This process's own start identity, read once. `None` when it cannot be
+/// read here (always on non-Linux); such a holder records nothing.
+fn own_start() -> Option<&'static OwnStart> {
+    static OWN: OnceLock<Option<OwnStart>> = OnceLock::new();
+    OWN.get_or_init(|| {
+        use crate::pair_refresh::native_owner::{process_start_ticks, ProcessStartDomain};
+        Some((
+            ProcessStartDomain::capture()?,
+            process_start_ticks(std::process::id())?,
+        ))
+    })
+    .as_ref()
+}
+
+fn delete_holder_start(conn: &Connection) -> Result<(), DatabaseError> {
+    conn.execute("DELETE FROM kv_state WHERE key=?1", [HOLDER_START_KEY])?;
+    Ok(())
+}
+
+/// Release `lease` and the start identity recorded for it. A record that
+/// names another acquisition is not this holder's to remove.
+fn delete_lease_and_its_holder_start(
+    conn: &Connection,
+    lease: &WriterLease,
+) -> Result<(), DatabaseError> {
+    let recorded = read_holder_start(conn, lease).is_some();
+    delete_lease(conn, lease.epoch)?;
+    if recorded {
+        delete_holder_start(conn)?;
+    }
+    Ok(())
+}
+
+/// Record this process's start identity for a lease it has just acquired, or
+/// drop an older record when there is nothing sound to record.
+fn store_holder_start(conn: &Connection, lease: &WriterLease) -> Result<(), DatabaseError> {
+    let own = (lease.holder_pid == std::process::id())
+        .then(own_start)
+        .flatten();
+    let Some((domain, start_ticks)) = own else {
+        return delete_holder_start(conn);
+    };
+    let record = HolderStart {
+        version: HOLDER_START_VERSION,
+        epoch: lease.epoch,
+        holder_pid: lease.holder_pid,
+        holder_host: lease.holder_host.clone(),
+        acquired_at: lease.acquired_at.clone(),
+        domain: domain.clone(),
+        start_ticks: *start_ticks,
+    };
+    let raw =
+        serde_json::to_string(&record).map_err(|error| DatabaseError::Other(error.to_string()))?;
+    conn.execute(
+        "INSERT INTO kv_state(key,value,updated_at) VALUES(?1,?2,?3)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+        rusqlite::params![HOLDER_START_KEY, raw, Utc::now().to_rfc3339()],
+    )?;
+    Ok(())
+}
+
+/// A renewal by the same host and PID keeps the acquisition, so the record
+/// stays bound to the lease. When the renewing process is not the one the
+/// record describes (the same PID number in a later container, which nothing
+/// here can tell apart), the record must not go on describing the lease.
+fn drop_holder_start_of_another_process(
+    conn: &Connection,
+    lease: &WriterLease,
+) -> Result<(), DatabaseError> {
+    if lease.holder_pid != std::process::id() {
+        return Ok(());
+    }
+    let Some(record) = read_holder_start(conn, lease) else {
+        return Ok(());
+    };
+    if own_start() != Some(&(record.domain, record.start_ticks)) {
+        delete_holder_start(conn)?;
+    }
+    Ok(())
+}
+
+/// The start identity recorded for exactly this lease acquisition, if any.
+fn read_holder_start(conn: &Connection, lease: &WriterLease) -> Option<HolderStart> {
+    let raw: String = conn
+        .query_row(
+            "SELECT value FROM kv_state WHERE key=?1",
+            [HOLDER_START_KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()??;
+    let record: HolderStart = serde_json::from_str(&raw).ok()?;
+    (record.version == HOLDER_START_VERSION
+        && record.epoch == lease.epoch
+        && record.holder_pid == lease.holder_pid
+        && record.holder_host == lease.holder_host
+        && record.acquired_at == lease.acquired_at)
+        .then_some(record)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes the live start time unreadable for claims made on this thread.
+    static TEST_START_UNREADABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn observed_start_ticks(pid: u32) -> Option<u64> {
+    #[cfg(test)]
+    if TEST_START_UNREADABLE.with(|flag| flag.get()) {
+        return None;
+    }
+    crate::pair_refresh::native_owner::process_start_ticks(pid)
+}
+
+/// `Some(true)`: the process that has the holder's PID now is the recorded
+/// holder. `Some(false)`: it is another process, so the holder is gone.
+/// `None`: no comparison is possible (no record for this acquisition, another
+/// or unknown boot / PID namespace / time namespace, no such process, or an
+/// unreadable start time).
+fn holder_start_matches(conn: &Connection, lease: &WriterLease) -> Option<bool> {
+    let record = read_holder_start(conn, lease)?;
+    let here = crate::pair_refresh::native_owner::ProcessStartDomain::capture()?;
+    if record.domain != here {
+        return None;
+    }
+    Some(observed_start_ticks(lease.holder_pid)? == record.start_ticks)
 }
 
 fn same_lease_acquisition(captured: &WriterLease, current: &WriterLease) -> bool {
@@ -450,12 +618,27 @@ fn holder_is_local(lease: &WriterLease) -> bool {
     ordinary_host_id().is_ok_and(|host| lease.holder_host == host)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HolderLiveness {
+    /// The holder runs, or may still run: a claimant must refuse.
+    Live,
+    /// No process has the local holder's PID.
+    Gone,
+    /// The local holder's PID now belongs to a process with another start
+    /// time, in the same boot and namespaces: the holder itself is gone.
+    GonePidReused,
+}
+
 /// Whether another claimant must refuse because this holder still owns the lease.
-fn lease_is_live(lease: &WriterLease) -> bool {
-    if holder_is_local(lease) {
-        is_process_alive(lease.holder_pid)
-    } else {
-        true
+fn holder_liveness(conn: &Connection, lease: &WriterLease) -> HolderLiveness {
+    if !holder_is_local(lease) {
+        return HolderLiveness::Live;
+    }
+    match holder_start_matches(conn, lease) {
+        Some(true) => HolderLiveness::Live,
+        Some(false) => HolderLiveness::GonePidReused,
+        None if is_process_alive(lease.holder_pid) => HolderLiveness::Live,
+        None => HolderLiveness::Gone,
     }
 }
 
@@ -475,8 +658,16 @@ fn renew_lease_tx(tx: &Connection, lease: &WriterLease) -> Result<(), DatabaseEr
 
 fn in_use_message(lease: &WriterLease) -> String {
     format!(
-        "Another RepoSync writer holds the data directory (host {}, PID {}, epoch {})",
-        lease.holder_host, lease.holder_pid, lease.epoch
+        "Another RepoSync writer holds the data directory (host {host}, PID {pid}, epoch {epoch}). \
+         The RepoSync process that last wrote here did not release the data directory, and \
+         this process cannot prove that it has stopped. Check that no RepoSync daemon or \
+         `reposync` command is still running against this data directory, on host {host} and \
+         on every other machine or container that mounts it, then start RepoSync again. If it \
+         still refuses, see \"Another RepoSync writer holds the data directory\" in \
+         docs/troubleshooting.md.",
+        host = lease.holder_host,
+        pid = lease.holder_pid,
+        epoch = lease.epoch
     )
 }
 
@@ -494,7 +685,7 @@ pub(crate) fn require_claimable_for_startup(tx: &Connection) -> Result<(), Datab
                 "invalid startup writer lease".into(),
             ));
         }
-        if lease_is_live(&lease) {
+        if holder_liveness(tx, &lease) == HolderLiveness::Live {
             return Err(DatabaseError::DataDirInUse(in_use_message(&lease)));
         }
     } else {
@@ -610,7 +801,13 @@ fn claim_lease_tx(tx: &Connection, host: &str, pid: u32) -> Result<u64, Database
     let now = Utc::now().to_rfc3339();
     let existing = read_lease(tx)?;
     if let Some(lease) = existing {
-        if lease.holder_host == host && lease.holder_pid == pid {
+        let liveness = holder_liveness(tx, &lease);
+        // The same host and PID is this holder renewing, unless the recorded
+        // start time proves an earlier process had this PID number.
+        if lease.holder_host == host
+            && lease.holder_pid == pid
+            && liveness != HolderLiveness::GonePidReused
+        {
             let renewed = WriterLease {
                 version: 1,
                 epoch: lease.epoch,
@@ -620,17 +817,27 @@ fn claim_lease_tx(tx: &Connection, host: &str, pid: u32) -> Result<u64, Database
                 renewed_at: now,
             };
             write_lease(tx, &renewed)?;
+            drop_holder_start_of_another_process(tx, &renewed)?;
             return Ok(lease.epoch);
         }
-        if lease_is_live(&lease) {
-            return Err(DatabaseError::DataDirInUse(in_use_message(&lease)));
+        match liveness {
+            HolderLiveness::Live => {
+                return Err(DatabaseError::DataDirInUse(in_use_message(&lease)));
+            }
+            HolderLiveness::Gone => warn!(
+                stale_host = %lease.holder_host,
+                stale_pid = lease.holder_pid,
+                stale_epoch = lease.epoch,
+                "taking over stale writer fence lease"
+            ),
+            HolderLiveness::GonePidReused => warn!(
+                stale_host = %lease.holder_host,
+                stale_pid = lease.holder_pid,
+                stale_epoch = lease.epoch,
+                "taking over stale writer fence lease: the holder's PID was reused by another \
+                 process, so the recorded holder no longer exists"
+            ),
         }
-        warn!(
-            stale_host = %lease.holder_host,
-            stale_pid = lease.holder_pid,
-            stale_epoch = lease.epoch,
-            "taking over stale writer fence lease"
-        );
     }
     crate::db::pair_refresh_operations::require_no_authenticated_startup_hold(tx)?;
     let floor = crate::db::pair_refresh_operations::authenticated_refresh_epoch_floor(tx)?;
@@ -638,17 +845,16 @@ fn claim_lease_tx(tx: &Connection, host: &str, pid: u32) -> Result<u64, Database
     let epoch = previous
         .checked_add(1)
         .ok_or_else(|| DatabaseError::WriterFenced("writer epoch exhausted".into()))?;
-    write_lease(
-        tx,
-        &WriterLease {
-            version: 1,
-            epoch,
-            holder_pid: pid,
-            holder_host: host.into(),
-            acquired_at: now.clone(),
-            renewed_at: now,
-        },
-    )?;
+    let acquired = WriterLease {
+        version: 1,
+        epoch,
+        holder_pid: pid,
+        holder_host: host.into(),
+        acquired_at: now.clone(),
+        renewed_at: now,
+    };
+    write_lease(tx, &acquired)?;
+    store_holder_start(tx, &acquired)?;
     Ok(epoch)
 }
 
@@ -750,12 +956,10 @@ fn release_lease_if_current(
     pid: u32,
 ) -> Result<(), DatabaseError> {
     db.transaction(|tx| {
-        let lease = read_lease(tx)?;
-        if lease
-            .as_ref()
-            .is_some_and(|l| l.epoch == epoch && l.holder_host == host && l.holder_pid == pid)
+        if let Some(lease) = read_lease(tx)?
+            .filter(|l| l.epoch == epoch && l.holder_host == host && l.holder_pid == pid)
         {
-            delete_lease(tx, epoch)?;
+            delete_lease_and_its_holder_start(tx, &lease)?;
         }
         Ok(())
     })
@@ -1143,6 +1347,410 @@ pub(crate) mod tests {
             "RELIABILITY_EVIDENCE {}",
             serde_json::json!({"case":"64FENC_CLEAN_RELEASE","reclaimed":true})
         );
+    }
+}
+
+/// A lease held on this host whose PID is alive: taken over only when the
+/// recorded start identity proves the PID now belongs to another process.
+#[cfg(all(test, target_os = "linux"))]
+mod holder_start_tests {
+    use super::*;
+    use crate::pair_refresh::native_owner::{process_start_ticks, ProcessStartDomain};
+
+    struct Ctx {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        dir: tempfile::TempDir,
+        db: Database,
+    }
+
+    fn ctx() -> Ctx {
+        let lock = tests::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_process_identity();
+        TEST_START_UNREADABLE.with(|flag| flag.set(false));
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::new(dir.path().join("reposync.db")).unwrap();
+        db.initialize().unwrap();
+        Ctx {
+            _lock: lock,
+            dir,
+            db,
+        }
+    }
+
+    /// An unrelated live process standing in for whatever got the holder's PID.
+    struct Child(std::process::Child);
+    impl Child {
+        fn spawn() -> Self {
+            Self(
+                std::process::Command::new("sleep")
+                    .arg("60")
+                    .spawn()
+                    .unwrap(),
+            )
+        }
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+        fn stop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    impl Drop for Child {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    const HELD_EPOCH: u64 = 5;
+
+    /// A lease left behind by an unclean stop of a holder on this host.
+    fn leave_lease(db: &Database, pid: u32) -> WriterLease {
+        let lease = WriterLease {
+            version: 1,
+            epoch: HELD_EPOCH,
+            holder_pid: pid,
+            holder_host: local_host_id(),
+            acquired_at: "2026-12-01T00:00:00+00:00".into(),
+            renewed_at: "2026-12-01T00:00:05+00:00".into(),
+        };
+        db.set_state(LEASE_KEY, &serde_json::to_string(&lease).unwrap())
+            .unwrap();
+        lease
+    }
+
+    fn start_record(lease: &WriterLease, start_ticks: u64) -> serde_json::Value {
+        serde_json::to_value(HolderStart {
+            version: HOLDER_START_VERSION,
+            epoch: lease.epoch,
+            holder_pid: lease.holder_pid,
+            holder_host: lease.holder_host.clone(),
+            acquired_at: lease.acquired_at.clone(),
+            domain: ProcessStartDomain::capture().expect("standard Linux start domain"),
+            start_ticks,
+        })
+        .unwrap()
+    }
+
+    fn put_record(db: &Database, record: &serde_json::Value) {
+        db.set_state(HOLDER_START_KEY, &record.to_string()).unwrap();
+    }
+
+    fn startup_check(db: &Database) -> Result<(), DatabaseError> {
+        require_claimable_for_startup(&db.conn())
+    }
+
+    fn claim_here(ctx: &Ctx) -> Result<WriterFenceGuard, DatabaseError> {
+        claim(&ctx.db, ctx.dir.path())
+    }
+
+    fn assert_refused(ctx: &Ctx, lease: &WriterLease) {
+        let before = ctx.db.get_state(LEASE_KEY).unwrap();
+        for error in [
+            startup_check(&ctx.db).unwrap_err(),
+            claim_here(ctx).unwrap_err(),
+        ] {
+            assert!(matches!(error, DatabaseError::DataDirInUse(_)), "{error}");
+            let text = error.to_string();
+            assert!(
+                text.starts_with(&format!(
+                    "Another RepoSync writer holds the data directory (host {}, PID {}, epoch {})",
+                    lease.holder_host, lease.holder_pid, lease.epoch
+                )),
+                "{text}"
+            );
+            assert!(
+                text.contains("did not release the data directory"),
+                "{text}"
+            );
+            assert!(text.contains("docs/troubleshooting.md"), "{text}");
+        }
+        assert_eq!(ctx.db.get_state(LEASE_KEY).unwrap(), before);
+    }
+
+    fn assert_taken_over(ctx: &Ctx) -> WriterFenceGuard {
+        startup_check(&ctx.db).unwrap();
+        let guard = claim_here(ctx).unwrap();
+        assert_eq!(guard.epoch(), HELD_EPOCH + 1);
+        let lease = read_lease(&ctx.db.conn()).unwrap().unwrap();
+        assert_eq!(lease.epoch, HELD_EPOCH + 1);
+        assert_eq!(lease.holder_pid, std::process::id());
+        guard
+    }
+
+    #[test]
+    fn live_pid_with_another_recorded_start_time_is_taken_over() {
+        let ctx = ctx();
+        let child = Child::spawn();
+        let lease = leave_lease(&ctx.db, child.pid());
+        let actual = process_start_ticks(child.pid()).unwrap();
+        // The holder that wrote the lease started at another time than the
+        // process that has its PID now.
+        put_record(&ctx.db, &start_record(&lease, actual + 1));
+        assert!(is_process_alive(child.pid()));
+        let _guard = assert_taken_over(&ctx);
+        // The new holder recorded its own start identity for the new epoch.
+        let current = read_lease(&ctx.db.conn()).unwrap().unwrap();
+        let recorded = read_holder_start(&ctx.db.conn(), &current).unwrap();
+        assert_eq!(
+            Some(recorded.start_ticks),
+            process_start_ticks(std::process::id())
+        );
+    }
+
+    #[test]
+    fn live_pid_with_the_recorded_start_time_is_refused_until_it_exits() {
+        let ctx = ctx();
+        let mut child = Child::spawn();
+        let lease = leave_lease(&ctx.db, child.pid());
+        put_record(
+            &ctx.db,
+            &start_record(&lease, process_start_ticks(child.pid()).unwrap()),
+        );
+        assert_refused(&ctx, &lease);
+        child.stop();
+        let _guard = assert_taken_over(&ctx);
+    }
+
+    #[test]
+    fn live_pid_without_a_recorded_start_time_is_refused_as_before() {
+        let ctx = ctx();
+        let mut child = Child::spawn();
+        let lease = leave_lease(&ctx.db, child.pid());
+        assert!(ctx.db.get_state(HOLDER_START_KEY).unwrap().is_none());
+        assert_refused(&ctx, &lease);
+        // A dead PID is stale as before, with or without a record.
+        child.stop();
+        let _guard = assert_taken_over(&ctx);
+    }
+
+    #[test]
+    fn dead_pid_is_taken_over_whatever_was_recorded() {
+        let ctx = ctx();
+        let lease = leave_lease(&ctx.db, 4_194_304);
+        put_record(&ctx.db, &start_record(&lease, 7));
+        let _guard = assert_taken_over(&ctx);
+    }
+
+    #[test]
+    fn unreadable_live_start_time_is_refused() {
+        let ctx = ctx();
+        let child = Child::spawn();
+        let lease = leave_lease(&ctx.db, child.pid());
+        let actual = process_start_ticks(child.pid()).unwrap();
+        put_record(&ctx.db, &start_record(&lease, actual + 1));
+        TEST_START_UNREADABLE.with(|flag| flag.set(true));
+        assert_refused(&ctx, &lease);
+        TEST_START_UNREADABLE.with(|flag| flag.set(false));
+        let _guard = assert_taken_over(&ctx);
+    }
+
+    #[test]
+    fn start_time_from_another_boot_or_namespace_is_refused() {
+        let ctx = ctx();
+        let child = Child::spawn();
+        let lease = leave_lease(&ctx.db, child.pid());
+        let mismatched = start_record(&lease, process_start_ticks(child.pid()).unwrap() + 1);
+        for (field, value) in [
+            ("boot_digest", "0".repeat(64)),
+            ("pid_namespace", "4:4026539999".to_string()),
+            ("time_namespace", "4:4026539998".to_string()),
+            ("platform", "macos".to_string()),
+        ] {
+            let mut record = mismatched.clone();
+            record["domain"][field] = value.into();
+            put_record(&ctx.db, &record);
+            assert_refused(&ctx, &lease);
+        }
+        put_record(&ctx.db, &mismatched);
+        let _guard = assert_taken_over(&ctx);
+    }
+
+    #[test]
+    fn record_for_another_acquisition_or_format_is_ignored() {
+        let ctx = ctx();
+        let child = Child::spawn();
+        let lease = leave_lease(&ctx.db, child.pid());
+        let mismatched = start_record(&lease, process_start_ticks(child.pid()).unwrap() + 1);
+        let edits: [(&str, serde_json::Value); 6] = [
+            ("epoch", (HELD_EPOCH - 1).into()),
+            ("holder_pid", (child.pid() + 1).into()),
+            ("holder_host", "another-host".into()),
+            ("acquired_at", "2026-11-30T00:00:00+00:00".into()),
+            ("version", 2.into()),
+            ("added_by_a_newer_binary", true.into()),
+        ];
+        for (field, value) in edits {
+            let mut record = mismatched.clone();
+            record[field] = value;
+            put_record(&ctx.db, &record);
+            assert_refused(&ctx, &lease);
+        }
+        ctx.db
+            .set_state(HOLDER_START_KEY, "not-a-start-record")
+            .unwrap();
+        assert_refused(&ctx, &lease);
+        put_record(&ctx.db, &mismatched);
+        let _guard = assert_taken_over(&ctx);
+    }
+
+    /// `kill(tid, 0)` succeeds for a thread id, so a daemon's own worker
+    /// thread can have the PID number of the previous daemon.
+    #[test]
+    fn holder_pid_that_is_now_a_thread_of_this_process_is_taken_over() {
+        let ctx = ctx();
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            // SAFETY: gettid has no arguments and cannot fail.
+            tid_tx
+                .send(unsafe { libc::syscall(libc::SYS_gettid) } as u32)
+                .unwrap();
+            let _ = stop_rx.recv();
+        });
+        let tid = tid_rx.recv().unwrap();
+        assert_ne!(tid, std::process::id());
+        assert!(is_process_alive(tid));
+        let lease = leave_lease(&ctx.db, tid);
+        assert_refused(&ctx, &lease);
+        let thread_start = process_start_ticks(tid).unwrap();
+        put_record(&ctx.db, &start_record(&lease, thread_start + 1));
+        let _guard = assert_taken_over(&ctx);
+        drop(stop_tx);
+        thread.join().unwrap();
+    }
+
+    fn stored_record(db: &Database) -> Option<(String, String)> {
+        db.conn()
+            .query_row(
+                "SELECT value,updated_at FROM kv_state WHERE key=?1",
+                [HOLDER_START_KEY],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+            .unwrap()
+    }
+
+    #[test]
+    fn own_pid_number_from_an_earlier_process_is_taken_over_not_renewed() {
+        let ctx = ctx();
+        let own = process_start_ticks(std::process::id()).unwrap();
+        let renew = |ctx: &Ctx| {
+            let guard = claim_here(ctx).unwrap();
+            assert_eq!(guard.epoch(), HELD_EPOCH);
+            // Keep the lease for the checks that follow.
+            std::mem::forget(guard);
+            clear_process_identity();
+        };
+
+        // No record: the same host and PID renews the same epoch, as before,
+        // and the renewal does not add a record.
+        leave_lease(&ctx.db, std::process::id());
+        assert!(matches!(
+            startup_check(&ctx.db).unwrap_err(),
+            DatabaseError::DataDirInUse(_)
+        ));
+        renew(&ctx);
+        assert_eq!(stored_record(&ctx.db), None);
+
+        // This process's own start time: it is the holder, renewing.
+        let lease = leave_lease(&ctx.db, std::process::id());
+        put_record(&ctx.db, &start_record(&lease, own));
+        let mine = stored_record(&ctx.db);
+        renew(&ctx);
+        assert_eq!(stored_record(&ctx.db), mine);
+
+        // A record from another PID namespace proves nothing, so this is still
+        // the old renewal. The record must not go on describing the lease as
+        // if it were this process's.
+        let lease = leave_lease(&ctx.db, std::process::id());
+        let mut elsewhere = start_record(&lease, own + 1);
+        elsewhere["domain"]["pid_namespace"] = "4:4026539999".into();
+        put_record(&ctx.db, &elsewhere);
+        renew(&ctx);
+        assert_eq!(stored_record(&ctx.db), None);
+
+        // Another start time here: an earlier process had this PID number.
+        let lease = leave_lease(&ctx.db, std::process::id());
+        put_record(&ctx.db, &start_record(&lease, own + 1));
+        let _guard = assert_taken_over(&ctx);
+        let current = read_lease(&ctx.db.conn()).unwrap().unwrap();
+        assert_eq!(
+            read_holder_start(&ctx.db.conn(), &current).map(|record| record.start_ticks),
+            Some(own)
+        );
+    }
+
+    #[test]
+    fn start_identity_is_written_once_per_acquisition_and_released_with_the_lease() {
+        let ctx = ctx();
+        // A record no lease refers to (left by a binary that does not know
+        // the row) neither blocks startup nor survives the next claim.
+        ctx.db.set_state(HOLDER_START_KEY, "left-behind").unwrap();
+        startup_check(&ctx.db).unwrap();
+        {
+            let guard = claim_here(&ctx).unwrap();
+            let raw = ctx.db.get_state(LEASE_KEY).unwrap().unwrap();
+            let lease = parse_lease(&raw).unwrap();
+            let recorded = read_holder_start(&ctx.db.conn(), &lease).unwrap();
+            assert_eq!(recorded.epoch, guard.epoch());
+            assert_eq!(
+                Some(recorded.start_ticks),
+                process_start_ticks(std::process::id())
+            );
+            // The rows older binaries read keep their exact shape.
+            assert_eq!(raw, serde_json::to_string(&lease).unwrap());
+            let native: NativeLease =
+                serde_json::from_str(&ctx.db.get_state(NATIVE_LEASE_KEY).unwrap().unwrap())
+                    .unwrap();
+            assert_eq!(native.lease, lease);
+
+            // Renewals do not rewrite the record.
+            let acquired = stored_record(&ctx.db);
+            ctx.db.transaction(require_current).unwrap();
+            let again = claim_here(&ctx).unwrap();
+            assert_eq!(again.epoch(), guard.epoch());
+            std::mem::forget(again);
+            assert_eq!(stored_record(&ctx.db), acquired);
+        }
+        assert_eq!(stored_record(&ctx.db), None);
+        assert!(read_lease(&ctx.db.conn()).unwrap().is_none());
+
+        // A holder that cannot record its start (here: not this process)
+        // leaves no record behind, not even an older one.
+        ctx.db.set_state(HOLDER_START_KEY, "left-behind").unwrap();
+        let other = claim_with_identity(&ctx.db, ctx.dir.path(), "host-a", 10_021).unwrap();
+        assert_eq!(stored_record(&ctx.db), None);
+        drop(other);
+    }
+
+    /// Authenticated recovery writes its lease through the same store. It
+    /// neither records a start identity nor disturbs one.
+    #[test]
+    fn lease_store_used_by_recovery_and_renewal_never_touches_the_record() {
+        let ctx = ctx();
+        let guard = claim_here(&ctx).unwrap();
+        let before = stored_record(&ctx.db);
+        assert!(before.is_some());
+        let held = read_lease(&ctx.db.conn()).unwrap().unwrap();
+        let native = crate::pair_refresh::native_owner::NativeProcessOwner::capture()
+            .expect("standard Linux native identity");
+        let recovery = WriterLease {
+            version: 1,
+            epoch: held.epoch + 1,
+            holder_pid: std::process::id(),
+            holder_host: "pair-refresh-native-fixture".into(),
+            acquired_at: "2026-12-02T00:00:00+00:00".into(),
+            renewed_at: "2026-12-02T00:00:00+00:00".into(),
+        };
+        ctx.db
+            .immediate_transaction(|tx| write_lease_requiring_owner(tx, &recovery, Some(&native)))
+            .unwrap();
+        assert_eq!(stored_record(&ctx.db), before);
+        // It names the superseded acquisition, so it says nothing about this lease.
+        assert_eq!(read_holder_start(&ctx.db.conn(), &recovery), None);
+        std::mem::forget(guard);
+        clear_process_identity();
     }
 }
 
