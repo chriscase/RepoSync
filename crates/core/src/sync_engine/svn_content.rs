@@ -501,6 +501,12 @@ pub(super) fn write_revision_content(
     }
     for dir in &content.deleted_dirs {
         validate(dir)?;
+        // The directory of a submodule entry is the entry's own, empty as it
+        // is in this checkout: removing it would make Git report the entry as
+        // deleted. Nothing at or below one is this revision's to remove.
+        if gitlink_at_or_above(&index, dir).is_some() {
+            continue;
+        }
         let target = repo_path.join(dir);
         if std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_dir()) {
             // Files Git holds that SVN never had keep their directory.
@@ -1872,6 +1878,36 @@ mod tests {
                 .filter(|line| line.starts_with("160000"))
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// SVN deletes a directory where Git holds a submodule entry, or one
+    /// inside it: the entry's directory stays, so Git still reports the
+    /// checkout equal to its commit, and nothing is staged.
+    #[test]
+    fn a_deleted_directory_never_removes_a_submodule_directory() {
+        let (repo, _) = repo_with_submodule_entries();
+        let root = repo.path();
+        std::fs::create_dir(root.join("dir/mod/deep")).unwrap();
+        let mut content = content_of(tempfile::tempdir().unwrap(), &[]);
+        content.deleted_files = vec!["sub/a.txt".to_string()];
+        content.deleted_dirs = vec![
+            "dir/mod/deep".to_string(),
+            "dir/mod".to_string(),
+            "sub".to_string(),
+        ];
+        let mut created = WrittenPaths::default();
+        write_revision_content(root, &content, &mut created).unwrap();
+        for kept in ["sub", "dir/mod", "dir/mod/deep"] {
+            assert!(root.join(kept).is_dir(), "{kept}");
+        }
+        stage_revision_paths(root, &content, false).unwrap();
+        assert!(!index_differs(root).unwrap());
+        assert_eq!(git(root, &["status", "--porcelain"]), "");
+        // A directory that is not a submodule's is still removed when empty.
+        std::fs::create_dir(root.join("empty")).unwrap();
+        content.deleted_dirs = vec!["empty".to_string()];
+        write_revision_content(root, &content, &mut created).unwrap();
+        assert!(!root.join("empty").exists());
     }
 
     /// A revision with a file at or inside a submodule entry is refused before
