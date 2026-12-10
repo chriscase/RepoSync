@@ -82,6 +82,8 @@ fn write_decided_content(
     }
     let status = std::process::Command::new("git")
         .current_dir(repo_path)
+        // The status runs the Git LFS clean filter, which must write no hooks.
+        .args(crate::lfs::NO_HOOKS_GIT_OPTIONS)
         .args(["status", "--porcelain", "--untracked-files=all"])
         .output()
         .map_err(io)?;

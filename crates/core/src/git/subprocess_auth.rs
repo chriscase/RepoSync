@@ -520,7 +520,7 @@ impl GitHttpAuth {
 }
 
 /// A hooks path under which no hook can exist.
-const NO_HOOKS_PATH: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+pub(crate) const NO_HOOKS_PATH: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
 /// The parts of an HTTP(S) URL that make its origin.
 struct HttpOrigin {

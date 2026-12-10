@@ -258,7 +258,10 @@ pub(crate) fn inspect_fetched_history_with_refresh_baseline(
         _ => blocked!("unknown_local_tip", "bridge HEAD is missing or unreadable"),
     };
     l = Some(local.clone());
+    // The status runs the Git LFS clean filter, which must write no hooks.
     let status = match run(&[
+        crate::lfs::NO_HOOKS_GIT_OPTIONS[0],
+        crate::lfs::NO_HOOKS_GIT_OPTIONS[1],
         "--no-optional-locks",
         "status",
         "--porcelain",
@@ -273,8 +276,7 @@ pub(crate) fn inspect_fetched_history_with_refresh_baseline(
     };
     // A file Git stores whole under a Git LFS rule shows as modified without
     // anyone having changed it; that is the remote's own history, not local work.
-    if !status.stdout.is_empty()
-        && !crate::lfs::status_is_only_unconverted_lfs(path, &status.stdout)
+    if !status.stdout.is_empty() && !crate::lfs::status_is_only_unfiltered_lfs(path, &status.stdout)
     {
         blocked!(
             "local_dirty",

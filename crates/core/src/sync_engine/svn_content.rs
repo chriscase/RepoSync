@@ -518,10 +518,15 @@ pub(super) fn write_revision_content(
     Ok(())
 }
 
+/// `git` in the pair's checkout for staging and comparing. These commands run
+/// the Git LFS clean filter, so they carry
+/// [`crate::lfs::NO_HOOKS_GIT_OPTIONS`]: Git LFS would otherwise write its
+/// hooks, into a shared hooks directory when one is configured.
 fn git_output(repo_path: &Path, args: &[&str], stdin: Option<&[u8]>) -> std::io::Result<Vec<u8>> {
     let mut command = Command::new("git");
     command
         .current_dir(repo_path)
+        .args(crate::lfs::NO_HOOKS_GIT_OPTIONS)
         .args(args)
         .stdin(if stdin.is_some() {
             Stdio::piped()
@@ -638,102 +643,165 @@ fn blob_holds(blob: &[u8], node: &Path) -> std::io::Result<bool> {
     Ok(same || is_lfs_pointer_for(blob, node)?)
 }
 
-/// The Git LFS objects `commit` holds for `lfs_paths`, the written files Git's
-/// attributes give to Git LFS.
+/// Why a local commit's Git LFS content cannot be published.
+pub(super) enum LfsCommitRefusal {
+    /// A file under a Git LFS rule is in the commit as something other than
+    /// the pointer for its content: the checkout's LFS filter is not Git LFS's.
+    NotPointer(String),
+    /// SVN itself holds Git LFS pointer text at a path under a Git LFS rule.
+    /// The clean filter leaves such text as it is.
+    SvnHoldsPointerText(String),
+}
+
+/// The Git LFS objects the local commit `commit` needs on the remote.
 ///
-/// Each of those paths must be in the commit as the pointer for exactly the bytes
-/// SVN stores, with its object in the checkout's local LFS store at the pointer's
-/// size. A path committed as the bytes themselves is named in the error.
+/// Two things are checked. With `content` (an SVN revision's files), each of
+/// `lfs_paths`, the written files Git's attributes give to Git LFS, must be in
+/// the commit as the pointer for exactly the bytes SVN stores. And every regular
+/// file the commit changes on a path under a Git LFS rule, whoever wrote it (an
+/// SVN revision, decided conflict content, or `git add` converting a file Git
+/// still stored whole), must be a complete pointer, or empty, which Git LFS
+/// stores as it is. Each pointer's object must be in the checkout's local LFS
+/// store at the pointer's size.
 pub(super) fn committed_lfs_objects(
     repo_path: &Path,
     commit: &str,
-    content: &RevisionContent,
+    content: Option<&RevisionContent>,
     lfs_paths: &[String],
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<String>, LfsCommitRefusal> {
+    let broken = LfsCommitRefusal::NotPointer;
     let repo = git2::Repository::open(repo_path)
-        .map_err(|error| format!("cannot open the Git checkout: {error}"))?;
+        .map_err(|error| broken(format!("cannot open the Git checkout: {error}")))?;
     let tree = git2::Oid::from_str(commit)
         .and_then(|oid| repo.find_commit(oid))
         .and_then(|commit| commit.tree())
-        .map_err(|error| format!("cannot read Git commit {commit}: {error}"))?;
+        .map_err(|error| broken(format!("cannot read Git commit {commit}: {error}")))?;
+    let local_object = |path: &str, pointer: &crate::lfs::LfsPointer| {
+        let object = crate::lfs::local_lfs_object_path(repo_path, &pointer.oid);
+        if std::fs::metadata(&object).is_ok_and(|meta| meta.is_file() && meta.len() == pointer.size)
+        {
+            Ok(())
+        } else {
+            Err(broken(format!(
+                "the Git LFS object {} for '{path}' is not in the checkout's local store",
+                pointer.oid
+            )))
+        }
+    };
     let mut oids = BTreeSet::new();
     for path in lfs_paths {
-        let Some((_, node)) = content.files.iter().find(|(written, _)| written == path) else {
-            return Err(format!("'{path}' is not a file this revision wrote"));
+        let Some((_, node)) =
+            content.and_then(|content| content.files.iter().find(|(written, _)| written == path))
+        else {
+            return Err(broken(format!(
+                "'{path}' is not a file this revision wrote"
+            )));
         };
         let blob = tree
             .get_path(Path::new(path))
             .and_then(|entry| repo.find_blob(entry.id()))
-            .map_err(|error| format!("'{path}' could not be read from the Git commit: {error}"))?;
-        let is_pointer = is_lfs_pointer_for(blob.content(), node)
-            .map_err(|error| format!("'{path}' could not be compared: {error}"))?;
+            .map_err(|error| {
+                broken(format!(
+                    "'{path}' could not be read from the Git commit: {error}"
+                ))
+            })?;
+        let compared =
+            |error: std::io::Error| broken(format!("'{path}' could not be compared: {error}"));
+        let is_pointer = is_lfs_pointer_for(blob.content(), node).map_err(compared)?;
         let pointer = crate::lfs::canonical_lfs_pointer(blob.content()).filter(|_| is_pointer);
         let Some(pointer) = pointer else {
-            return Err(format!(
+            // The clean filter leaves text it reads as a pointer as it is: the
+            // commit then holds SVN's own bytes, and they are pointer text.
+            let unchanged_pointer_text = !blob.content().is_empty()
+                && crate::lfs::may_be_lfs_pointer(blob.content())
+                && match open_exported(node).map_err(compared)? {
+                    ExportedNode::Link(_) => false,
+                    ExportedNode::File(mut source) => {
+                        let mut bytes = Vec::new();
+                        source
+                            .by_ref()
+                            .take(blob.content().len() as u64 + 1)
+                            .read_to_end(&mut bytes)
+                            .map_err(compared)?;
+                        bytes == blob.content()
+                    }
+                }
+                && (crate::lfs::begins_like_lfs_pointer(blob.content())
+                    || crate::lfs::git_lfs_reads_as_pointer(repo_path, blob.content(), None)
+                        .unwrap_or(false));
+            if unchanged_pointer_text {
+                return Err(LfsCommitRefusal::SvnHoldsPointerText(format!(
+                    "'{path}' holds Git LFS pointer text in SVN itself ({} bytes), and a rule in Git's .gitattributes gives that path to Git LFS",
+                    blob.content().len()
+                )));
+            }
+            return Err(broken(format!(
                 "'{path}' has the Git LFS attribute and was committed as a file of {} bytes that is not the Git LFS pointer for SVN's content",
                 blob.content().len()
-            ));
+            )));
         };
-        let object = crate::lfs::local_lfs_object_path(repo_path, &pointer.oid);
-        if !std::fs::metadata(&object)
-            .is_ok_and(|meta| meta.is_file() && meta.len() == pointer.size)
-        {
-            return Err(format!(
-                "the Git LFS object {} for '{path}' is not in the checkout's local store",
-                pointer.oid
-            ));
-        }
+        local_object(path, &pointer)?;
         oids.insert(pointer.oid);
     }
-    // `git add` also converts a file that an LFS rule covers and that Git still
-    // stored whole. Its object goes to the remote with the others.
-    let parent_tree = repo
-        .find_commit(git2::Oid::from_str(commit).map_err(|error| error.to_string())?)
+    // Everything else the commit changed: decided conflict content, and files
+    // that an LFS rule covers and that Git still stored whole, which `git add`
+    // converts. Their objects go to the remote with the others.
+    let parent_tree = git2::Oid::from_str(commit)
+        .and_then(|oid| repo.find_commit(oid))
         .and_then(|commit| commit.parent(0))
         .and_then(|parent| parent.tree())
         .ok();
     let diff = repo
         .diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)
-        .map_err(|error| format!("cannot compare Git commit {commit} with its parent: {error}"))?;
-    let mut others: Vec<(String, crate::lfs::LfsPointer)> = Vec::new();
+        .map_err(|error| {
+            broken(format!(
+                "cannot compare Git commit {commit} with its parent: {error}"
+            ))
+        })?;
+    let mut others: Vec<(String, Vec<u8>)> = Vec::new();
     for delta in diff.deltas() {
         let file = delta.new_file();
         let Some(path) = file.path().and_then(Path::to_str) else {
             continue;
         };
-        if file.id().is_zero() || lfs_paths.iter().any(|known| known == path) {
+        if file.id().is_zero()
+            || !matches!(
+                file.mode(),
+                git2::FileMode::Blob | git2::FileMode::BlobExecutable
+            )
+            || lfs_paths.iter().any(|known| known == path)
+        {
             continue;
         }
         let Ok(blob) = repo.find_blob(file.id()) else {
             continue;
         };
-        if let Some(pointer) = crate::lfs::canonical_lfs_pointer(blob.content()) {
-            others.push((path.to_string(), pointer));
+        if !blob.content().is_empty() {
+            others.push((path.to_string(), blob.content().to_vec()));
         }
     }
     if !others.is_empty() {
         let paths: Vec<String> = others.iter().map(|(path, _)| path.clone()).collect();
-        let filters = crate::lfs::checkout_filter_attributes(repo_path, &paths)?;
-        for (path, pointer) in others {
+        let filters = crate::lfs::checkout_filter_attributes(repo_path, &paths).map_err(broken)?;
+        for (path, blob) in others {
             if filters.get(&path).map(String::as_str) != Some("lfs") {
-                // Pointer text SVN itself holds, under no LFS rule: literal text.
+                // No LFS rule: a file that holds pointer text is literal text.
                 continue;
             }
-            let object = crate::lfs::local_lfs_object_path(repo_path, &pointer.oid);
-            if !std::fs::metadata(&object)
-                .is_ok_and(|meta| meta.is_file() && meta.len() == pointer.size)
-            {
-                return Err(format!(
-                    "the Git LFS object {} for '{path}' is not in the checkout's local store",
-                    pointer.oid
-                ));
-            }
+            let Some(pointer) = crate::lfs::canonical_lfs_pointer(&blob) else {
+                return Err(broken(format!(
+                    "'{path}' has the Git LFS attribute and was committed as a file of {} bytes that is not a Git LFS pointer",
+                    blob.len()
+                )));
+            };
+            local_object(&path, &pointer)?;
             oids.insert(pointer.oid);
         }
     }
     Ok(oids.into_iter().collect())
 }
 
+/// The first way in which `commit` does not hold the revision's content, in words.
 ///
 /// `None` means every changed file is in the commit as a regular file whose stored bytes
 /// are SVN's (or the Git LFS pointer for them) and whose executable bit is SVN's
@@ -1019,6 +1087,75 @@ mod tests {
         assert!(!blob_holds(&pointer(&oid, bytes.len() + 1), &node).unwrap());
         assert!(!blob_holds(&pointer(&"0".repeat(64), bytes.len()), &node).unwrap());
         assert!(blob_holds(&bytes, &node).unwrap());
+    }
+
+    /// A commit that carries no SVN revision content (decided conflict content)
+    /// is checked like any other: a changed file under a Git LFS rule must be a
+    /// complete pointer with its object in the local store, which is then named
+    /// for upload, and a file committed whole there is refused.
+    #[test]
+    fn a_commit_without_revision_content_still_names_its_lfs_objects() {
+        if !crate::lfs::git_lfs_available_for_test("a_commit_without_revision_content") {
+            return;
+        }
+        let repo = tempfile::tempdir().unwrap();
+        git(repo.path(), &["init", "-q"]);
+        git(repo.path(), &["config", "user.name", "Fixture"]);
+        git(
+            repo.path(),
+            &["config", "user.email", "fixture@example.invalid"],
+        );
+        git(repo.path(), &["config", "commit.gpgsign", "false"]);
+        std::fs::write(
+            repo.path().join(".gitattributes"),
+            "*.bin filter=lfs -text\n",
+        )
+        .unwrap();
+        git(repo.path(), &["add", "."]);
+        git(repo.path(), &["commit", "-q", "-m", "rule"]);
+
+        // Without Git LFS's filter the decided content is committed whole.
+        std::fs::write(repo.path().join("decided.bin"), b"decided content\n").unwrap();
+        std::fs::write(repo.path().join("notes.txt"), b"version https://git-lfs.github.com/spec/v1\noid sha256:0000000000000000000000000000000000000000000000000000000000000000\nsize 1\n").unwrap();
+        git(
+            repo.path(),
+            &[
+                "-c",
+                "filter.lfs.clean=",
+                "-c",
+                "filter.lfs.process=",
+                "-c",
+                "filter.lfs.required=false",
+                "add",
+                ".",
+            ],
+        );
+        git(repo.path(), &["commit", "-q", "-m", "whole"]);
+        let whole = git(repo.path(), &["rev-parse", "HEAD"]);
+        match committed_lfs_objects(repo.path(), whole.trim(), None, &[]) {
+            Err(LfsCommitRefusal::NotPointer(reason)) => {
+                assert!(reason.contains("decided.bin"), "{reason}")
+            }
+            _ => panic!("a file committed whole under an LFS rule was accepted"),
+        }
+
+        // With it, the commit holds the pointer and the object is local. The
+        // text file that holds pointer text is under no rule: it names nothing.
+        git(repo.path(), &["reset", "-q", "--hard", "HEAD~1"]);
+        crate::lfs::ensure_bridge_lfs(repo.path(), None).unwrap();
+        std::fs::write(repo.path().join("decided.bin"), b"decided content\n").unwrap();
+        std::fs::write(repo.path().join("notes.txt"), b"version https://git-lfs.github.com/spec/v1\noid sha256:0000000000000000000000000000000000000000000000000000000000000000\nsize 1\n").unwrap();
+        git(repo.path(), &["add", "."]);
+        git(repo.path(), &["commit", "-q", "-m", "pointer"]);
+        let pointer = git(repo.path(), &["rev-parse", "HEAD"]);
+        let oids = committed_lfs_objects(repo.path(), pointer.trim(), None, &[])
+            .unwrap_or_else(|_| panic!("the pointer commit was refused"));
+        assert_eq!(
+            oids,
+            vec![hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+                b"decided content\n"
+            ))]
+        );
     }
 
     /// An SVN link is a Git link with the same target, whatever the target is, and a

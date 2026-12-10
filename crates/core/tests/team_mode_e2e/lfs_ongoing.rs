@@ -901,6 +901,17 @@ async fn an_svn_revision_converts_a_file_git_stored_whole_under_an_lfs_rule() {
     assert_eq!(remote_blob(&pair, "sprite.bin"), bytes);
     // That report is not local work: the pair goes on, and a repeat is idle.
     assert_quiet(&pair, "unconverted file").await;
+    // Git reports the file when it compares it, which it does whenever the
+    // file's timestamp is not older than the index. The engine's reset runs no
+    // filter and does not rewrite the file, so the file is written again here,
+    // with the same bytes, to bring that comparison about.
+    std::fs::write(pair.bridge.join("sprite.bin"), &bytes).unwrap();
+    assert_eq!(
+        git_output(&pair.bridge, &["status", "--porcelain"]),
+        "M sprite.bin",
+        "Git reports the unconverted file as modified"
+    );
+    assert_quiet(&pair, "unconverted file reported as modified").await;
 
     // The next SVN revision is committed with `git add`, which converts the
     // file as it would for any committer. Its object reaches the remote too.
@@ -912,4 +923,700 @@ async fn an_svn_revision_converts_a_file_git_stored_whole_under_an_lfs_rule() {
     assert_pointer_with_object(&pair, &remote, "sprite.bin", "converted");
     assert_sides_equal_through_remote_lfs(&pair, &remote, "converted");
     assert_quiet(&pair, "converted").await;
+}
+
+// ---------------------------------------------------------------------------
+// The checkout never smudges: what each kind of blob gives SVN, decided before
+// the checkout moves
+// ---------------------------------------------------------------------------
+
+/// Skip exactly `held`, which must be the oldest pending commit the service offers.
+fn skip_held(pair: &QualifiedPair, held: &str) {
+    use reposync_core::skip_commit::{build_skip_context, execute_exact_skip, SkipCommitRequest};
+    let tip = remote_tip(pair);
+    let context = build_skip_context(pair.engine.db(), &pair.repo_id, &pair.bridge, Some(&tip))
+        .unwrap_or_else(|refusal| panic!("no skip context: {}", refusal.message()));
+    assert_eq!(
+        context
+            .pending_commits
+            .iter()
+            .find(|commit| !commit.excluded)
+            .map(|commit| commit.sha.as_str()),
+        Some(held),
+        "the held commit is the first one offered for a skip"
+    );
+    execute_exact_skip(
+        pair.engine.db(),
+        &pair.repo_id,
+        &pair.bridge,
+        &tip,
+        None,
+        &SkipCommitRequest {
+            pinned_cursor: context.pinned_cursor,
+            selected_commits: vec![held.to_string()],
+            expected_remote_tip: tip.clone(),
+            expected_bridge_tip: None,
+            reason: "the pointer is not carried".into(),
+        },
+    )
+    .unwrap_or_else(|refusal| panic!("skip refused: {}", refusal.message()));
+}
+
+/// Commit `bytes` at `path` in the developer's clone and push the commit without
+/// Git LFS's pre-push hook, so that nothing is uploaded. The Git remote must then
+/// store exactly `bytes` there: the clean filter leaves pointer text as it is.
+fn developer_push_exact(pair: &QualifiedPair, path: &str, bytes: &[u8], message: &str) -> String {
+    developer_write(pair, path, bytes);
+    git_cli(&pair.developer, &["add", "--", path]);
+    git_cli(&pair.developer, &["commit", "--quiet", "-m", message]);
+    let sha = get_head_sha(&pair.developer);
+    git_cli(
+        &pair.developer,
+        &["push", "--quiet", "--no-verify", "origin", "main"],
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&remote_blob(pair, path)),
+        String::from_utf8_lossy(bytes),
+        "the Git remote stores '{path}' exactly as it was written"
+    );
+    sha
+}
+
+/// Track `*.bin` with Git LFS in a commit of its own and carry it.
+async fn track_bin(pair: &QualifiedPair) {
+    developer_write(pair, ".gitattributes", TRACK_BIN.as_bytes());
+    git_cli(&pair.developer, &["add", ".gitattributes"]);
+    git_cli(&pair.developer, &["commit", "--quiet", "-m", "track *.bin"]);
+    developer_push(pair);
+    cycle(pair, 0, 1, "the rule").await;
+}
+
+/// Three cycles in a row stop with the same named hold. Each leaves SVN, the Git
+/// remote and the mappings as they were and the checkout clean. The checkout is
+/// on the Git remote's tip: it moves without running the LFS filter, so it can
+/// hold any blob, and a commit can only be skipped once the checkout has it.
+async fn assert_held_three_times(pair: &QualifiedPair, reason: &str, step: &str) -> String {
+    let before = observe(pair);
+    let mut detail = String::new();
+    for attempt in ["first", "second", "third"] {
+        detail = assert_held(pair, reason, &before, &format!("{step}, {attempt} cycle")).await;
+        assert_eq!(
+            get_head_sha(&pair.bridge),
+            before.git_tip,
+            "{step}, {attempt} cycle: the checkout is not on the remote tip"
+        );
+    }
+    detail
+}
+
+fn svn_has(pair: &QualifiedPair, path: &str) -> bool {
+    super::svn_content_parity::svn_tree_at(pair, svn_youngest(&pair.svn_repo_root))
+        .contains_key(path)
+}
+
+fn bridge_status(pair: &QualifiedPair) -> String {
+    git_output(&pair.bridge, &["status", "--porcelain"])
+}
+
+fn in_local_store(pair: &QualifiedPair, oid: &str) -> bool {
+    reposync_core::lfs::local_lfs_object_path(&pair.bridge, oid).exists()
+}
+
+/// Finding 1, the object absent. A complete pointer under an LFS rule declares
+/// 3 GiB. The checkout has the LFS filters and hooks, as after an import with
+/// LFS, so a reset that smudged would ask for the object and stop half way. The
+/// reset does not smudge: the checkout holds the pointer and stays clean.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pointer_above_the_size_cap_is_held_with_nothing_downloaded_and_a_skip_releases_the_pair()
+{
+    let pair = pair("lfs-too-large").await;
+    let _remote = serve(&pair);
+    git_cli(&pair.bridge, &["lfs", "install", "--local"]);
+    track_bin(&pair).await;
+
+    let oid = sha256(b"an object nobody has");
+    let pointer =
+        format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 3221225472\n");
+    let held = developer_push_exact(&pair, "huge.bin", pointer.as_bytes(), "a pointer for 3 GiB");
+    let detail = assert_held_three_times(&pair, "lfs_object_too_large", "3 GiB pointer").await;
+    assert!(
+        detail.contains("huge.bin")
+            && detail.contains(&held)
+            && detail.contains("3221225472")
+            && detail.contains("Nothing was downloaded")
+            && detail.contains("Skipping this commit"),
+        "{detail}"
+    );
+    assert_eq!(
+        std::fs::read(pair.bridge.join("huge.bin")).unwrap(),
+        pointer.as_bytes(),
+        "the checkout holds the blob's own bytes"
+    );
+    assert!(!in_local_store(&pair, &oid));
+    assert!(!svn_has(&pair, "huge.bin"));
+    assert_eq!(git_to_svn_applied_count(&pair, &held), 0);
+
+    // The skip the hold text promises releases the pair, by itself.
+    let svn_before = svn_youngest(&pair.svn_repo_root);
+    skip_held(&pair, &held);
+    cycle(&pair, 0, 0, "the skip alone").await;
+    assert_eq!(svn_youngest(&pair.svn_repo_root), svn_before);
+    assert_eq!(get_head_sha(&pair.bridge), held);
+    // The checkout holds the blob's own bytes: nothing was smudged.
+    assert_eq!(
+        std::fs::read(pair.bridge.join("huge.bin")).unwrap(),
+        pointer.as_bytes()
+    );
+    assert_eq!(bridge_status(&pair), "");
+    assert!(!svn_has(&pair, "huge.bin"), "pointer text reached SVN");
+    assert!(!in_local_store(&pair, &oid));
+    assert_quiet(&pair, "after the skip").await;
+
+    // Later work flows in both directions.
+    developer_write(&pair, "after.txt", b"after the skip\n");
+    let later = developer_commit_all(&pair, "a later Git change");
+    git_cli(
+        &pair.developer,
+        &["push", "--quiet", "--no-verify", "origin", "main"],
+    );
+    cycle(&pair, 0, 1, "a later Git commit").await;
+    assert_eq!(git_to_svn_applied_count(&pair, &later), 1);
+    assert_eq!(svn_bytes(&pair, "after.txt"), b"after the skip\n");
+    svn(&pair, &["update", "--quiet"]);
+    put(&pair, "from-svn.txt", b"from SVN\n");
+    commit(&pair, "a later SVN change");
+    cycle(&pair, 1, 0, "a later SVN revision").await;
+    assert_eq!(remote_blob(&pair, "from-svn.txt"), b"from SVN\n");
+    assert_eq!(remote_blob(&pair, "huge.bin"), pointer.as_bytes());
+    assert_eq!(bridge_status(&pair), "");
+    assert_quiet(&pair, "at the end").await;
+}
+
+/// Finding 1, the object present. The LFS server holds the object; above the cap
+/// it is never downloaded, and "Nothing was downloaded" is true.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_object_above_the_size_cap_is_not_downloaded_although_the_server_holds_it() {
+    let pair = pair("lfs-too-large-present").await;
+    let remote = serve(&pair);
+    git_cli(&pair.bridge, &["lfs", "install", "--local"]);
+    track_bin(&pair).await;
+
+    let bytes = binary(100, 5_000);
+    let oid = sha256(&bytes);
+    developer_write(&pair, "big.bin", &bytes);
+    let held = developer_commit_all(&pair, "an object above the cap");
+    developer_push(&pair);
+    assert!(remote.object(&oid).is_some());
+    assert_eq!(remote_blob(&pair, "big.bin"), pointer_for(&bytes));
+
+    // The cap is 1 GiB; the fixture lowers it so that no such file is needed.
+    pair.engine.set_lfs_object_max_bytes(Some(1_000));
+    let detail = assert_held_three_times(&pair, "lfs_object_too_large", "above the cap").await;
+    assert!(
+        detail.contains("big.bin")
+            && detail.contains(&held)
+            && detail.contains("Nothing was downloaded"),
+        "{detail}"
+    );
+    assert!(
+        !in_local_store(&pair, &oid),
+        "the object was downloaded although the hold says it was not"
+    );
+    assert_eq!(
+        std::fs::read(pair.bridge.join("big.bin")).unwrap(),
+        pointer_for(&bytes),
+        "the checkout holds the pointer, not the object"
+    );
+    assert!(!svn_has(&pair, "big.bin"));
+
+    // The skip releases this pair too; the file stays out of SVN.
+    skip_held(&pair, &held);
+    cycle(&pair, 0, 0, "the skip alone").await;
+    assert_eq!(
+        std::fs::read(pair.bridge.join("big.bin")).unwrap(),
+        pointer_for(&bytes),
+        "the checkout holds the pointer, not the object"
+    );
+    assert!(!in_local_store(&pair, &oid));
+    assert_eq!(bridge_status(&pair), "");
+    assert!(!svn_has(&pair, "big.bin"));
+
+    // An object within the cap is carried as before.
+    pair.engine.set_lfs_object_max_bytes(None);
+    let small = binary(101, 4_000);
+    developer_write(&pair, "small.bin", &small);
+    developer_commit_all(&pair, "an object within the cap");
+    developer_push(&pair);
+    cycle(&pair, 0, 1, "within the cap").await;
+    assert_eq!(svn_bytes(&pair, "small.bin"), small);
+    assert_eq!(bridge_status(&pair), "");
+    assert_quiet(&pair, "within the cap").await;
+}
+
+/// The forms Git LFS 3.4.1 reads as a pointer (`git lfs pointer --check` exits 0
+/// and `git lfs smudge` writes the object) that RepoSync does not carry.
+fn pointer_forms(oid: &str, size: usize) -> Vec<(&'static str, Vec<u8>)> {
+    const V1: &str = "version https://git-lfs.github.com/spec/v1";
+    let forms = [
+        (
+            "hawser",
+            format!("version https://hawser.github.com/spec/v1\noid sha256:{oid}\nsize {size}\n"),
+        ),
+        (
+            "git-media",
+            format!("version http://git-media.io/v/2\noid sha256:{oid}\nsize {size}\n"),
+        ),
+        (
+            "no-final-newline",
+            format!("{V1}\noid sha256:{oid}\nsize {size}"),
+        ),
+        (
+            "crlf",
+            format!("{V1}\r\noid sha256:{oid}\r\nsize {size}\r\n"),
+        ),
+        (
+            "trailing-blank-line",
+            format!("{V1}\noid sha256:{oid}\nsize {size}\n\n"),
+        ),
+        (
+            "leading-blank-line",
+            format!("\n{V1}\noid sha256:{oid}\nsize {size}\n"),
+        ),
+        (
+            "leading-zero-size",
+            format!("{V1}\noid sha256:{oid}\nsize 0{size}\n"),
+        ),
+        (
+            "extension-line",
+            format!("{V1}\next-0-other sha256:{oid}\noid sha256:{oid}\nsize {size}\n"),
+        ),
+    ];
+    forms
+        .into_iter()
+        .map(|(name, text)| (name, text.into_bytes()))
+        .collect()
+}
+
+/// Findings 2 and 3. Each form is committed under the LFS rule on a checkout that
+/// has the LFS filters. With the object on the server a smudging reset would
+/// write the object and leave the file modified; without it the reset would fail.
+/// Neither happens: the reset runs no filter, so the checkout holds the blob's
+/// own bytes and is clean; the commit is held by name; SVN never receives
+/// pointer text; and the skip the hold promises releases the pair.
+async fn pointer_forms_are_held(label: &str, object_present: bool) {
+    let pair = pair(label).await;
+    let remote = serve(&pair);
+    git_cli(&pair.bridge, &["lfs", "install", "--local"]);
+    track_bin(&pair).await;
+
+    let mut payloads = Vec::new();
+    for (index, (name, _)) in pointer_forms(&"0".repeat(64), 1).into_iter().enumerate() {
+        let payload = binary(110 + index as u8, 3_000 + index);
+        let oid = sha256(&payload);
+        let text = pointer_forms(&oid, payload.len()).remove(index).1;
+        // Git LFS itself reads the form as a pointer: that is why it must be held.
+        assert!(
+            reposync_core::lfs::git_lfs_reads_as_pointer(&pair.developer, &text, None).unwrap(),
+            "{name}: Git LFS does not read this form as a pointer"
+        );
+        assert!(reposync_core::lfs::canonical_lfs_pointer(&text).is_none());
+        if object_present {
+            std::fs::write(remote.objects.join(&oid), &payload).unwrap();
+        }
+        let path = format!("form-{name}.bin");
+        let held = developer_push_exact(&pair, &path, &text, &format!("pointer form {name}"));
+        let detail = assert_held_three_times(&pair, "lfs_pointer_not_canonical", name).await;
+        assert!(
+            detail.contains(&path)
+                && detail.contains(&held)
+                && detail.contains("Nothing was downloaded")
+                && detail.contains("Skipping this commit"),
+            "{name}: {detail}"
+        );
+        assert_eq!(
+            std::fs::read(pair.bridge.join(&path)).unwrap(),
+            text,
+            "{name}: the checkout does not hold the blob's own bytes"
+        );
+        assert!(!in_local_store(&pair, &oid), "{name}: downloaded");
+        assert!(!svn_has(&pair, &path), "{name}: pointer text reached SVN");
+        assert_eq!(git_to_svn_applied_count(&pair, &held), 0, "{name}");
+
+        let svn_before = svn_youngest(&pair.svn_repo_root);
+        skip_held(&pair, &held);
+        cycle(&pair, 0, 0, &format!("{name}: the skip alone")).await;
+        assert_eq!(svn_youngest(&pair.svn_repo_root), svn_before, "{name}");
+        assert_eq!(get_head_sha(&pair.bridge), held, "{name}");
+        assert_eq!(
+            std::fs::read(pair.bridge.join(&path)).unwrap(),
+            text,
+            "{name}: the checkout does not hold the blob's own bytes"
+        );
+        assert_eq!(
+            bridge_status(&pair),
+            "",
+            "{name}: the checkout is not clean"
+        );
+        assert!(!svn_has(&pair, &path), "{name}: pointer text reached SVN");
+        assert!(!in_local_store(&pair, &oid), "{name}: downloaded");
+        assert_quiet(&pair, &format!("{name}: after the skip")).await;
+        payloads.push((path, payload));
+    }
+
+    // The Git side stores one of the files through Git LFS in the usual form:
+    // that commit is carried, and SVN gets the object's bytes.
+    let (path, payload) = &payloads[0];
+    developer_write(&pair, path, payload);
+    developer_commit_all(&pair, "the file again, through Git LFS");
+    developer_push(&pair);
+    assert_eq!(remote_blob(&pair, path), pointer_for(payload));
+    cycle(&pair, 0, 1, "the usual form").await;
+    assert_eq!(&svn_bytes(&pair, path), payload);
+    assert_eq!(bridge_status(&pair), "");
+    assert_quiet(&pair, "the usual form").await;
+
+    // SVN work still reaches Git, and the skipped files stay as they are.
+    svn(&pair, &["update", "--quiet"]);
+    put(&pair, "from-svn.txt", b"from SVN\n");
+    commit(&pair, "a later SVN change");
+    cycle(&pair, 1, 0, "a later SVN revision").await;
+    assert_eq!(remote_blob(&pair, "from-svn.txt"), b"from SVN\n");
+    for (path, _) in &payloads[1..] {
+        assert!(!svn_has(&pair, path), "{path} reached SVN");
+    }
+    assert_eq!(bridge_status(&pair), "");
+    assert_quiet(&pair, "at the end").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pointer_forms_git_lfs_reads_are_held_by_name_when_the_object_is_on_the_server() {
+    pointer_forms_are_held("lfs-forms-present", true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pointer_forms_git_lfs_reads_are_held_by_name_when_the_object_is_missing() {
+    pointer_forms_are_held("lfs-forms-absent", false).await;
+}
+
+/// Finding 2 as it was reproduced: the pre-release `hawser` version line, the
+/// object on the server. SVN received the 128 bytes of pointer text with a
+/// mapping. It now receives nothing until the file is stored in the usual form.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pointer_with_the_hawser_version_line_never_reaches_svn_as_text() {
+    let pair = pair("lfs-hawser").await;
+    let remote = serve(&pair);
+    git_cli(&pair.bridge, &["lfs", "install", "--local"]);
+    track_bin(&pair).await;
+    let payload = binary(120, 6_000);
+    let oid = sha256(&payload);
+    std::fs::write(remote.objects.join(&oid), &payload).unwrap();
+    let text = format!(
+        "version https://hawser.github.com/spec/v1\noid sha256:{oid}\nsize {}\n",
+        payload.len()
+    );
+    let held = developer_push_exact(&pair, "old.bin", text.as_bytes(), "a hawser pointer");
+    let mappings = mapping_count(&pair);
+    let detail = assert_held_three_times(&pair, "lfs_pointer_not_canonical", "hawser").await;
+    assert!(
+        detail.contains("old.bin") && detail.contains(&held),
+        "{detail}"
+    );
+    assert!(!svn_has(&pair, "old.bin"));
+    assert_eq!(mapping_count(&pair), mappings);
+    assert!(!in_local_store(&pair, &oid));
+    assert_eq!(
+        std::fs::read(pair.bridge.join("old.bin")).unwrap(),
+        text.as_bytes()
+    );
+    assert_eq!(bridge_status(&pair), "");
+}
+
+/// A blob padded with blank lines beyond what Git LFS reads is still a pointer to
+/// Git LFS, and its clean filter would rewrite the blob. It is held like the
+/// others, and after the skip the checkout holds the blob's bytes: Git may then
+/// report the untouched file as modified, which the engine recognises without
+/// running a filter, so the pair is not stopped as `local_dirty`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_padded_pointer_is_held_and_after_the_skip_is_not_local_work() {
+    let pair = pair("lfs-padded").await;
+    let _remote = serve(&pair);
+    git_cli(&pair.bridge, &["lfs", "install", "--local"]);
+    track_bin(&pair).await;
+    let payload = binary(121, 2_000);
+    let mut text = pointer_for(&payload);
+    text.extend(vec![b'\n'; 2_000]);
+    assert!(reposync_core::lfs::git_lfs_reads_as_pointer(&pair.developer, &text, None).unwrap());
+    // Git LFS's clean filter would turn this text into another pointer, so the
+    // blob is written as it is.
+    developer_write(&pair, "padded.bin", &text);
+    git_cli(
+        &pair.developer,
+        &[
+            "-c",
+            "filter.lfs.clean=",
+            "-c",
+            "filter.lfs.process=",
+            "-c",
+            "filter.lfs.required=false",
+            "add",
+            "--",
+            "padded.bin",
+        ],
+    );
+    git_cli(
+        &pair.developer,
+        &["commit", "--quiet", "-m", "a padded pointer"],
+    );
+    let held = get_head_sha(&pair.developer);
+    git_cli(
+        &pair.developer,
+        &["push", "--quiet", "--no-verify", "origin", "main"],
+    );
+    assert_eq!(remote_blob(&pair, "padded.bin"), text);
+
+    // The checkout moves and holds the blob's bytes, which Git may report as
+    // modified at once. Every cycle still raises the same hold, not `local_dirty`.
+    let before = observe(&pair);
+    for attempt in ["first", "second", "third"] {
+        let error = pair.engine.run_sync_cycle().await.unwrap_err();
+        assert!(
+            matches!(&error, SyncError::HistoryBlocked { reason, detail }
+                if reason == "lfs_pointer_not_canonical"
+                    && detail.contains("padded.bin")
+                    && detail.contains(&held)),
+            "{attempt}: {error:?}"
+        );
+        assert_eq!(observe(&pair), before, "{attempt}");
+        assert_eq!(get_head_sha(&pair.bridge), held, "{attempt}");
+        assert_eq!(
+            std::fs::read(pair.bridge.join("padded.bin")).unwrap(),
+            text,
+            "{attempt}"
+        );
+        // Written again with the same bytes, so that Git compares the file.
+        std::fs::write(pair.bridge.join("padded.bin"), &text).unwrap();
+        assert_eq!(bridge_status(&pair), "M padded.bin", "{attempt}");
+    }
+    skip_held(&pair, &held);
+    cycle(&pair, 0, 0, "the skip alone").await;
+    assert_eq!(std::fs::read(pair.bridge.join("padded.bin")).unwrap(), text);
+    assert_eq!(bridge_status(&pair), "M padded.bin");
+    assert_quiet(&pair, "reported as modified").await;
+    assert_quiet(&pair, "reported as modified, repeat").await;
+    assert!(!svn_has(&pair, "padded.bin"));
+    // A file there that really differs is local work.
+    std::fs::write(pair.bridge.join("padded.bin"), b"changed by hand\n").unwrap();
+    let error = pair.engine.run_sync_cycle().await.unwrap_err();
+    assert!(
+        matches!(&error, SyncError::HistoryBlocked { reason, .. } if reason == "local_dirty"),
+        "{error:?}"
+    );
+}
+
+/// Finding 4, and the same text arriving from Git. Pointer text on a path that no
+/// LFS rule covers is literal text in both directions. With `hooks`, the checkout
+/// has Git LFS's hooks, as an import with LFS leaves them: the pre-push hook
+/// refuses pointer text it has no object for, so the engine's push must not run
+/// it. Without, the pair has only carried an LFS file before.
+async fn pointer_text_without_a_rule_is_literal(label: &str, hooks: bool) {
+    let pair = pair(label).await;
+    let remote = serve(&pair);
+    if hooks {
+        git_cli(&pair.bridge, &["lfs", "install", "--local"]);
+        assert!(pair.bridge.join(".git/hooks/pre-push").exists());
+    }
+    // The pair carries an LFS file first.
+    let asset = binary(130, 9_000);
+    developer_write(&pair, ".gitattributes", TRACK_BIN.as_bytes());
+    developer_write(&pair, "asset.bin", &asset);
+    developer_commit_all(&pair, "an LFS file");
+    developer_push(&pair);
+    cycle(&pair, 0, 1, "an LFS file").await;
+    assert_eq!(svn_bytes(&pair, "asset.bin"), asset);
+    assert!(reposync_core::lfs::repo_lfs_ready(&pair.bridge).is_ok());
+    if !hooks {
+        for hook in ["pre-push", "post-checkout", "post-commit", "post-merge"] {
+            assert!(
+                !pair.bridge.join(".git/hooks").join(hook).exists(),
+                "ongoing sync wrote the {hook} hook"
+            );
+        }
+    }
+
+    // SVN adds a text file that holds complete pointer text, for an object that
+    // exists nowhere, and one in the pre-release form.
+    svn(&pair, &["update", "--quiet"]);
+    let from_svn = pointer_for(&binary(131, 7_000));
+    let hawser = format!(
+        "version https://hawser.github.com/spec/v1\noid sha256:{}\nsize 12\n",
+        sha256(b"nowhere")
+    );
+    put(&pair, "notes/pointer.txt", &from_svn);
+    put(&pair, "notes/old-pointer.txt", hawser.as_bytes());
+    commit(&pair, "text files that hold pointer text");
+    cycle(&pair, 1, 0, "pointer text from SVN").await;
+    assert_eq!(remote_blob(&pair, "notes/pointer.txt"), from_svn);
+    assert_eq!(
+        remote_blob(&pair, "notes/old-pointer.txt"),
+        hawser.as_bytes()
+    );
+    assert_eq!(get_head_sha(&pair.bridge), remote_tip(&pair));
+    assert_eq!(bridge_status(&pair), "");
+    // The Git commit does not come back to SVN.
+    assert_quiet(&pair, "pointer text from SVN").await;
+
+    // Later SVN revisions flow.
+    put(&pair, "notes/more.txt", b"more\n");
+    commit(&pair, "a later SVN revision");
+    cycle(&pair, 1, 0, "a later SVN revision").await;
+    assert_eq!(remote_blob(&pair, "notes/more.txt"), b"more\n");
+    assert_quiet(&pair, "a later SVN revision").await;
+
+    // The same from Git: pointer text on a path with no rule reaches SVN as text.
+    developer_pull(&pair);
+    let from_git = pointer_for(&binary(132, 8_000));
+    let sha = developer_push_exact(
+        &pair,
+        "docs/pointer.md",
+        &from_git,
+        "pointer text in a text file",
+    );
+    cycle(&pair, 0, 1, "pointer text from Git").await;
+    assert_eq!(git_to_svn_applied_count(&pair, &sha), 1);
+    assert_eq!(svn_bytes(&pair, "docs/pointer.md"), from_git);
+    assert_eq!(
+        std::fs::read(pair.bridge.join("docs/pointer.md")).unwrap(),
+        from_git
+    );
+    assert_eq!(bridge_status(&pair), "");
+    assert_quiet(&pair, "pointer text from Git").await;
+
+    // And the LFS file still crosses as its object after all of it.
+    svn(&pair, &["update", "--quiet"]);
+    let edited = binary(133, 9_500);
+    put(&pair, "asset.bin", &edited);
+    commit(&pair, "SVN edits the LFS file");
+    cycle(&pair, 1, 0, "SVN edits the LFS file").await;
+    assert_pointer_with_object(&pair, &remote, "asset.bin", "SVN edits the LFS file");
+    assert_eq!(bridge_status(&pair), "");
+    assert_quiet(&pair, "at the end").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pointer_text_without_a_rule_is_literal_text_on_a_pair_that_carried_an_lfs_file() {
+    pointer_text_without_a_rule_is_literal("lfs-literal-carried", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pointer_text_without_a_rule_is_literal_text_on_a_pair_imported_with_lfs() {
+    pointer_text_without_a_rule_is_literal("lfs-literal-imported", true).await;
+}
+
+/// Two pairs share one hooks directory (`core.hooksPath`), as on a host that
+/// sets one for every repository. Ongoing LFS sync on one pair writes no hook
+/// there. And when the directory does hold Git LFS's hooks (an import with LFS
+/// writes them), the other pair's push of pointer text is not refused by them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_hooks_directory_gets_no_hooks_and_cannot_refuse_another_pairs_push() {
+    let first = pair("lfs-shared-hooks-a").await;
+    let second = pair("lfs-shared-hooks-b").await;
+    let first_remote = serve(&first);
+    let _second_remote = serve(&second);
+    let shared = first.tmp.path().join("shared-hooks");
+    std::fs::create_dir_all(&shared).unwrap();
+    for pair in [&first, &second] {
+        git_cli(
+            &pair.bridge,
+            &["config", "core.hooksPath", shared.to_str().unwrap()],
+        );
+    }
+    let hooks = || -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&shared)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+
+    // The first pair uses LFS in both directions.
+    let asset = binary(140, 9_000);
+    developer_write(&first, ".gitattributes", TRACK_BIN.as_bytes());
+    developer_write(&first, "asset.bin", &asset);
+    developer_commit_all(&first, "an LFS file");
+    developer_push(&first);
+    cycle(&first, 0, 1, "first pair, Git to SVN").await;
+    svn(&first, &["update", "--quiet"]);
+    put(&first, "asset.bin", &binary(141, 9_100));
+    commit(&first, "SVN edits the LFS file");
+    cycle(&first, 1, 0, "first pair, SVN to Git").await;
+    assert_pointer_with_object(&first, &first_remote, "asset.bin", "first pair");
+    assert!(reposync_core::lfs::repo_lfs_ready(&first.bridge).is_ok());
+    assert_eq!(
+        hooks(),
+        Vec::<String>::new(),
+        "ongoing sync wrote hooks into the shared directory"
+    );
+
+    // The second pair pushes as before.
+    let text = pointer_for(&binary(142, 5_000));
+    put(&second, "notes/pointer.txt", &text);
+    commit(&second, "pointer text in a text file");
+    cycle(&second, 1, 0, "second pair, no hooks").await;
+    assert_eq!(remote_blob(&second, "notes/pointer.txt"), text);
+
+    // Git LFS's hooks arrive in the shared directory, as an import with LFS
+    // writes them. The second pair's next push of pointer text still goes out.
+    git_cli(&first.bridge, &["lfs", "install", "--local", "--force"]);
+    assert!(hooks().contains(&"pre-push".to_string()));
+    let text = pointer_for(&binary(143, 5_000));
+    put(&second, "notes/second.txt", &text);
+    commit(&second, "more pointer text");
+    cycle(&second, 1, 0, "second pair, hooks present").await;
+    assert_eq!(remote_blob(&second, "notes/second.txt"), text);
+    assert_eq!(bridge_status(&second), "");
+    assert_quiet(&second, "second pair").await;
+    put(&second, "notes/third.txt", b"plain\n");
+    commit(&second, "a later revision");
+    cycle(&second, 1, 0, "second pair, later revision").await;
+    assert_quiet(&second, "second pair, at the end").await;
+}
+
+/// SVN holds pointer text at a path that Git gives to Git LFS. The clean filter
+/// leaves such text as it is, so Git would store a pointer to an object nobody
+/// has. The hold says so, under its own name, and names the remedy that works.
+#[tokio::test(flavor = "multi_thread")]
+async fn svn_pointer_text_under_an_lfs_rule_is_held_under_its_own_name() {
+    let pair = pair("lfs-svn-pointer-text").await;
+    let _remote = serve(&pair);
+    track_bin(&pair).await;
+    svn(&pair, &["update", "--quiet"]);
+    let text = pointer_for(&binary(150, 5_000));
+    put(&pair, "fake.bin", &text);
+    commit(&pair, "pointer text under an LFS rule");
+
+    let before = observe(&pair);
+    let head = get_head_sha(&pair.bridge);
+    for attempt in ["first", "second", "third"] {
+        let detail = assert_held(&pair, "lfs_pointer_text_in_svn", &before, attempt).await;
+        assert!(
+            detail.contains("fake.bin") && detail.contains("pointer text in SVN itself"),
+            "{attempt}: {detail}"
+        );
+        assert_eq!(get_head_sha(&pair.bridge), head, "{attempt}");
+        assert!(!pair.bridge.join("fake.bin").exists(), "{attempt}");
+    }
+
+    // The remedy the hold names: Git stops giving that path to Git LFS.
+    developer_write(
+        &pair,
+        ".gitattributes",
+        format!("{TRACK_BIN}/fake.bin !filter !diff !merge\n").as_bytes(),
+    );
+    developer_commit_all(&pair, "fake.bin is not an LFS file");
+    developer_push(&pair);
+    cycle(&pair, 1, 1, "after the rule was lifted").await;
+    assert_eq!(remote_blob(&pair, "fake.bin"), text);
+    assert_eq!(bridge_status(&pair), "");
+    assert_quiet(&pair, "after the rule was lifted").await;
 }
