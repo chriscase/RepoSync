@@ -301,29 +301,15 @@ impl GitClient {
         *self.http_auth_token.borrow_mut() = Some(token.to_string());
     }
 
-    /// Take back the token this process last resolved for this checkout.
-    ///
-    /// For a credential-store read that failed: the store could not say what
-    /// the token is, which is not the same as there being none. The handoff
-    /// holds the last token that resolved for the checkout in this process
-    /// and is dropped on a revocation, so a revoked token never comes back
-    /// this way. Returns whether the client holds a token afterwards.
-    pub fn restore_last_resolved_http_auth(&self) -> bool {
-        if self.http_auth_token.borrow().is_some() {
-            return true;
-        }
+    /// Forget the token this process remembered for this checkout, leaving
+    /// the client's own token and the remote as they are.
+    pub fn forget_startup_http_auth(&self) {
         let workdir = self
             .repo
             .workdir()
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| self.repo_path.clone());
-        match super::startup_handoff::peek_startup_http_auth(&workdir) {
-            Some(token) => {
-                *self.http_auth_token.borrow_mut() = Some(token);
-                true
-            }
-            None => false,
-        }
+        super::startup_handoff::forget_startup_http_auth(&workdir);
     }
 
     /// Drop in-memory HTTP auth and startup handoff without changing remotes.

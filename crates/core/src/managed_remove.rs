@@ -108,6 +108,9 @@ pub fn remove_owned_repo_tree(data_dir: &Path, repo_id: &str) -> Result<(), Owne
             target.display()
         )));
     }
+    // The pair is going away: forget any Git token this process remembered
+    // for a checkout inside its directory, while the path still resolves.
+    crate::git::startup_handoff::forget_startup_http_auth_under(&target_canon);
     if meta.is_dir() {
         remove_tree_nofollow(&target_canon, &repos_canon)?;
     } else {
