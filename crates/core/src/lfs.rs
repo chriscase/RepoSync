@@ -703,11 +703,14 @@ fn smudge_lfs_pointer(
     http_auth_token: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     // The smudge downloads the object from the remote, so it carries the
-    // credential a fetch uses; the origin URL holds none.
+    // credential a fetch uses; the origin URL holds none. The header is
+    // limited to the origin of the checkout's `origin` remote, so an LFS URL
+    // on another host (a committed `.lfsconfig` can name one) gets none.
     let mut command = crate::git::subprocess_auth::build_git_cli_command(
         repo_root,
         &["lfs", "smudge"],
-        http_auth_token,
+        crate::git::subprocess_auth::GitHttpAuth::for_workdir_origin(repo_root, http_auth_token)
+            .as_ref(),
     );
     command
         .stdin(std::process::Stdio::piped())
@@ -772,6 +775,31 @@ pub fn resolve_lfs_pointer(
     }
 
     Ok(smudged)
+}
+
+/// For tests that need the `git lfs` command: whether it is installed.
+///
+/// Without it the test is skipped, loudly: `SKIPPED` is printed and `false`
+/// returned. Where the `CI` environment variable is set the test fails
+/// instead, because CI installs git-lfs and a skip there would hide a test
+/// that is meant to run.
+#[doc(hidden)]
+pub fn git_lfs_available_for_test(test: &str) -> bool {
+    let installed = Command::new("git")
+        .args(["lfs", "version"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if installed {
+        return true;
+    }
+    if std::env::var_os("CI").is_some_and(|value| !value.is_empty()) {
+        panic!(
+            "{test}: `git lfs` is not installed, and CI is set. This test must run in CI: \
+             install git-lfs (.github/workflows/ci.yml does) instead of skipping it."
+        );
+    }
+    eprintln!("SKIPPED: {test}: `git lfs` is not installed, so the test cannot be run");
+    false
 }
 
 /// Run `git lfs install` in a repository to set up the LFS hooks.

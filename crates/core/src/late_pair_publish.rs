@@ -709,7 +709,12 @@ pub mod reviewed {
                 let output = crate::git::subprocess_auth::git_cli_output(
                     workdir,
                     &["push", &lease, "origin", &refspec],
-                    token.as_deref(),
+                    crate::git::subprocess_auth::GitHttpAuth::for_workdir_push_remote(
+                        workdir,
+                        "origin",
+                        token.as_deref(),
+                    )
+                    .as_ref(),
                 )?;
                 if !output.status.success() {
                     db.hold_svn_to_git_reconciliation(
@@ -1391,6 +1396,8 @@ fn ensure_child_git_workdir(
             plan: None,
         }
     })?;
+    // The token is sent to the origin of the child workdir's `origin` only.
+    let auth = git_client.http_auth_for_remote("origin", token);
     let fetch = crate::git::subprocess_auth::git_cli_output(
         &git_repo_path,
         &[
@@ -1399,7 +1406,7 @@ fn ensure_child_git_workdir(
             "origin",
             &format!("refs/heads/{git_branch}:refs/heads/{git_branch}"),
         ],
-        token,
+        auth.as_ref(),
     )
     .map_err(|e| LatePairPublishRefusal {
         reason: "git_workdir_failed".into(),
@@ -1417,7 +1424,7 @@ fn ensure_child_git_workdir(
         &git_repo_path,
         &["checkout", "-B", git_branch, git_branch],
         // The checkout smudges LFS files and may have to download them.
-        token,
+        auth.as_ref(),
     )
     .map_err(|e| LatePairPublishRefusal {
         reason: "git_workdir_failed".into(),

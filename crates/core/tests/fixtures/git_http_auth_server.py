@@ -3,12 +3,22 @@
 
 With GIT_LFS_OBJECT_ROOT set it also serves Git LFS, under the same
 authorization: the batch API at `<repo>/info/lfs/objects/batch` and each object
-at `/_lfs/objects/<oid>`, read from `GIT_LFS_OBJECT_ROOT/<oid>`. The download
-action carries no header of its own, so the object request needs the client's
-credential too.
+at `/_lfs/objects/<oid>`, read from (GET) or written to (PUT)
+`GIT_LFS_OBJECT_ROOT/<oid>`. The download and upload actions carry no header
+of their own, so the object request needs the client's credential too.
 
 With GIT_HTTP_REQUEST_LOG set, one line per request is appended to that file:
-`<METHOD> <path> auth=<ok|missing>`.
+`<METHOD> <path> auth=<ok|missing> header=<present|absent> port=<port>`.
+`auth` says whether the request carried the expected credential; `header`
+says whether it carried any Authorization header at all, and `port` which
+listener received it, so two servers can share one log.
+
+GIT_HTTP_PORT is optional. Without it, or with 0, the server binds a free
+port itself. The first line on stdout is `listening on <host>:<port> root=...`
+with the port actually bound.
+
+With GIT_HTTP_ACCEPT_ANY_AUTH=1 the server asks for no credential at all (it
+plays a host that is not the pair's remote and only records what it is sent).
 """
 
 import base64
@@ -31,6 +41,11 @@ class GitHttpBackendHandler(BaseHTTPRequestHandler):
         pass
 
     def _authorized(self) -> bool:
+        if os.environ.get("GIT_HTTP_ACCEPT_ANY_AUTH") == "1":
+            return True
+        return self._credential_ok()
+
+    def _credential_ok(self) -> bool:
         auth = self.headers.get("Authorization", "")
         return auth == expected_auth_header()
 
@@ -38,9 +53,13 @@ class GitHttpBackendHandler(BaseHTTPRequestHandler):
         log = os.environ.get("GIT_HTTP_REQUEST_LOG")
         if not log:
             return
-        state = "ok" if self._authorized() else "missing"
+        state = "ok" if self._credential_ok() else "missing"
+        header = "absent" if self.headers.get("Authorization") is None else "present"
+        port = self.server.server_address[1]
         with open(log, "a", encoding="utf-8") as handle:
-            handle.write(f"{self.command} {self.path} auth={state}\n")
+            handle.write(
+                f"{self.command} {self.path} auth={state} header={header} port={port}\n"
+            )
 
     def _send_bytes(self, status: int, content_type: str, payload: bytes):
         self.send_response(status)
@@ -54,13 +73,19 @@ class GitHttpBackendHandler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         is_batch = self.command == "POST" and path.endswith("/info/lfs/objects/batch")
         object_match = re.fullmatch(r"/_lfs/objects/([0-9a-f]{64})", path)
-        if not is_batch and not (self.command == "GET" and object_match):
+        if not is_batch and not (self.command in ("GET", "PUT") and object_match):
             return False
         if not self._authorized():
             self.send_response(401)
             self.send_header("WWW-Authenticate", 'Basic realm="git"')
             self.send_header("Content-Length", "0")
             self.end_headers()
+            return True
+        if object_match and self.command == "PUT":
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            with open(os.path.join(lfs_root, object_match.group(1)), "wb") as handle:
+                handle.write(self.rfile.read(length))
+            self._send_bytes(200, "text/plain", b"")
             return True
         if object_match:
             object_path = os.path.join(lfs_root, object_match.group(1))
@@ -73,18 +98,26 @@ class GitHttpBackendHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0") or "0")
         request = json.loads(self.rfile.read(length) or b"{}")
         host = self.headers.get("Host", "")
+        upload = request.get("operation") == "upload"
         objects = []
         for wanted in request.get("objects", []):
             oid = str(wanted.get("oid", ""))
             object_path = os.path.join(lfs_root, oid)
-            if re.fullmatch(r"[0-9a-f]{64}", oid) and os.path.isfile(object_path):
+            href = f"http://{host}/_lfs/objects/{oid}"
+            valid = re.fullmatch(r"[0-9a-f]{64}", oid) is not None
+            present = valid and os.path.isfile(object_path)
+            if upload and valid:
+                # An object the server already holds needs no action.
+                entry = {"oid": oid, "size": wanted.get("size", 0)}
+                if not present:
+                    entry["actions"] = {"upload": {"href": href}}
+                objects.append(entry)
+            elif present:
                 objects.append(
                     {
                         "oid": oid,
                         "size": os.path.getsize(object_path),
-                        "actions": {
-                            "download": {"href": f"http://{host}/_lfs/objects/{oid}"}
-                        },
+                        "actions": {"download": {"href": href}},
                     }
                 )
             else:
@@ -178,13 +211,20 @@ class GitHttpBackendHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         self._run_backend()
 
+    def do_PUT(self):
+        self._run_backend()
+
 
 def main() -> int:
     host = os.environ.get("GIT_HTTP_HOST", "127.0.0.1")
-    port = int(os.environ["GIT_HTTP_PORT"])
+    # Port 0 lets the kernel pick a free port, which is then reported below:
+    # there is no window in which another process can take a port chosen
+    # ahead of time.
+    port = int(os.environ.get("GIT_HTTP_PORT", "0") or "0")
     root = os.environ["GIT_PROJECT_ROOT"]
     os.makedirs(root, exist_ok=True)
     server = HTTPServer((host, port), GitHttpBackendHandler)
+    port = server.server_address[1]
     print(f"listening on {host}:{port} root={root}", flush=True)
     server.serve_forever()
     return 0

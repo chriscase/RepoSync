@@ -945,7 +945,12 @@ fn git_dir_exists(path: &Path) -> bool {
 }
 
 fn git(workdir: &Path, args: &[&str], http_auth_token: Option<&str>) -> std::io::Result<Output> {
-    crate::git::subprocess_auth::git_cli_output(workdir, args, http_auth_token)
+    crate::git::subprocess_auth::git_cli_output(
+        workdir,
+        args,
+        crate::git::subprocess_auth::GitHttpAuth::for_workdir_origin(workdir, http_auth_token)
+            .as_ref(),
+    )
 }
 
 fn stdout_trim(output: &Output) -> String {

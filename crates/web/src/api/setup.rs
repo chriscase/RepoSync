@@ -2282,7 +2282,15 @@ async fn reset_and_reimport(
     let mut push = std::process::Command::new("git");
     push.args(["push", "--force", "origin", branch])
         .current_dir(&git_repo_path);
-    reposync_core::git::subprocess_auth::apply_git_http_auth(&mut push, &git_token);
+    reposync_core::git::subprocess_auth::apply_git_http_auth_optional(
+        &mut push,
+        reposync_core::git::GitHttpAuth::for_workdir_push_remote(
+            &git_repo_path,
+            "origin",
+            Some(&git_token),
+        )
+        .as_ref(),
+    );
     let push_output = push
         .output()
         .map_err(|e| AppError::Internal(format!("git push failed: {}", e)))?;
