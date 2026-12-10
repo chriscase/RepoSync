@@ -205,6 +205,34 @@ function runtimeReasons(selection, evidence, engine) {
   return reasons;
 }
 
+// The four archive cases run in a second lab invocation with the manual-poll
+// profile. Its evidence is a separate directory with its own identity. It
+// must describe the same candidate, suite and seed, must come from a profile
+// stack, and must be a different run from the main evidence, so that one
+// directory cannot be supplied as both.
+export function bindProfileEvidence({ profileEvidence, evidence, candidate, suite, seed }) {
+  if (!profileEvidence || suite !== "full") return { ok: true, reasons: [], playwright: "" };
+  const reasons = [];
+  const playwright = findNamed(profileEvidence, "playwright.json");
+  if (!playwright) reasons.push("infrastructure FAIL: missing required runtime artifacts: profile playwright.json");
+  const bound = bindEvidenceIdentity({ evidence: profileEvidence, candidate, suite, seed });
+  reasons.push(...bound.reasons.map((reason) => reason.replace("infrastructure FAIL: ", "infrastructure FAIL: profile ")));
+  if (bound.identity) {
+    if (bound.identity.archive199_manual_poll_interval_secs !== 3600) {
+      reasons.push("infrastructure FAIL: profile evidence was not produced by the manual-poll profile");
+    }
+    const mainPath = findNamed(evidence, "identity.json");
+    const main = mainPath ? readJson(mainPath) : null;
+    if (main && main.archive199_manual_poll_interval_secs != null) {
+      reasons.push("infrastructure FAIL: main evidence was produced by the manual-poll profile");
+    }
+    if (main && main.run_id === bound.identity.run_id) {
+      reasons.push("infrastructure FAIL: profile evidence and main evidence are the same run");
+    }
+  }
+  return { ok: reasons.length === 0, reasons, playwright: reasons.length ? "" : playwright };
+}
+
 function writeReasons(reportDir, reasons) {
   const dest = join(reportDir, "infrastructure-failure.txt");
   if (reasons.length) writeFileSync(dest, `${reasons.join("\n")}\n`);
@@ -234,7 +262,7 @@ export function reportRunId(identity, env = process.env) {
   return `norun${process.pid}`;
 }
 
-export function aggregateReport({ evidence, engine, reportDir, candidate }) {
+export function aggregateReport({ evidence, engine, reportDir, candidate, profileEvidence = "" }) {
   mkdirSync(reportDir, { recursive: true });
   const selection = selectionFromEnv();
   const reasons = runtimeReasons(selection, evidence, engine);
@@ -250,6 +278,15 @@ export function aggregateReport({ evidence, engine, reportDir, candidate }) {
       identityOk = false;
       reasons.push(...bound.reasons);
     }
+  }
+  let profilePlaywright = "";
+  if (selection.ok && identityOk && /^[0-9a-f]{40}$/.test(candidate || "")) {
+    const profile = bindProfileEvidence({ profileEvidence, evidence, candidate, suite: selection.suite, seed: selection.seed });
+    if (!profile.ok) {
+      identityOk = false;
+      reasons.push(...profile.reasons);
+    }
+    profilePlaywright = profile.playwright;
   }
   if (selection.ok && identityOk && /^[0-9a-f]{40}$/.test(candidate || "")) {
     const identityPath = findNamed(evidence, "identity.json");
@@ -272,6 +309,7 @@ export function aggregateReport({ evidence, engine, reportDir, candidate }) {
     const selfTest = findNamed(evidence, "self-test.json");
     const summary = findNamed(engine, "summary.json");
     if (playwright) args.push("--playwright", playwright);
+    if (profilePlaywright) args.push("--profile-playwright", profilePlaywright);
     if (selfTest) args.push("--self-test", selfTest);
     if (summary) args.push("--engine", summary);
     const result = spawnSync(process.execPath, args, { cwd: repoRoot, stdio: "inherit" });
@@ -283,7 +321,7 @@ export function aggregateReport({ evidence, engine, reportDir, candidate }) {
   return { ok: reasons.length === 0 && aggregateExit === 0, reasons, aggregateExit };
 }
 
-export function enforceReport({ evidence, engine, reportDir }) {
+export function enforceReport({ evidence, engine, reportDir, profileEvidence = "" }) {
   const selection = selectionFromEnv();
   const reasons = runtimeReasons(selection, evidence, engine);
   const reportPath = join(reportDir, "report.json");
@@ -291,6 +329,13 @@ export function enforceReport({ evidence, engine, reportDir }) {
   if (!report) reasons.push("infrastructure FAIL: report.json was not produced");
   const bound = bindEvidenceIdentity({ evidence, candidate: report?.candidate, suite: selection.suite, seed: selection.seed });
   reasons.push(...bound.reasons);
+  if (selection.ok) {
+    const profile = bindProfileEvidence({ profileEvidence, evidence, candidate: report?.candidate, suite: selection.suite, seed: selection.seed });
+    reasons.push(...profile.reasons);
+    if (report && profile.ok && Boolean(profile.playwright) !== Boolean(report.profile_evidence)) {
+      reasons.push("infrastructure FAIL: report does not match the supplied profile evidence");
+    }
+  }
   if (report) {
     reasons.push(...identityErrors({ ...report, candidate_sha: report.candidate }).map((reason) => `infrastructure FAIL: report ${reason}`));
     if (bound.identity) {
@@ -320,6 +365,11 @@ function flag(name) {
   return process.argv[index + 1];
 }
 
+function optionalFlag(name) {
+  const index = process.argv.indexOf(name);
+  return index === -1 ? "" : flag(name);
+}
+
 function failIf(result) {
   if (!result.ok) {
     for (const reason of result.reasons) console.log(reason);
@@ -344,6 +394,7 @@ function commandAggregate() {
     engine: flag("--engine"),
     reportDir: flag("--report-dir"),
     candidate: flag("--candidate"),
+    profileEvidence: optionalFlag("--profile-evidence"),
   });
   process.exit(result.ok ? 0 : 1);
 }
@@ -353,6 +404,7 @@ function commandEnforce() {
     evidence: flag("--evidence"),
     engine: flag("--engine"),
     reportDir: flag("--report-dir"),
+    profileEvidence: optionalFlag("--profile-evidence"),
   });
   process.exit(result.ok ? 0 : 1);
 }
@@ -665,6 +717,39 @@ function commandSelfCheck() {
     assertCheck(gha.status === 1 && !ghaReport, "missing identity must not be replaced by a GitHub fallback");
     checks += 1;
     assertCheck(fileReady(join(ghaDir, "infrastructure-failure.txt")), "missing identity failure was not recorded");
+
+    // Profile evidence: bound to the same candidate, suite and seed, written
+    // by the profile stack, and a different run from the main evidence.
+    const sha = "b".repeat(40);
+    const mainId = { candidate_sha: sha, suite: "full", seed: 4, run_id: "rsmain0001", archive199_manual_poll_interval_secs: null };
+    const profileId = { ...mainId, run_id: "rsprofile01", archive199_manual_poll_interval_secs: 3600 };
+    const profileCase = (name, main, profile, withReport = true) => {
+      const root = join(scratch, `profile-${name}`);
+      writeJson(join(root, "main", "identity.json"), main);
+      if (profile) writeJson(join(root, "profile", "identity.json"), profile);
+      if (withReport) writeJson(join(root, "profile", "playwright.json"), { suites: [] });
+      return bindProfileEvidence({ profileEvidence: join(root, "profile"), evidence: join(root, "main"), candidate: sha, suite: "full", seed: "4" });
+    };
+    const goodProfile = profileCase("good", mainId, profileId);
+    checks += 1;
+    assertCheck(goodProfile.ok && goodProfile.playwright.endsWith("playwright.json"), `valid profile evidence was refused: ${goodProfile.reasons.join("; ")}`);
+    for (const [name, main, profile, withReport, expected] of [
+      ["default-stack", mainId, { ...profileId, archive199_manual_poll_interval_secs: null }, true, "was not produced by the manual-poll profile"],
+      ["same-run", mainId, { ...profileId, run_id: mainId.run_id }, true, "are the same run"],
+      ["main-is-profile", { ...mainId, archive199_manual_poll_interval_secs: 3600 }, profileId, true, "main evidence was produced by the manual-poll profile"],
+      ["other-candidate", mainId, { ...profileId, candidate_sha: "c".repeat(40) }, true, "does not match"],
+      ["other-seed", mainId, { ...profileId, seed: 5 }, true, "does not match"],
+      ["other-suite", mainId, { ...profileId, suite: "smoke" }, true, "does not match"],
+      ["no-identity", mainId, null, true, "identity.json is missing"],
+      ["no-report", mainId, profileId, false, "profile playwright.json"],
+    ]) {
+      const refused = profileCase(name, main, profile, withReport);
+      checks += 1;
+      assertCheck(!refused.ok && refused.playwright === "" && refused.reasons.some((reason) => reason.includes(expected)), `profile evidence ${name} was accepted: ${refused.reasons.join("; ")}`);
+    }
+    const smokeProfile = bindProfileEvidence({ profileEvidence: join(scratch, "absent"), evidence: join(scratch, "absent"), candidate: sha, suite: "smoke", seed: "4" });
+    checks += 1;
+    assertCheck(smokeProfile.ok && smokeProfile.playwright === "", "smoke must not require or use profile evidence");
 
     console.log(`ci-gate self-check PASS ${checks}`);
   } catch (error) {

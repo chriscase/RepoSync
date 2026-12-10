@@ -171,11 +171,19 @@ async function syntheticReport(suite, options = {}) {
   try {
     const input = options.catalog || catalog;
     const selected = input.operations.filter((op) => op?.disposition === "execute" && operationSelected(suite, op));
-    const playwright = options.playwright || playwrightFor(selected, options.change);
+    // The default invocation and the profile invocation each write a report.
+    const playwright = options.playwright || playwrightFor(selected.filter((op) => !op.profile), options.change);
+    const profilePlaywright = Object.hasOwn(options, "profilePlaywright") ? options.profilePlaywright
+      : options.playwright ? null : playwrightFor(selected.filter((op) => op.profile), options.change);
     const engine = options.engineRows || input.operations.filter((op) => op?.disposition === "engine").map((op) => pass(op.id));
     const selfTest = options.selfTestRows || controls.filter((id) => id !== options.missingControl).map((id) => pass(id, options.failedControl === id ? { status: "FAIL" } : {}));
     const paths = { playwrightPath: join(scratch, "playwright.json"), selfTestPath: join(scratch, "self-test.json"), markdownPath: join(scratch, "report.md") };
     await writeFile(paths.playwrightPath, options.malformed ? "{broken" : JSON.stringify(playwright));
+    if (profilePlaywright && profilePlaywright.suites[0].specs.length && !options.profile) {
+      paths.profilePlaywrightPath = join(scratch, "profile-playwright.json");
+      await writeFile(paths.profilePlaywrightPath, JSON.stringify(profilePlaywright));
+    }
+    if (options.profile) paths.profile = options.profile;
     await writeFile(paths.selfTestPath, JSON.stringify(Object.hasOwn(options, "selfTestDocument") ? options.selfTestDocument : { cases: selfTest }));
     if (suite === "full" || options.engineRows || Object.hasOwn(options, "engineDocument")) {
       paths.enginePath = join(scratch, "engine.json");
@@ -231,17 +239,79 @@ test("counterfactual full executor success is 184 PASS / 369 NOT_RUN, never full
   assert.match(markdown, /SKIP 0/);
 });
 
-test("full executor receipts for the original catalog leave every unobserved archive case NOT_RUN", async () => {
+test("without the profile report every archive case is NOT_RUN and the full suite cannot pass", async () => {
   const legacyExecutors = catalog.operations.filter((op) =>
     op.disposition === "execute" && operationSelected("full", op) && !archiveCaseIds.includes(op.id));
   const { report } = await syntheticReport("full", { playwright: playwrightFor(legacyExecutors) });
-  assert.deepEqual([...report.omitted].sort(), [...archiveCaseIds].sort());
+  assert.deepEqual(report.omitted, []);
   for (const id of archiveCaseIds) {
-    assert.equal(report.rows.find((row) => row.id === id)?.status, "NOT_RUN", id);
+    const row = report.rows.find((item) => item.id === id);
+    assert.equal(row?.status, "NOT_RUN", id);
+    assert.match(row.reason, /needs the archive199_manual_poll profile invocation/);
+    assert.ok(!report.selected_suite_ids.includes(id), id);
   }
   assert.deepEqual(report.counts, { PASS: 180, FAIL: 0, PARTIAL: 0, NOT_RUN: 373, SKIP: 0 });
-  assert.equal(report.selected_suite_result, "FAIL");
+  assert.equal(report.profile_evidence, false);
+  assert.equal(report.suite_result, "FAIL");
   assert.equal(report.full_qualification, "FAIL");
+});
+
+test("profile cases count once, and only from the profile invocation", async () => {
+  const executors = catalog.operations.filter((op) => op.disposition === "execute" && operationSelected("full", op));
+  const archive = executors.filter((op) => archiveCaseIds.includes(op.id));
+  const rest = executors.filter((op) => !archiveCaseIds.includes(op.id));
+  assert.equal(archive.length, 4);
+  assert.ok(archive.every((op) => op.profile === "archive199_manual_poll"));
+  assert.ok(rest.every((op) => op.profile === undefined));
+
+  const joined = await syntheticReport("full", { playwright: playwrightFor(rest), profilePlaywright: playwrightFor(archive) });
+  assert.deepEqual(joined.report.input_validation_errors, []);
+  assert.equal(joined.report.selected_suite_result, "PASS");
+  assert.equal(joined.report.rows.filter((row) => archiveCaseIds.includes(row.id) && row.status === "PASS").length, 4);
+  assert.equal(joined.report.rows.length, requiredCaseCount);
+
+  // The same case in both reports is a duplicate, not two passes.
+  const twice = await syntheticReport("full", { playwright: playwrightFor(executors), profilePlaywright: playwrightFor(archive) });
+  assert.equal(twice.report.selected_suite_result, "FAIL");
+  for (const id of archiveCaseIds) {
+    assert.equal(twice.report.rows.find((row) => row.id === id)?.status, "FAIL", id);
+    assert.ok(twice.report.input_validation_errors.some((error) => error.id === id && error.code === "duplicate_identity"), id);
+  }
+
+  // A pass recorded on the default stack is not evidence for a profile case.
+  const wrongStack = await syntheticReport("full", { playwright: playwrightFor(executors), profilePlaywright: null });
+  for (const id of archiveCaseIds) {
+    assert.equal(wrongStack.report.rows.find((row) => row.id === id)?.status, "FAIL", id);
+    assert.ok(wrongStack.report.input_validation_errors.some((error) => error.id === id && error.code === "execution_profile_mismatch"), id);
+  }
+  // A default-stack case smuggled into the profile report is refused too.
+  const smuggled = await syntheticReport("full", { playwright: playwrightFor(rest.slice(1)), profilePlaywright: playwrightFor([...archive, rest[0]]) });
+  assert.equal(smuggled.report.rows.find((row) => row.id === rest[0].id)?.status, "FAIL");
+  assert.equal(smuggled.report.selected_suite_result, "FAIL");
+
+  // A profile report that lacks a case leaves it omitted, which blocks.
+  const short = await syntheticReport("full", { playwright: playwrightFor(rest), profilePlaywright: playwrightFor(archive.slice(1)) });
+  assert.deepEqual(short.report.omitted, [archive[0].id]);
+  assert.equal(short.report.selected_suite_result, "FAIL");
+});
+
+test("the profile invocation gates its own four cases and nothing else", async () => {
+  const archive = catalog.operations.filter((op) => archiveCaseIds.includes(op.id));
+  const own = await syntheticReport("full", { playwright: playwrightFor(archive), profile: "archive199_manual_poll" });
+  assert.deepEqual([...own.report.selected_suite_ids].sort(), [...archiveCaseIds].sort());
+  assert.equal(own.report.invocation_profile, "archive199_manual_poll");
+  assert.equal(own.report.suite_result, "PASS");
+  assert.equal(own.report.overall, "FAIL");
+  // Four cases are not the full plan: only the joined report may say so.
+  assert.equal(own.report.full_qualification, "NOT_RUN");
+  assert.deepEqual(own.report.omitted, []);
+  const failed = await syntheticReport("full", { playwright: playwrightFor(archive, { id: archive[0].id, actual: "failed" }), profile: "archive199_manual_poll" });
+  assert.equal(failed.report.suite_result, "FAIL");
+  const foreign = catalog.operations.find((op) => op.disposition === "execute" && op.suite === "smoke");
+  const mixed = await syntheticReport("full", { playwright: playwrightFor([...archive, foreign]), profile: "archive199_manual_poll" });
+  assert.equal(mixed.report.suite_result, "FAIL");
+  assert.ok(mixed.report.input_validation_errors.some((error) => error.id === foreign.id && error.code === "execution_profile_mismatch"));
+  await assert.rejects(syntheticReport("full", { playwright: playwrightFor(archive), profile: "unknown" }), /known profile/);
 });
 
 for (const [suite, selectedCount] of [["smoke", 16], ["soak", 2]]) {
@@ -276,9 +346,18 @@ test("existing CI enforcement still accepts smoke and rejects incomplete full re
       process.env.LAB_SUITE_INPUT = suite;
       await writeFile(join(evidence, "identity.json"), JSON.stringify({ candidate_sha: report.candidate, suite, seed: 1, run_id: report.run_id }));
       await writeFile(join(reportDir, "report.json"), JSON.stringify(report));
-      const enforced = enforceReport({ evidence, engine, reportDir });
+      // A full report joins the profile invocation's evidence, so the gate
+      // must be given that evidence too.
+      const profileEvidence = join(scratch, `profile-${suite}`);
+      await mkdir(profileEvidence);
+      await writeFile(join(profileEvidence, "playwright.json"), "{}");
+      await writeFile(join(profileEvidence, "identity.json"), JSON.stringify({ candidate_sha: report.candidate, suite, seed: 1,
+        run_id: "syntheticprofile1", archive199_manual_poll_interval_secs: 3600 }));
+      const enforced = enforceReport({ evidence, engine, reportDir, profileEvidence });
       assert.deepEqual(enforced.reasons, []);
       assert.equal(enforced.ok, suite === "smoke");
+      const withoutProfile = enforceReport({ evidence, engine, reportDir });
+      assert.deepEqual(withoutProfile.reasons, suite === "full" ? ["infrastructure FAIL: report does not match the supplied profile evidence"] : []);
     }
   } finally {
     for (const key of keys) {

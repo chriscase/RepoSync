@@ -6,7 +6,12 @@ import { Lab } from "../playwright/runtime.ts";
 const requested = new Set((process.env.LAB_SUITES || "smoke").split(",").map((item) => item.trim()).filter(Boolean));
 const selected = new Set(requested);
 if (selected.has("full")) selected.add("smoke");
-const operations = catalog.operations.filter((operation) => operation.disposition === "execute" && selected.has(operation.suite));
+// A row with a profile needs the stack that profile starts. The profile
+// invocation runs only those rows; every other invocation leaves them out, so
+// no case is run twice or run against a stack it cannot pass on.
+const profile = process.env.ACCEPTANCE_LAB_ARCHIVE199_MANUAL_POLL === "1" ? "archive199_manual_poll" : "";
+const operations = catalog.operations.filter((operation) => operation.disposition === "execute" && selected.has(operation.suite)
+  && ((operation as { profile?: string }).profile ?? "") === profile);
 
 // One worker preserves order, while default mode continues after a failure.
 test.describe.configure({ mode: "default" });

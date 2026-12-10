@@ -7,6 +7,24 @@ export function operationSelected(suite, operation) {
   return false;
 }
 
+// A profile row needs a stack the default invocation does not start (for
+// example a global scheduler timer of one hour). It runs in its own lab
+// invocation and is absent from every other one.
+export const LAB_PROFILES = { archive199_manual_poll: "ACCEPTANCE_LAB_ARCHIVE199_MANUAL_POLL" };
+
+export function operationProfile(operation) {
+  return typeof operation?.profile === "string" ? operation.profile : "";
+}
+
+// invocationProfile is the profile of the invocation that wrote the main
+// Playwright report ("" for the default stack). profileEvidence says a second
+// report from the profile invocation was supplied to this aggregation.
+export function operationInInvocation(operation, invocationProfile, profileEvidence) {
+  const profile = operationProfile(operation);
+  if (invocationProfile) return profile === invocationProfile;
+  return profile === "" || Boolean(profileEvidence);
+}
+
 export function validateQualificationPlan(plan) {
   if (plan?.schema !== "reposync.acceptance-lab.qualification-plan.v1"
       || !Array.isArray(plan.required_case_ids) || plan.required_case_ids.length === 0
@@ -45,6 +63,9 @@ export function validateCatalogOperations(catalog) {
     if (!["execute", "engine", "not_run"].includes(operation.disposition)
         || !["smoke", "full", "soak"].includes(operation.suite)) {
       checked.errors.push({ source: "operation-catalog", id: operation.id, code: "invalid_executor_declaration" });
+    }
+    if (operation.profile !== undefined && (!Object.hasOwn(LAB_PROFILES, operation.profile) || operation.disposition !== "execute")) {
+      checked.errors.push({ source: "operation-catalog", id: operation.id, code: "invalid_profile" });
     }
     if (operation.r_criteria !== undefined && (!Array.isArray(operation.r_criteria)
         || operation.r_criteria.some((criterion) => typeof criterion !== "string"))) {
