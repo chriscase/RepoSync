@@ -140,7 +140,15 @@ fn report(site: &VerifiedSite) -> usize {
                     );
                 }
                 paths(
-                    "Executable on one side only, with equal content. The upgrade leaves each as it is, and a later edit of the content does not change it. To make the sides agree, set or remove svn:executable in SVN, or change the mode in Git, after the upgrade:",
+                    "svn:auto-props rules in force for this branch, each with the directory that carries it. SVN applies them to a file that is new in SVN. After the upgrade, a new file from Git that SVN would store with other bytes under such a rule (svn:eol-style, svn:keywords) is held by name and nothing is written:",
+                    &proof.svn_auto_props,
+                );
+                paths(
+                    "Keywords in expanded form in the Git fork commit, as the old import wrote them. The fork is history and is accepted so. The branch tip holds none:",
+                    &proof.fork_keyword_expanded,
+                );
+                paths(
+                    "Executable on one side only, with equal content. The upgrade leaves each as it is, and a later edit of the content does not change it. A rename decides the bit like any change of it: after `svn mv` of a file executable in Git only, the renamed file is not executable in Git, and after a Git rename of a file executable in SVN only, svn:executable is gone from the renamed file. To make the sides agree, set or remove svn:executable in SVN, or change the mode in Git, after the upgrade:",
                     &proof.executable_only,
                 );
                 paths(
@@ -158,7 +166,10 @@ fn report(site: &VerifiedSite) -> usize {
             SitePairOutcome::Refused(reason) => {
                 refused += 1;
                 println!("  REFUSED ({}): {}", reason.name(), reason.explain());
-                paths("The paths this is about:", &report.refused_paths);
+                paths(
+                    "The paths, revisions or records this is about:",
+                    &report.refused_paths,
+                );
             }
         }
     }

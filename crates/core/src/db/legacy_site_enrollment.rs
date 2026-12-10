@@ -48,6 +48,9 @@ pub struct LegacySitePair {
     pub retained: bool,
     /// A stored-state reason this pair cannot be verified.
     pub blocked: Option<SiteRefusal>,
+    /// The full-import rows that are not ascending SVN-to-Git mappings or
+    /// that a retained sync record contradicts, each with what is wrong.
+    pub import_issues: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -172,21 +175,35 @@ fn read_pair(
             r.get::<_, String>(2)?,
         ))
     })?;
+    let mut import_issues = Vec::new();
     for row in rows {
         let (svn_rev, git_sha, direction) = row?;
         // The installed full import wrote each revision to both tables, and
         // maintenance later deleted the sync record. A mapping needs no
-        // record: the revision-by-revision replay proves it. A retained
-        // record of the same revision must still say the same.
+        // record: the verifier checks it against SVN and Git as they are. A
+        // retained record of the same revision must still say the same.
         let contradicted = records
             .iter()
             .any(|r| r.svn_rev == svn_rev && (r.outbound || r.git_sha != git_sha));
-        if direction != "svn_to_git" || contradicted {
-            block(SiteRefusal::ImportMappingMismatch);
+        if direction != "svn_to_git" {
+            import_issues.push(format!("r{svn_rev}: the mapping is not an SVN-to-Git row"));
+        }
+        if contradicted {
+            import_issues.push(format!(
+                "r{svn_rev}: a retained sync record gives this revision another commit or direction"
+            ));
+        }
+        if pair
+            .pins
+            .mappings
+            .last()
+            .is_some_and(|(previous, _)| *previous >= svn_rev)
+        {
+            import_issues.push(format!("r{svn_rev}: the revision is mapped more than once"));
         }
         pair.pins.mappings.push((svn_rev, git_sha));
     }
-    if pair.pins.mappings.windows(2).any(|w| w[0].0 >= w[1].0) {
+    if !import_issues.is_empty() {
         block(SiteRefusal::ImportMappingMismatch);
     }
     if !installed {
@@ -225,6 +242,7 @@ fn read_pair(
         || !pair.pins.mappings.is_empty()
         || inbound.is_some();
     pair.records = records;
+    pair.import_issues = import_issues;
     pair.inbound_git_sha = inbound;
     super::ordinary_writer_windows::require_quiet_for_refresh(conn, &id, &pair.pins.scope_uuid)
         .map_err(|_| refused(SiteRefusal::DatabaseNotQuiet))?;
@@ -291,6 +309,7 @@ fn read_site(conn: &Connection, installed: bool) -> Result<LegacySitePins, Datab
                 inbound_git_sha: None,
                 retained: false,
                 blocked: None,
+                import_issues: vec![],
             },
             (
                 text(r, 11)?,
@@ -711,7 +730,7 @@ mod tests {
     #[test]
     fn an_import_mapping_needs_no_sync_record() {
         // The installed daemon deleted sync records after 90 days and kept
-        // `commit_map`. The mapping alone is read for the replay.
+        // `commit_map`. The mapping is read without its record.
         let conn = installed();
         conn.execute_batch("DELETE FROM sync_records").unwrap();
         let pins = read_legacy_site_pins(&conn).unwrap();

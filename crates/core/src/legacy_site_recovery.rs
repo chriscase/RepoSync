@@ -20,6 +20,7 @@
 //! 3. The complete SVN tree at a frontier revision equals the Git branch
 //!    tip: the same paths, each a file or a link on both sides, with the
 //!    bytes SVN stores equal to the bytes Git holds (`legacy_site_tree`).
+//!    A keyword the installed import left expanded in Git is a difference.
 //!    The frontier is the last branch revision that is at or below the
 //!    stored SVN cursor or is the bridge's own commit. Every later revision
 //!    is company work the bridge had not read, and none of those precedes
@@ -30,9 +31,13 @@
 //! 4. For a copy, the Git branch and the parent pair's branch share a commit
 //!    whose tree equals the SVN branch at its creation, and none of the
 //!    pair's records lies at or below that commit. It is the fork. A later
-//!    fast-forward or merge between the two branches does not move it.
-//! 5. A full import retained in `commit_map` still passes the single-pair
-//!    revision-by-revision replay.
+//!    fast-forward or merge between the two branches does not move it. The
+//!    fork is history: there, and only there, a keyword in expanded form is
+//!    accepted and listed.
+//! 5. Every full-import row retained in `commit_map` names a revision of
+//!    this incarnation and a commit of the Git branch that names that
+//!    revision, in the order of the revisions. The imported revisions are
+//!    not replayed: see `import_evidence`.
 //!
 //! Enrollment then starts every pair from the proved point: the SVN cursor
 //! is the frontier and the handled Git cursor is the branch tip, with a
@@ -50,17 +55,22 @@ use git2::{Oid, Repository};
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::db::historical_enrollment::LegacyPairPins;
 use crate::db::historical_transport::RegisteredTransport;
 use crate::db::legacy_site_enrollment::{LegacySitePair, LegacySitePins};
 use crate::db::lineage_checkpoints::CanonicalLineage;
-use crate::legacy_site_tree::{read_svn_snapshot, PathList, SvnSnapshot, TreeRefusal};
-use crate::legacy_svn_recovery::{
-    branch_log_at, branch_url, digest, history_digest, mapped_trees, observe_svn, oid, open_mirror,
-    registered_ref, BranchLog,
+use crate::legacy_site_tree::{
+    read_auto_props, read_svn_snapshot, ExpandedKeywords, GitFingerprints, PathList, SvnSnapshot,
+    TreeRefusal,
 };
-use crate::svn::{SvnClient, SvnInfo};
+use crate::legacy_svn_recovery::{
+    branch_log_at, branch_url, digest, history_digest, oid, open_mirror, registered_ref, BranchLog,
+};
+use crate::svn::{SvnClient, SvnInfo, SvnLogEntry};
 
 const MARKER: &str = "[reposync]";
+/// How many shared commits the fork search tries between two progress lines.
+const FORK_PROGRESS_EVERY: usize = 1000;
 
 macro_rules! site_refusals {
     ($($variant:ident => $name:literal, $explain:literal;)*) => {
@@ -112,7 +122,7 @@ site_refusals! {
     UnsupportedSyncRecord => "unsupported_sync_record",
         "A retained sync record is not a complete applied SVN-to-Git or Git-to-SVN mapping.";
     ImportMappingMismatch => "import_mapping_mismatch",
-        "The retained full-import mappings are not ascending SVN-to-Git rows, or a retained sync record contradicts one.";
+        "A retained full-import mapping does not belong to this pair's SVN branch and Git branch, or a retained sync record contradicts it.";
     CursorContradiction => "cursor_contradiction",
         "Two stored copies of one cursor disagree.";
     CursorMissing => "cursor_missing",
@@ -143,8 +153,6 @@ site_refusals! {
         "The stored Git-to-SVN cursor is not a commit of the Git branch at or below the stored Git cursor.";
     ImportOnCopiedBranch => "import_on_copied_branch",
         "A full import was recorded for a branch whose SVN path began as a copy.";
-    ImportHistoryMismatch => "import_history_mismatch",
-        "The retained full import does not replay: an imported revision's tree and its Git commit differ, or the imported Git history is not linear.";
     ContentDiffers => "content_differs",
         "The files of the SVN branch at its verified frontier and of the Git branch tip differ.";
     ExecutableBitDiffers => "executable_bit_differs",
@@ -244,6 +252,14 @@ pub struct SitePairProof {
     pub svn_only_directories: PathList,
     /// How many nodes of the SVN branch carry each property. They stay in SVN.
     pub svn_properties: BTreeMap<String, usize>,
+    /// Each `svn:auto-props` rule in force for the branch at the pinned
+    /// revision, with the directory that carries it, above the branch or in
+    /// it. SVN applies them to a file the engine adds from Git.
+    pub svn_auto_props: PathList,
+    /// Files of a copied branch that the Git fork commit holds with keywords
+    /// in expanded form, as the installed import wrote them. The tip holds
+    /// none: there it is a refusal.
+    pub fork_keyword_expanded: PathList,
     pub provenance: Value,
 }
 
@@ -477,6 +493,7 @@ fn tip_delta(repo: &Repository, tip: Oid) -> Result<serde_json::Map<String, Valu
     };
     let diff = repo.diff_tree_to_tree(parent.as_ref(), Some(&commit.tree()?), None)?;
     let mut paths = serde_json::Map::new();
+    let mut unsupported = Vec::new();
     for delta in diff.deltas() {
         let path = |file: git2::DiffFile| -> Result<String> {
             Ok(std::str::from_utf8(file.path_bytes().context("unnamed Git path")?)?.to_owned())
@@ -487,15 +504,29 @@ fn tip_delta(repo: &Repository, tip: Oid) -> Result<serde_json::Map<String, Valu
             continue;
         }
         let (git_mode, kind, flag) = match new.mode() {
-            git2::FileMode::Blob => (33188, "svn_executable", false),
+            // Git stores a group-writable file as it stores any plain file,
+            // and the tree comparison reads it as one.
+            git2::FileMode::Blob | git2::FileMode::BlobGroupWritable => {
+                (33188, "svn_executable", false)
+            }
             git2::FileMode::BlobExecutable => (33261, "svn_executable", true),
             git2::FileMode::Link => (40960, "svn_special", true),
             // Git has entries, such as submodules, that SVN cannot hold.
-            _ => anyhow::bail!(SiteRefusal::GitEntryUnsupported),
+            _ => {
+                unsupported.push(path(new)?);
+                continue;
+            }
         };
         let sha256 = hex::encode(Sha256::digest(repo.find_blob(new.id())?.content()));
         let entry = json!({"sha256": sha256, "git_mode": git_mode, kind: flag});
         paths.insert(path(new)?, entry);
+    }
+    if !unsupported.is_empty() {
+        unsupported.sort();
+        return Err(anyhow::Error::new(TreeRefusal {
+            reason: SiteRefusal::GitEntryUnsupported,
+            paths: PathList::of(unsupported),
+        }));
     }
     Ok(paths)
 }
@@ -522,9 +553,102 @@ fn snapshot_evidence(
         "comparison": "stored_form_paths_kinds_bytes_v1",
         "nodes": snapshot.node_count(), "files": matched.files,
         "svn_properties": snapshot.properties(),
+        "keyword_expanded_sha256": digest(&matched.keyword_expanded)?,
         "executable_only_sha256": digest(&matched.executable_only)?,
         "svn_only_directories_sha256": digest(&snapshot.empty_directories())?}),
     )
+}
+
+/// A refusal that names the revisions or records it is about.
+fn listed(reason: SiteRefusal, items: impl IntoIterator<Item = String>) -> anyhow::Error {
+    anyhow::Error::new(TreeRefusal {
+        reason,
+        paths: PathList::of(items),
+    })
+}
+
+/// The retained full import. `commit_map` was never pruned, so every trunk
+/// the installed release imported still carries one row for each imported
+/// revision, and those revisions are the years of SVN history from before
+/// the bridge.
+///
+/// The imported revisions are not checked out and compared with their Git
+/// commits. Nothing that is written or done after the upgrade depends on
+/// what an imported revision held:
+///
+/// * Enrollment writes the SVN cursor (the frontier), the Git cursors (the
+///   branch tip), the receipt for the tip and the canonical lineage. The
+///   lineage is the branch's identity as the SVN log gives it. The cursors
+///   and the receipt rest on the comparison of the complete SVN tree at the
+///   frontier with the Git tip. None of them is taken from an imported
+///   revision or its tree.
+/// * The engine reads SVN revisions above the frontier and Git commits
+///   above the tip. For a Team pair it never looks a revision or a commit
+///   up in `commit_map`: it only asks whether the pair has any row at all,
+///   when it pins a lineage. Its own-commit checks read `sync_records`, and
+///   every retained record, an import's included, is checked in `prove`.
+/// * What a replay could add is that Git held what SVN held at each old
+///   revision. Sync resumes from one state only, the frontier and the tip,
+///   and there the two trees are compared completely. An old difference
+///   that is still present is found there, with its paths. One that is gone
+///   changes nothing the engine will read. The installed import did differ
+///   from SVN's stored form: it wrote keywords expanded, applied diffs, and
+///   left files out by policy. A replay refuses such a trunk for good.
+///
+/// What is kept is the proof that the rows are this pair's own, which
+/// guards against a database recorded against other history: each row
+/// names a revision of this incarnation of the SVN path that the bridge had
+/// read, and a commit of the registered Git branch whose trailer names that
+/// revision, and the commits follow each other in the order of their
+/// revisions. That a retained sync record agrees with its mapping, and that
+/// the rows are ascending SVN-to-Git rows, is checked where they are read.
+fn import_evidence(
+    pins: &LegacyPairPins,
+    by_rev: &BTreeMap<i64, &SvnLogEntry>,
+    in_branch: &HashSet<Oid>,
+    repo: &Repository,
+) -> Result<Value> {
+    let mut wrong = Vec::new();
+    let mut previous: Option<Oid> = None;
+    for (revision, sha) in &pins.mappings {
+        let commit = oid(sha).ok().filter(|id| in_branch.contains(id));
+        let problem = if !by_rev.contains_key(revision) {
+            Some("is not a revision of this SVN branch")
+        } else if *revision > pins.last_svn_rev {
+            Some("is above the stored SVN cursor")
+        } else if let Some(id) = commit {
+            let message = repo.find_commit(id)?;
+            let message = String::from_utf8_lossy(message.message_bytes());
+            if !names_revision(&message, *revision) {
+                Some("names a commit whose message does not name this revision")
+            } else if previous.is_some_and(|earlier| {
+                earlier == id || !repo.graph_descendant_of(id, earlier).unwrap_or(false)
+            }) {
+                Some("names a commit that does not come after the commit of the revision before it")
+            } else {
+                None
+            }
+        } else {
+            Some("names a commit that is not in the Git branch")
+        };
+        if let Some(problem) = problem {
+            let short = sha
+                .get(..8)
+                .filter(|short| short.bytes().all(|b| b.is_ascii_hexdigit()))
+                .unwrap_or("?");
+            wrong.push(format!("r{revision} -> {short}: {problem}"));
+        }
+        previous = commit.or(previous);
+    }
+    if !wrong.is_empty() {
+        return Err(listed(SiteRefusal::ImportMappingMismatch, wrong));
+    }
+    Ok(json!({
+        "profile": "import_mappings_v1",
+        "through_revision": pins.mappings.last().map(|(revision, _)| revision),
+        "mapping_count": pins.mappings.len(),
+        "mappings_sha256": digest(&pins.mappings)?,
+    }))
 }
 
 fn first_parent_chain(repo: &Repository, tip: Oid) -> Result<Vec<Oid>> {
@@ -566,12 +690,28 @@ async fn prove(
     );
     // The cursor and every mapping must belong to this incarnation. A path
     // that was deleted and recreated starts a new, later incarnation.
-    ensure!(
-        pins.last_svn_rev >= created
-            && pair.records.iter().all(|r| r.svn_rev >= created)
-            && pins.mappings.iter().all(|(rev, _)| *rev >= created),
-        SiteRefusal::HistoryPredatesBranch
-    );
+    let older: Vec<String> = (pins.last_svn_rev < created)
+        .then(|| format!("stored SVN cursor r{}", pins.last_svn_rev))
+        .into_iter()
+        .chain(
+            pair.records
+                .iter()
+                .filter(|r| r.svn_rev < created)
+                .map(|r| format!("sync record r{}", r.svn_rev)),
+        )
+        .chain(
+            pins.mappings
+                .iter()
+                .filter(|(rev, _)| *rev < created)
+                .map(|(rev, _)| format!("full-import mapping r{rev}")),
+        )
+        .collect();
+    if !older.is_empty() {
+        return Err(listed(
+            SiteRefusal::HistoryPredatesBranch,
+            std::iter::once(format!("the SVN branch path was created at r{created}")).chain(older),
+        ));
+    }
 
     // The Git branch as it is: every commit by abbreviated name, whether
     // its message carries the bridge's marker, and how many commits name
@@ -579,12 +719,14 @@ async fn prove(
     // carried a commit with the marker to SVN, and it wrote one commit for
     // a revision. A cherry-pick of a bridge commit keeps the trailer.
     let mut by_prefix: HashMap<String, Vec<Oid>> = HashMap::new();
+    let mut in_branch = HashSet::new();
     let mut marked = HashSet::new();
     let mut trailers: HashMap<i64, usize> = HashMap::new();
     let mut walk = repo.revwalk()?;
     walk.push(tip)?;
     for id in walk {
         let id = id?;
+        in_branch.insert(id);
         by_prefix
             .entry(id.to_string()[..8].to_owned())
             .or_default()
@@ -772,33 +914,41 @@ async fn prove(
         );
     }
 
-    // A retained full import keeps the single-pair proof: every imported
-    // revision is checked out and compared with its linear Git commit.
-    let mut import = Value::Null;
-    if let Some((revision, sha)) = pins.mappings.last() {
-        ensure!(
-            identity.copy_from_path.is_none(),
-            SiteRefusal::ImportOnCopiedBranch
-        );
-        let mut prefix = pins.clone();
-        prefix.last_svn_rev = *revision;
-        prefix.last_git_sha.clone_from(sha);
-        let trees = mapped_trees(&prefix, mirror).context(SiteRefusal::ImportHistoryMismatch)?;
-        let replay = observe_svn(&seen.client, &pins.svn_url, &prefix, mirror, &trees)
-            .await
-            .context(SiteRefusal::ImportHistoryMismatch)?;
-        ensure!(
-            replay.identity == *identity,
-            SiteRefusal::ImportHistoryMismatch
-        );
-        import = json!({"through_revision": revision, "mapping_count": trees.len(),
-            "branch_log_sha256": replay.log, "projected_trees_sha256": replay.snapshots});
-    }
+    let import = if pins.mappings.is_empty() {
+        Value::Null
+    } else {
+        if let (Some(source), Some(revision)) = (&identity.copy_from_path, identity.copy_from_rev) {
+            let mapped = |at: Option<&(i64, String)>| at.map_or(0, |(revision, _)| *revision);
+            return Err(listed(
+                SiteRefusal::ImportOnCopiedBranch,
+                [
+                    format!(
+                        "the SVN branch was created at r{created} as a copy of {source}@{revision}"
+                    ),
+                    format!(
+                        "{} full-import mappings, r{} to r{}",
+                        pins.mappings.len(),
+                        mapped(pins.mappings.first()),
+                        mapped(pins.mappings.last())
+                    ),
+                ],
+            ));
+        }
+        import_evidence(pins, &by_rev, &in_branch, repo)?
+    };
 
-    // Content: complete SVN tree at the frontier equals the Git tip.
+    // Content: complete SVN tree at the frontier equals the Git tip. A file
+    // the installed import left in Git with expanded keywords is a
+    // difference here, under its own class: the two sides hold other bytes.
     let tip_tree = repo.find_commit(tip)?.tree_id();
     let at_frontier = read_svn_snapshot(&seen.client, &seen.info, frontier).await?;
-    let matched = at_frontier.compare(repo, tip_tree, SiteRefusal::ContentDiffers, true)?;
+    let matched = at_frontier.compare(
+        repo,
+        tip_tree,
+        SiteRefusal::ContentDiffers,
+        true,
+        ExpandedKeywords::Differ,
+    )?;
     let frontier_snapshot = snapshot_evidence(&at_frontier, tip_tree, &matched)?;
     // The receipt enrollment writes for the tip states, for each path the
     // tip commit changed, that SVN holds it with Git's bytes and Git's
@@ -822,6 +972,7 @@ async fn prove(
     let mut parent_history = HashSet::new();
     let mut fork = None;
     let mut copy_snapshot = Value::Null;
+    let mut fork_keyword_expanded = PathList::default();
     match (&identity.copy_from_path, identity.copy_from_rev) {
         (Some(source), Some(revision)) => {
             let source = source.trim_start_matches('/');
@@ -859,6 +1010,20 @@ async fn prove(
             // tried first. A fast-forward or a merge between the branches
             // moves that commit and leaves the fork where it was, so every
             // other shared commit is tried after it, newest first.
+            //
+            // The fork is an old commit. Where the parent was imported by
+            // the installed release, it holds keyword files in expanded
+            // form, and no one can change that now. Such a file is accepted
+            // here and listed. The fork only says where the Git branch left
+            // its parent: nothing is enrolled from its content, and the
+            // content sync resumes from is compared at the tip, where an
+            // expanded keyword is a difference.
+            //
+            // A branch that often merges from its parent shares thousands
+            // of commits with it. A tree whose fingerprint differs from the
+            // SVN branch's cannot be equal and is passed over without a
+            // comparison. The fingerprints are kept for each directory, so
+            // one more commit costs the directories it changed.
             parent_history = {
                 let mut walk = repo.revwalk()?;
                 walk.push(verified.tip)?;
@@ -875,25 +1040,43 @@ async fn prove(
             let mut first_difference = None;
             let mut below_records = false;
             let mut found = None;
+            let mut fingerprints = GitFingerprints::default();
+            let started = std::time::Instant::now();
             // A commit that cannot be read is an error, not a commit to pass over.
             let shared =
                 walk.filter(|id| id.as_ref().map_or(true, |id| parent_history.contains(id)));
-            for id in direct.map(Ok).into_iter().chain(shared) {
+            for (tried, id) in direct.map(Ok).into_iter().chain(shared).enumerate() {
                 let id = id?;
+                if tried > 0 && tried % FORK_PROGRESS_EVERY == 0 {
+                    tracing::info!(
+                        shared_commits_tried = tried,
+                        distinct_trees = trees.len(),
+                        elapsed_seconds = started.elapsed().as_secs(),
+                        "Searching the Git fork of a copied branch"
+                    );
+                }
                 let tree = repo.find_commit(id)?.tree_id();
                 let equal = match trees.get(&tree) {
                     Some(equal) => *equal,
                     None => {
-                        let compared = at_creation.compare(
-                            repo,
-                            tree,
-                            SiteRefusal::CopyPointDiffersFromGitFork,
-                            false,
-                        );
-                        let equal = compared.is_ok();
-                        if let Err(error) = compared {
-                            first_difference.get_or_insert(error);
-                        }
+                        // One full comparison is always made, so that a
+                        // refusal can name the paths that differ.
+                        let certain_difference = (first_difference.is_some() || below_records)
+                            && !at_creation.may_equal(repo, tree, &mut fingerprints)?;
+                        let equal = !certain_difference
+                            && match at_creation.compare(
+                                repo,
+                                tree,
+                                SiteRefusal::CopyPointDiffersFromGitFork,
+                                false,
+                                ExpandedKeywords::Accept,
+                            ) {
+                                Ok(_) => true,
+                                Err(error) => {
+                                    first_difference.get_or_insert(error);
+                                    false
+                                }
+                            };
                         trees.insert(tree, equal);
                         equal
                     }
@@ -920,9 +1103,15 @@ async fn prove(
             };
             // The chosen commit once more, byte for byte.
             let tree = repo.find_commit(base)?.tree_id();
-            let matched =
-                at_creation.compare(repo, tree, SiteRefusal::CopyPointDiffersFromGitFork, true)?;
+            let matched = at_creation.compare(
+                repo,
+                tree,
+                SiteRefusal::CopyPointDiffersFromGitFork,
+                true,
+                ExpandedKeywords::Accept,
+            )?;
             copy_snapshot = snapshot_evidence(&at_creation, tree, &matched)?;
+            fork_keyword_expanded = PathList::of(matched.keyword_expanded.iter().cloned());
             lineage_parent = Some(parent.pins.repo_id.clone());
             fork = Some(base.to_string());
         }
@@ -956,6 +1145,15 @@ async fn prove(
         }
     }
     let enrolled_svn_rev = pins.last_svn_rev.max(frontier);
+    // The rules SVN applies to a file that is new in SVN, as they are at
+    // the pinned revision: these are the ones in force when sync resumes.
+    // They are shown to the operator and are not part of the reviewed
+    // evidence, which holds nothing above the frontier.
+    let svn_auto_props = if seen.info.latest_rev == frontier {
+        at_frontier.auto_props().to_vec()
+    } else {
+        read_auto_props(&seen.client, &seen.info, seen.info.latest_rev).await?
+    };
 
     let through: Vec<_> = entries
         .iter()
@@ -1030,6 +1228,8 @@ async fn prove(
             ),
             svn_only_directories: PathList::of(at_frontier.empty_directories().iter().cloned()),
             svn_properties: at_frontier.properties().clone(),
+            svn_auto_props: PathList::of(svn_auto_props),
+            fork_keyword_expanded,
             provenance,
         },
         Proved {
@@ -1115,6 +1315,9 @@ pub(crate) async fn verify_site(
     let mut observed = Vec::new();
     for (index, (pair, transport)) in pins.pairs.iter().zip(transports).enumerate() {
         let outcome = if let Some(reason) = pair.blocked {
+            if reason == SiteRefusal::ImportMappingMismatch {
+                refused_paths.insert(index, PathList::of(pair.import_issues.iter().cloned()));
+            }
             Some(SitePairOutcome::Refused(reason))
         } else if !pair.retained {
             Some(SitePairOutcome::NoHistory)
@@ -1399,8 +1602,32 @@ mod tests {
         let fourth = commit(&[("module", b"", 0o160000)], Some(third));
         let refused = tip_delta(&repo, fourth).unwrap_err();
         assert_eq!(
-            refused.downcast_ref::<SiteRefusal>(),
-            Some(&SiteRefusal::GitEntryUnsupported)
+            SiteRefusal::classify(&refused, SiteRefusal::ContentDiffers),
+            SiteRefusal::GitEntryUnsupported
+        );
+        assert_eq!(SiteRefusal::paths(&refused).sample, ["module"]);
+        // A group-writable file is a plain file, as in the tree comparison.
+        // libgit2 does not write that mode itself, so the tree is written raw.
+        let mut raw = b"100664 shared.txt\0".to_vec();
+        raw.extend_from_slice(repo.blob(b"shared").unwrap().as_bytes());
+        let tree = repo
+            .odb()
+            .unwrap()
+            .write(git2::ObjectType::Tree, &raw)
+            .unwrap();
+        let fifth = repo
+            .commit(
+                None,
+                &author,
+                &author,
+                "work",
+                &repo.find_tree(tree).unwrap(),
+                &[&repo.find_commit(third).unwrap()],
+            )
+            .unwrap();
+        assert_eq!(
+            tip_delta(&repo, fifth).unwrap()["shared.txt"],
+            json!({"sha256": sha(b"shared"), "git_mode": 33188, "svn_executable": false})
         );
     }
 }

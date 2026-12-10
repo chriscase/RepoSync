@@ -624,7 +624,7 @@ async fn every_content_refusal_names_its_class_and_its_paths() {
     );
     assert_eq!(
         report(&site, &verified, "feature-x").refused_paths.sample,
-        ["content differs: k.txt"]
+        ["keyword expanded in Git: k.txt"]
     );
     assert_eq!(
         refusal(&site, &verified, "release-1"),
@@ -790,4 +790,360 @@ async fn a_pair_with_lfs_configured_is_compared_blob_against_stored_bytes() {
     for name in ["main", "rel"] {
         syncs_both_ways_without_replay(&site, name, 0).await;
     }
+}
+
+/// A company commit to the history working copy of a trunk not yet imported.
+fn history_commit(wc: &Path, message: &str, change: impl FnOnce(&Path)) {
+    change(wc);
+    svn_add_all(wc);
+    svn(wc, &["commit", "-q", "-m", message]);
+    svn(wc, &["update", "-q"]);
+}
+
+/// Trunk as a company had it for years before the bridge: ordinary names,
+/// properties, an empty directory and a keyword file, all in revisions the
+/// old full import then imported one by one.
+fn trunk_with_years_of_history() -> Site {
+    let mut site = Site::new();
+    site.import_trunk_history(|wc| {
+        history_commit(wc, "names", |wc| {
+            write(wc, "Release Notes.txt", "notes\n");
+            write(wc, "c++.txt", "plus\n");
+            write(wc, "grüße.txt", "accents\n");
+            write(wc, "docs/read me/x y.txt", "nested\n");
+            write(wc, "a.txt", "one\n");
+        });
+        history_commit(wc, "properties", |wc| {
+            write(wc, "unix.txt", "line one\nline two\n");
+            write(wc, "plain.txt", "no keyword text here\n");
+            svn_add_all(wc);
+            svn(wc, &["propset", "-q", "svn:ignore", "*.o\nbuild", "."]);
+            svn(
+                wc,
+                &["propset", "-q", "svn:eol-style", "native", "unix.txt"],
+            );
+            svn(wc, &["propset", "-q", "svn:keywords", "Id", "plain.txt"]);
+            svn(
+                wc,
+                &["propset", "-q", "svn:mergeinfo", "/branches/old:1", "."],
+            );
+            svn(
+                wc,
+                &["propset", "-q", "svn:mime-type", "text/plain", "a.txt"],
+            );
+            let rule = "*.png = svn:mime-type=image/png";
+            svn(wc, &["propset", "-q", "svn:auto-props", rule, "."]);
+        });
+        history_commit(wc, "an empty directory", |wc| {
+            svn(wc, &["mkdir", "-q", "--parents", "empty/inner"]);
+        });
+        history_commit(wc, "a keyword file", |wc| {
+            write(wc, "src/ver.txt", "$Id$\n$Rev$ of the build\nbody\n");
+            svn_add_all(wc);
+            svn(
+                wc,
+                &["propset", "-q", "svn:keywords", "Id Rev", "src/ver.txt"],
+            );
+        });
+        history_commit(wc, "later work", |wc| {
+            write(wc, "a.txt", "two\n");
+            svn(wc, &["mv", "-q", "c++.txt", "c++ old.txt"]);
+        });
+    });
+    // A rule for the whole repository, set on its root after the import.
+    run(
+        "svnmucc",
+        None,
+        &[
+            "-m",
+            "site rules",
+            "propset",
+            "svn:auto-props",
+            "*.sh = svn:executable\n*.c = svn:eol-style=native;svn:keywords=Id",
+            &site.svn_root,
+        ],
+    );
+    site
+}
+
+fn pruned_import_records(site: &Site) -> (i64, i64) {
+    let id = &site.pair("main").id;
+    site.conn()
+        .query_row(
+            "SELECT (SELECT count(*) FROM commit_map WHERE repo_id=?1),
+                (SELECT count(*) FROM sync_records r JOIN commit_map m
+                    ON m.repo_id=r.repo_id AND m.svn_rev=r.svn_rev WHERE r.repo_id=?1)",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+}
+
+const PAIRS: [&str; 4] = ["main", "rel-a", "rel-b", "fix-a"];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trunk_imported_from_years_of_ordinary_history_upgrades_with_its_branches() {
+    let mut site = trunk_with_years_of_history();
+    // The import wrote the keyword file as `svn export` gives it.
+    let [svn_side, git_side] = site.sides("main");
+    assert_eq!(svn_side["src/ver.txt"], b"$Id$\n$Rev$ of the build\nbody\n");
+    let imported = String::from_utf8(git_side["src/ver.txt"].clone()).unwrap();
+    assert!(
+        imported.starts_with("$Id: ver.txt 5 ") && imported.contains("\n$Rev: 5 $ of the build\n"),
+        "{imported}"
+    );
+    // Years of syncing, with branches copied from trunk and from a branch.
+    site.svn_commit("main", "b.txt", "company\n");
+    site.git_commit("main", "team.txt", "team\n");
+    site.legacy_cycle("main");
+    for (parent, name) in [("main", "rel-a"), ("main", "rel-b"), ("rel-a", "fix-a")] {
+        site.create_branch_pair(parent, name);
+        site.svn_commit(name, &format!("{name}-svn.txt"), "company branch\n");
+        site.git_commit(name, &format!("{name}-git.txt"), "team branch\n");
+        site.legacy_cycle(name);
+        site.svn_commit("main", "b.txt", &format!("after {name}\n"));
+        site.legacy_cycle("main");
+    }
+    // The old service deleted every sync record of that time. The import's
+    // mappings stay: one for each of the six imported revisions.
+    site.age(120);
+    assert!(site.legacy_maintenance() > 0);
+    assert_eq!(pruned_import_records(&site), (6, 0));
+    site.svn_commit("main", "recent.txt", "company recent\n");
+    site.legacy_cycle("main");
+    site.pause_all();
+    site.refresh_mirror();
+
+    // Names, properties and the empty directory of the imported history
+    // refuse nothing. The one thing that differs is named with its path, on
+    // trunk and on every branch that was copied while Git held it so.
+    let before = std::fs::read(site.db_path()).unwrap();
+    let verified = preview(&site).await.unwrap();
+    untouched(&site, &before);
+    assert_eq!(verified.review_sha256(), None);
+    for name in PAIRS {
+        assert_eq!(
+            refusal(&site, &verified, name),
+            Some(SiteRefusal::ContentDiffers),
+            "{name}"
+        );
+        assert_eq!(
+            refused_paths(&site, &verified, name),
+            ["keyword expanded in Git: src/ver.txt"],
+            "{name}"
+        );
+    }
+
+    // The remedy: on each branch one team commit that puts the stored form,
+    // and one cycle of the old service, which finds nothing to commit to SVN
+    // and moves on.
+    for name in PAIRS {
+        let revisions = site.youngest();
+        site.git_work(name, "keywords as SVN stores them", |clone| {
+            write(clone, "src/ver.txt", "$Id$\n$Rev$ of the build\nbody\n");
+        });
+        site.legacy_cycle(name);
+        assert_eq!(site.youngest(), revisions, "{name}");
+    }
+    let (verified, _db) = upgrade(&site).await;
+    for name in PAIRS {
+        let proof = verified_proof(&site, &verified, name);
+        // What the comparison accepted is shown.
+        for property in [
+            "svn:ignore",
+            "svn:eol-style",
+            "svn:keywords",
+            "svn:mergeinfo",
+            "svn:mime-type",
+        ] {
+            assert!(
+                proof.svn_properties.contains_key(property),
+                "{name} {property}"
+            );
+        }
+        assert_eq!(proof.svn_properties["svn:keywords"], 2, "{name}");
+        assert_eq!(proof.svn_only_directories.sample, ["empty"], "{name}");
+        // The rules SVN applies to a new file, on the root and on the branch.
+        let branch = &site.pair(name).svn_branch;
+        assert_eq!(
+            proof.svn_auto_props.sample,
+            [
+                "/: *.c = svn:eol-style=native;svn:keywords=Id".to_owned(),
+                "/: *.sh = svn:executable".to_owned(),
+                format!("/{branch}: *.png = svn:mime-type=image/png"),
+            ],
+            "{name}"
+        );
+        // The fork of a copied branch is an old commit and still holds the
+        // expanded form. The tip does not.
+        let expected: &[&str] = if name == "main" {
+            &[]
+        } else {
+            &["src/ver.txt"]
+        };
+        assert_eq!(proof.fork_keyword_expanded.sample, expected, "{name}");
+        let import = &proof.provenance["import"];
+        if name == "main" {
+            assert_eq!(import["mapping_count"], 6);
+            assert_eq!(import["through_revision"], 6);
+        } else {
+            assert!(import.is_null(), "{name}");
+        }
+    }
+    // Every pair then syncs both ways, the keyword file included.
+    for name in PAIRS {
+        syncs_both_ways_without_replay(&site, name, 0).await;
+        let engine = engine(&site, &site.pair(name).id);
+        site.svn_work(name, "company edits the keyword file", |wc| {
+            write(
+                wc,
+                "src/ver.txt",
+                "$Id$\n$Rev$ of the build\ncompany body\n",
+            );
+        });
+        assert_eq!(cycle(&engine).await, (1, 0), "{name}");
+        site.git_work(name, "team edits the keyword file", |clone| {
+            write(
+                clone,
+                "src/ver.txt",
+                "$Id$\n$Rev$ of the build\nteam body\n",
+            );
+            write(clone, "Release Notes.txt", "team notes\n");
+        });
+        assert_eq!(cycle(&engine).await, (0, 1), "{name}");
+        settled(&site, &engine, name).await;
+        let [svn_side, _] = site.sides(name);
+        assert_eq!(
+            svn_side["src/ver.txt"], b"$Id$\n$Rev$ of the build\nteam body\n",
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_import_mapping_that_is_not_this_pair_s_own_is_refused_with_its_revisions() {
+    let site = Site::six_pairs();
+    let id = site.pair("main").id.clone();
+    let mappings: Vec<(i64, String)> = site
+        .conn()
+        .prepare("SELECT svn_rev,git_sha FROM commit_map WHERE repo_id=?1 ORDER BY svn_rev")
+        .unwrap()
+        .query_map([&id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(mappings.len(), 3);
+    let short = |index: usize| &mappings[index].1[..8];
+    let original = std::fs::read(site.db_path()).unwrap();
+    let restore = || std::fs::write(site.db_path(), &original).unwrap();
+    let only_main = |verified: &VerifiedSite| {
+        assert_eq!(
+            refusal(&site, verified, "main"),
+            Some(SiteRefusal::ImportMappingMismatch)
+        );
+        refused_paths(&site, verified, "main")
+    };
+
+    // Two mappings name each other's commit.
+    site.conn()
+        .execute(
+            "UPDATE commit_map SET git_sha=?2 WHERE repo_id=?1 AND svn_rev=2",
+            rusqlite::params![id, mappings[2].1],
+        )
+        .unwrap();
+    site.conn()
+        .execute(
+            "UPDATE commit_map SET git_sha=?2 WHERE repo_id=?1 AND svn_rev=3",
+            rusqlite::params![id, mappings[1].1],
+        )
+        .unwrap();
+    site.conn()
+        .execute("DELETE FROM sync_records WHERE svn_rev IN (2,3)", [])
+        .unwrap();
+    let before = std::fs::read(site.db_path()).unwrap();
+    let verified = preview(&site).await.unwrap();
+    untouched(&site, &before);
+    assert_eq!(
+        only_main(&verified),
+        [
+            format!(
+                "r2 -> {}: names a commit whose message does not name this revision",
+                short(2)
+            ),
+            format!(
+                "r3 -> {}: names a commit whose message does not name this revision",
+                short(1)
+            ),
+        ]
+    );
+    // A branch of a refused trunk waits for it.
+    assert_eq!(
+        refusal(&site, &verified, "release-1"),
+        Some(SiteRefusal::ParentPairRefused)
+    );
+
+    // A mapping for a revision of another path, one for a commit that is
+    // not in the Git branch, and one a retained record contradicts.
+    restore();
+    let branches_created: i64 = run(
+        "svn",
+        None,
+        &[
+            "log",
+            "-q",
+            "--limit",
+            "1",
+            "-r",
+            "1:HEAD",
+            &site.branch_url("branches"),
+        ],
+    )
+    .lines()
+    .find_map(|line| line.strip_prefix('r')?.split(' ').next()?.parse().ok())
+    .unwrap();
+    site.conn()
+        .execute(
+            "INSERT INTO commit_map(repo_id,svn_rev,git_sha,direction,synced_at)
+         VALUES(?1,?2,?3,'svn_to_git','t')",
+            rusqlite::params![id, branches_created, site.git_tip("main")],
+        )
+        .unwrap();
+    site.conn()
+        .execute(
+            "UPDATE commit_map SET git_sha='0123456789012345678901234567890123456789'
+         WHERE repo_id=?1 AND svn_rev=1",
+            [&id],
+        )
+        .unwrap();
+    site.conn()
+        .execute("DELETE FROM sync_records WHERE svn_rev=1", [])
+        .unwrap();
+    let verified = preview(&site).await.unwrap();
+    assert_eq!(
+        only_main(&verified),
+        [
+            "r1 -> 01234567: names a commit that is not in the Git branch".to_owned(),
+            format!(
+                "r{branches_created} -> {}: is not a revision of this SVN branch",
+                &site.git_tip("main")[..8]
+            ),
+        ]
+    );
+    restore();
+    site.conn()
+        .execute(
+            "UPDATE commit_map SET git_sha=?2 WHERE repo_id=?1 AND svn_rev=3",
+            rusqlite::params![id, mappings[1].1],
+        )
+        .unwrap();
+    let verified = preview(&site).await.unwrap();
+    assert_eq!(
+        only_main(&verified),
+        ["r3: a retained sync record gives this revision another commit or direction"]
+    );
+
+    // The site as it was verifies.
+    restore();
+    let verified = preview(&site).await.unwrap();
+    assert!(verified.review_sha256().is_some());
 }

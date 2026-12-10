@@ -174,6 +174,19 @@ fn the_preview_lists_the_paths_of_a_content_refusal_and_what_it_accepted_as_svn_
         );
     });
     site.legacy_cycle("release-2");
+    // A rule on the repository root, above every branch.
+    run(
+        "svnmucc",
+        None,
+        &[
+            "-m",
+            "site rules",
+            "propset",
+            "svn:auto-props",
+            "*.c = svn:eol-style=native",
+            &site.svn_root,
+        ],
+    );
     site.pause_all();
     site.refresh_mirror();
     let before = std::fs::read(site.db_path()).unwrap();
@@ -181,7 +194,7 @@ fn the_preview_lists_the_paths_of_a_content_refusal_and_what_it_accepted_as_svn_
     assert!(!ok);
     assert!(
         stdout.contains(
-            "  REFUSED (content_differs): The files of the SVN branch at its verified frontier and of the Git branch tip differ.\n  The paths this is about:\n    only in SVN: extra file.txt\n"
+            "  REFUSED (content_differs): The files of the SVN branch at its verified frontier and of the Git branch tip differ.\n  The paths, revisions or records this is about:\n    only in SVN: extra file.txt\n"
         ),
         "{stdout}"
     );
@@ -191,6 +204,14 @@ fn the_preview_lists_the_paths_of_a_content_refusal_and_what_it_accepted_as_svn_
     );
     assert!(
         stdout.contains("They stay in SVN and are not synced: svn:ignore (1)\n"),
+        "{stdout}"
+    );
+    // Shown for each of the five verified pairs, and not a refusal.
+    assert_eq!(
+        stdout
+            .matches("is held by name and nothing is written:\n    /: *.c = svn:eol-style=native\n")
+            .count(),
+        5,
         "{stdout}"
     );
     assert!(

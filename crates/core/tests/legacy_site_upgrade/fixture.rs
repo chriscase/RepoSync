@@ -317,6 +317,30 @@ impl Site {
             args.extend(["put", seed.to_str().unwrap(), &target]);
             run("svnmucc", None, &args);
         }
+        self.run_full_import();
+    }
+
+    /// Register trunk after years of company history and run the installed
+    /// release's full history import. `history` gets a working copy of the
+    /// new, empty trunk and commits to it as the company did.
+    pub fn import_trunk_history(&mut self, history: impl FnOnce(&Path)) {
+        let trunk = self.branch_url("trunk");
+        run("svn", None, &["mkdir", "-q", "-m", "create trunk", &trunk]);
+        let wc = self.tmp.path().join("history-wc");
+        run(
+            "svn",
+            None,
+            &["checkout", "-q", &trunk, wc.to_str().unwrap()],
+        );
+        history(&wc);
+        self.run_full_import();
+    }
+
+    /// The installed full import of trunk: every revision exported the way
+    /// the installed release did it, with plain `svn export`, which expands
+    /// keywords, and committed with the import trailer.
+    fn run_full_import(&mut self) {
+        let trunk = self.branch_url("trunk");
         let index = self.insert_pair("trunk", "main", None);
         let work = self.tmp.path().join("import-work");
         run(
@@ -349,6 +373,8 @@ impl Site {
                 &[
                     "commit",
                     "-q",
+                    // A revision that holds no file yet has an empty commit.
+                    "--allow-empty",
                     "-m",
                     &format!("company work\n\n{MARKER} imported from SVN r{rev}"),
                 ],
