@@ -14437,13 +14437,24 @@ async fn candidate_rs11_rotation_and_reopen_reload_scoped_credentials() {
     );
 }
 
-/// RS-11 / #63: explicit per-repo revocation must clear embedded credentials
-/// and must not fall back to the global canary while the sibling keeps its own.
+/// RS-11 / #63: explicit per-repo revocation must clear the Git token the
+/// engine holds in memory (and any userinfo in the origin URL) and must not
+/// fall back to the global canary while the sibling keeps its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn candidate_rs11_revocation_clears_without_global_fallback() {
     let mut fixture = TwoRepoCredentialFixture::new().await;
     fixture.reload_all().await;
     let repo_b_before = git_origin_url(&fixture.repo("repo_b").bridge);
+    // The engine that is revoked must hold the token first, or "it is gone"
+    // proves nothing.
+    assert_eq!(
+        fixture
+            .repo("repo_a")
+            .engine
+            .fixture_git_http_token_marker(),
+        git_canary_token("repo_a"),
+        "repo_a must hold its own git token before the revocation"
+    );
 
     setup_db(&fixture.db_path)
         .set_state("secret_git_token_repo_a", "")
@@ -14452,12 +14463,27 @@ async fn candidate_rs11_revocation_clears_without_global_fallback() {
         .set_state("secret_svn_password_repo_a", "")
         .unwrap();
 
+    // The same engine, still holding the token, runs its next cycle.
+    let _ = fixture.repo("repo_a").engine.run_sync_cycle().await;
+    assert_eq!(
+        fixture
+            .repo("repo_a")
+            .engine
+            .fixture_git_http_token_marker(),
+        "",
+        "the revocation must clear the git token the running engine held"
+    );
+    assert_eq!(
+        fixture.repo("repo_a").engine.fixture_svn_password_marker(),
+        ""
+    );
+
     let reopened = fixture.reopen_engine("repo_a");
     let _ = reopened.run_sync_cycle().await;
     let repo_a_url = git_origin_url(&fixture.repo("repo_a").bridge);
     assert!(
         !repo_a_url.contains("x-access-token:"),
-        "revoked repo must not keep embedded git credentials: {repo_a_url}"
+        "revoked repo must not keep git credentials in its origin URL: {repo_a_url}"
     );
     assert!(
         !repo_a_url.contains("canary-git-token-global"),

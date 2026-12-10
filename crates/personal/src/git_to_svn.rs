@@ -1176,6 +1176,9 @@ impl GitToSvnSync {
     ) -> Result<()> {
         let git_client = GitClient::new(&self.git_repo_path)
             .context("failed to open local git repo for commit diff")?;
+        // `git lfs smudge` downloads a missing object from the remote and
+        // needs the credential a fetch uses; the origin URL holds none.
+        let lfs_http_auth = self.personal_history_http_auth();
 
         let projected = self
             .projected_changes_for_commit(&git_client, &commit.sha)
@@ -1227,6 +1230,7 @@ impl GitToSvnSync {
                                     match reposync_core::lfs::resolve_lfs_pointer(
                                         &self.git_repo_path,
                                         content,
+                                        lfs_http_auth.as_deref(),
                                     ) {
                                         Ok(resolved) => {
                                             info!(
@@ -1287,6 +1291,7 @@ impl GitToSvnSync {
                                     match reposync_core::lfs::resolve_lfs_pointer(
                                         &self.git_repo_path,
                                         content,
+                                        lfs_http_auth.as_deref(),
                                     ) {
                                         Ok(resolved) => {
                                             info!(

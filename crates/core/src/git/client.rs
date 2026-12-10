@@ -176,6 +176,22 @@ impl GitClient {
             .or_else(|| self.http_auth_token.borrow().clone())
     }
 
+    /// `git` in this client's checkout, carrying the held HTTP auth.
+    ///
+    /// Every Git CLI child of this client is built here or passes through
+    /// [`Self::apply_cli_http_auth`], whether or not its subcommand names a
+    /// remote: a command that writes working-tree content (`reset --hard`,
+    /// `apply --3way`) runs the Git LFS smudge filter, which downloads a
+    /// missing object from the remote and needs the same credential as a
+    /// fetch. The origin URL carries none.
+    fn cli_command(&self, repo_path: &Path, args: &[&str]) -> std::process::Command {
+        super::subprocess_auth::build_git_cli_command(
+            repo_path,
+            args,
+            self.http_auth_token.borrow().as_deref(),
+        )
+    }
+
     fn apply_cli_http_auth(&self, cmd: &mut std::process::Command, token: Option<&str>) {
         super::subprocess_auth::apply_git_http_auth_optional(
             cmd,
@@ -285,6 +301,31 @@ impl GitClient {
         *self.http_auth_token.borrow_mut() = Some(token.to_string());
     }
 
+    /// Take back the token this process last resolved for this checkout.
+    ///
+    /// For a credential-store read that failed: the store could not say what
+    /// the token is, which is not the same as there being none. The handoff
+    /// holds the last token that resolved for the checkout in this process
+    /// and is dropped on a revocation, so a revoked token never comes back
+    /// this way. Returns whether the client holds a token afterwards.
+    pub fn restore_last_resolved_http_auth(&self) -> bool {
+        if self.http_auth_token.borrow().is_some() {
+            return true;
+        }
+        let workdir = self
+            .repo
+            .workdir()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| self.repo_path.clone());
+        match super::startup_handoff::peek_startup_http_auth(&workdir) {
+            Some(token) => {
+                *self.http_auth_token.borrow_mut() = Some(token);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Drop in-memory HTTP auth and startup handoff without changing remotes.
     pub fn clear_in_memory_http_auth(&self, _remote_name: &str) -> Result<(), GitError> {
         self.http_auth_token.borrow_mut().take();
@@ -359,12 +400,13 @@ impl GitClient {
         let repo_path = self.repo.workdir().unwrap_or_else(|| self.repo.path());
         let remote_ref = format!("{}/{}", remote_name, branch);
 
-        let output = std::process::Command::new("git")
+        // The reset smudges LFS files, so it needs the fetch's credential.
+        let mut reset = std::process::Command::new("git");
+        reset
             .args(["reset", "--hard", &remote_ref])
-            .current_dir(repo_path)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .output()
-            .map_err(GitError::IoError)?;
+            .current_dir(repo_path);
+        self.apply_cli_http_auth(&mut reset, token);
+        let output = reset.output().map_err(GitError::IoError)?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -490,9 +532,8 @@ impl GitClient {
         }
 
         // Stage all changes using git add, which invokes LFS clean filters.
-        let add_output = std::process::Command::new("git")
-            .args(["add", "--all"])
-            .current_dir(repo_path)
+        let add_output = self
+            .cli_command(repo_path, &["add", "--all"])
             .output()
             .map_err(|e| {
                 error!(error = %e, "failed to spawn git add");
@@ -509,9 +550,8 @@ impl GitClient {
         }
 
         // Check if there's anything to commit (git diff --cached --quiet).
-        let diff_output = std::process::Command::new("git")
-            .args(["diff", "--cached", "--quiet"])
-            .current_dir(repo_path)
+        let diff_output = self
+            .cli_command(repo_path, &["diff", "--cached", "--quiet"])
             .output()
             .map_err(GitError::IoError)?;
 
@@ -529,19 +569,21 @@ impl GitClient {
 
         // Build the commit via git CLI with explicit author/committer.
         let author_str = format!("{} <{}>", author_name, author_email);
-        let commit_output = std::process::Command::new("git")
-            .args([
-                "commit",
-                "--file",
-                "-",
-                "--cleanup=verbatim",
-                "--author",
-                &author_str,
-            ])
+        let commit_output = self
+            .cli_command(
+                repo_path,
+                &[
+                    "commit",
+                    "--file",
+                    "-",
+                    "--cleanup=verbatim",
+                    "--author",
+                    &author_str,
+                ],
+            )
             .stdin(std::process::Stdio::from(crate::commit_message::input(
                 message,
             )?))
-            .current_dir(repo_path)
             .env("GIT_COMMITTER_NAME", committer_name)
             .env("GIT_COMMITTER_EMAIL", committer_email)
             .output()
@@ -560,9 +602,8 @@ impl GitClient {
         }
 
         // Read the resulting commit SHA from rev-parse HEAD.
-        let rev_output = std::process::Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(repo_path)
+        let rev_output = self
+            .cli_command(repo_path, &["rev-parse", "HEAD"])
             .output()
             .map_err(GitError::IoError)?;
 
@@ -1204,6 +1245,11 @@ impl GitClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // A three-way apply writes merged files through the smudge filter.
+        super::subprocess_auth::apply_git_http_auth_tokio_optional(
+            &mut cmd,
+            self.http_auth_token.borrow().as_deref(),
+        );
         let mut child = cmd.spawn().map_err(GitError::IoError)?;
         if let Some(ref mut stdin) = child.stdin {
             use tokio::io::AsyncWriteExt;

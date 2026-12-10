@@ -105,7 +105,9 @@ pub fn sync_git_http_auth_from_resolution(
 ///
 /// - **Resolved** — store the token for CLI/callback auth; remote URL stays clean.
 /// - **Explicitly revoked** — strip userinfo from the remote URL.
-/// - **Not found / error** — leave the remote unchanged (fail-safe).
+/// - **Read failure** — leave the remote unchanged and keep working with the
+///   token this process last resolved for the checkout, if it has one.
+/// - **Not found** — leave the remote unchanged and hold no token.
 pub fn apply_git_credential_chain_state(
     git: &GitClient,
     remote_name: &str,
@@ -116,7 +118,7 @@ pub fn apply_git_credential_chain_state(
     } else if let Some(tok) = state.value.as_deref() {
         git.ensure_remote_credentials(remote_name, Some(tok))
     } else if state.is_read_failure() {
-        debug!("git credential chain read failed; preserving remote credentials");
+        keep_last_resolved_token_after_read_failure(git);
         Ok(())
     } else {
         git.clear_in_memory_http_auth(remote_name)
@@ -128,10 +130,20 @@ pub fn apply_git_credential_chain_state(
 /// A resolved token is handed to the Git CLI through the subprocess
 /// environment, and `remote.origin.url` is kept, or made, free of userinfo. A
 /// workdir an older daemon left with a token in its origin URL is healed here
-/// the next time a token resolves for it. This differs from
-/// [`apply_git_credential_chain_state`] only in what a chain miss does: the
-/// scheduler leaves the remote and the in-memory token as they are, so one
-/// missed lookup cannot take away the only credential a legacy workdir has.
+/// the next time a token resolves for it.
+///
+/// The scheduler opens a new [`GitClient`] for every cycle, and a new client
+/// holds no token, so what a cycle can use is decided here:
+///
+/// - **Read failure** (the credential store could not be read): the token
+///   this process last resolved for the checkout is used again, so a
+///   transient store failure does not stop sync. After a daemon restart there
+///   is no such token; the cycle then has no credential and Git transport
+///   fails with "could not read Username" until the store can be read again.
+/// - **Not found**: the remote is left as it is, so a missed lookup cannot
+///   strip the token from a legacy workdir's origin URL, but no token is held.
+///   A healed workdir has no credential for that cycle.
+/// - **Revoked**: the token, the handoff and any URL userinfo are dropped.
 pub fn apply_git_credential_chain_state_for_sync(
     git: &GitClient,
     remote_name: &str,
@@ -142,12 +154,27 @@ pub fn apply_git_credential_chain_state_for_sync(
     } else if let Some(tok) = state.value.as_deref() {
         git.ensure_remote_credentials(remote_name, Some(tok))
     } else if state.is_read_failure() {
-        debug!("git credential chain read failed; preserving remote and in-memory token");
+        keep_last_resolved_token_after_read_failure(git);
         Ok(())
     } else {
         // Absent leaves the remote unchanged so a chain miss cannot strip
         // a legacy URL-embedded token on the scheduler path.
         Ok(())
+    }
+}
+
+/// A failed read does not say the token is gone. Keep the one this process
+/// last resolved for the checkout; say so plainly when there is none, because
+/// the Git error that follows ("could not read Username") does not.
+fn keep_last_resolved_token_after_read_failure(git: &GitClient) {
+    if git.restore_last_resolved_http_auth() {
+        debug!("git credential chain read failed; using the last token resolved in this process");
+    } else {
+        warn!(
+            path = %git.repo_path().display(),
+            "git credential chain read failed and this process holds no earlier token for the \
+             checkout; Git transport has no credential until the credential store can be read"
+        );
     }
 }
 
@@ -180,7 +207,7 @@ pub fn apply_managed_git_credentials(
     if state.is_read_failure() {
         warn!(
             repo_id,
-            "git token chain read failed; preserving remote URL"
+            "git token chain read failed; preserving remote URL and the last resolved token"
         );
     } else if state.explicitly_revoked {
         debug!(
@@ -389,6 +416,74 @@ mod tests {
         assert_eq!(git_origin_url(&work), clean);
         assert!(!config.contains(secret), "legacy token left in .git/config");
         assert_eq!(reopened.stored_http_auth_token().as_deref(), Some(secret));
+    }
+
+    /// The scheduler opens a new client each cycle. A credential store that
+    /// cannot be read for one cycle must not stop sync on a clean workdir,
+    /// and must not bring a revoked token back.
+    #[test]
+    fn sync_reload_read_failure_reuses_last_resolved_token_until_revoked() {
+        let tmp = TempDir::new().unwrap();
+        let bare = tmp.path().join("origin.git");
+        std::process::Command::new("git")
+            .args(["init", "--bare", bare.to_str().unwrap()])
+            .status()
+            .unwrap();
+        let work = tmp.path().join("work");
+        std::process::Command::new("git")
+            .args(["clone", bare.to_str().unwrap(), work.to_str().unwrap()])
+            .status()
+            .unwrap();
+        let clean = "https://git.invalid/lab/widget.git";
+        std::process::Command::new("git")
+            .args(["remote", "set-url", "origin", clean])
+            .current_dir(&work)
+            .status()
+            .unwrap();
+        let secret = "ghp_read_failure_secret";
+        let read_failure = CredentialChainState::read_failure();
+
+        // No token has resolved in this process yet: nothing to fall back to.
+        let cold = GitClient::new(&work).unwrap();
+        apply_git_credential_chain_state_for_sync(&cold, "origin", &read_failure).unwrap();
+        assert!(cold.stored_http_auth_token().is_none());
+
+        let first = GitClient::new(&work).unwrap();
+        let resolved = CredentialChainState::resolved(secret.to_string());
+        apply_git_credential_chain_state_for_sync(&first, "origin", &resolved).unwrap();
+        assert_eq!(first.stored_http_auth_token().as_deref(), Some(secret));
+
+        // Next cycle: a new client, and the store cannot be read.
+        let second = GitClient::new(&work).unwrap();
+        assert!(second.stored_http_auth_token().is_none());
+        apply_git_credential_chain_state_for_sync(&second, "origin", &read_failure).unwrap();
+        assert_eq!(second.stored_http_auth_token().as_deref(), Some(secret));
+        assert_eq!(git_origin_url(&work), clean);
+        let config = std::fs::read_to_string(work.join(".git/config")).unwrap();
+        assert!(!config.contains(secret));
+
+        // A lookup that definitely finds nothing does not fall back.
+        let absent = GitClient::new(&work).unwrap();
+        apply_git_credential_chain_state_for_sync(
+            &absent,
+            "origin",
+            &CredentialChainState::not_found(),
+        )
+        .unwrap();
+        assert!(absent.stored_http_auth_token().is_none());
+
+        // A revocation ends it: a later read failure has nothing to restore.
+        let revoking = GitClient::new(&work).unwrap();
+        apply_git_credential_chain_state_for_sync(
+            &revoking,
+            "origin",
+            &CredentialChainState::revoked(),
+        )
+        .unwrap();
+        assert!(revoking.stored_http_auth_token().is_none());
+        let after = GitClient::new(&work).unwrap();
+        apply_git_credential_chain_state_for_sync(&after, "origin", &read_failure).unwrap();
+        assert!(after.stored_http_auth_token().is_none());
     }
 
     #[test]

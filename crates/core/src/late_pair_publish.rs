@@ -188,6 +188,9 @@ pub mod reviewed {
     }
 
     fn git_client(db: &Database, parent: &Repository, workdir: &Path) -> Result<GitClient> {
+        // Heal first: a disabled parent has no scheduler cycle to take a
+        // legacy token out of the origin URL, and the check below refuses it.
+        model::heal_legacy_git_remote(db, parent, workdir)?;
         model::verify_git_remote(workdir, parent)?;
         let git = GitClient::new(workdir)?;
         let state = db.resolve_credential_chain_state(&parent.id, "secret_git_token");
@@ -1413,7 +1416,8 @@ fn ensure_child_git_workdir(
     let checkout = crate::git::subprocess_auth::git_cli_output(
         &git_repo_path,
         &["checkout", "-B", git_branch, git_branch],
-        None,
+        // The checkout smudges LFS files and may have to download them.
+        token,
     )
     .map_err(|e| LatePairPublishRefusal {
         reason: "git_workdir_failed".into(),

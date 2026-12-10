@@ -1,8 +1,20 @@
 #!/usr/bin/env python3
-"""Minimal smart-HTTP Git server: 401 unless Authorization matches GIT_TEST_TOKEN."""
+"""Minimal smart-HTTP Git server: 401 unless Authorization matches GIT_TEST_TOKEN.
+
+With GIT_LFS_OBJECT_ROOT set it also serves Git LFS, under the same
+authorization: the batch API at `<repo>/info/lfs/objects/batch` and each object
+at `/_lfs/objects/<oid>`, read from `GIT_LFS_OBJECT_ROOT/<oid>`. The download
+action carries no header of its own, so the object request needs the client's
+credential too.
+
+With GIT_HTTP_REQUEST_LOG set, one line per request is appended to that file:
+`<METHOD> <path> auth=<ok|missing>`.
+"""
 
 import base64
+import json
 import os
+import re
 import subprocess
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -22,7 +34,76 @@ class GitHttpBackendHandler(BaseHTTPRequestHandler):
         auth = self.headers.get("Authorization", "")
         return auth == expected_auth_header()
 
+    def _log_request(self):
+        log = os.environ.get("GIT_HTTP_REQUEST_LOG")
+        if not log:
+            return
+        state = "ok" if self._authorized() else "missing"
+        with open(log, "a", encoding="utf-8") as handle:
+            handle.write(f"{self.command} {self.path} auth={state}\n")
+
+    def _send_bytes(self, status: int, content_type: str, payload: bytes):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def _serve_lfs(self, lfs_root: str) -> bool:
+        """Answer an LFS request. False when the path is not an LFS one."""
+        path = self.path.split("?", 1)[0]
+        is_batch = self.command == "POST" and path.endswith("/info/lfs/objects/batch")
+        object_match = re.fullmatch(r"/_lfs/objects/([0-9a-f]{64})", path)
+        if not is_batch and not (self.command == "GET" and object_match):
+            return False
+        if not self._authorized():
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="git"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return True
+        if object_match:
+            object_path = os.path.join(lfs_root, object_match.group(1))
+            if not os.path.isfile(object_path):
+                self._send_bytes(404, "text/plain", b"no such object")
+                return True
+            with open(object_path, "rb") as handle:
+                self._send_bytes(200, "application/octet-stream", handle.read())
+            return True
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        request = json.loads(self.rfile.read(length) or b"{}")
+        host = self.headers.get("Host", "")
+        objects = []
+        for wanted in request.get("objects", []):
+            oid = str(wanted.get("oid", ""))
+            object_path = os.path.join(lfs_root, oid)
+            if re.fullmatch(r"[0-9a-f]{64}", oid) and os.path.isfile(object_path):
+                objects.append(
+                    {
+                        "oid": oid,
+                        "size": os.path.getsize(object_path),
+                        "actions": {
+                            "download": {"href": f"http://{host}/_lfs/objects/{oid}"}
+                        },
+                    }
+                )
+            else:
+                objects.append(
+                    {
+                        "oid": oid,
+                        "size": wanted.get("size", 0),
+                        "error": {"code": 404, "message": "object not found"},
+                    }
+                )
+        body = json.dumps({"transfer": "basic", "objects": objects}).encode()
+        self._send_bytes(200, "application/vnd.git-lfs+json", body)
+        return True
+
     def _run_backend(self):
+        self._log_request()
+        lfs_root = os.environ.get("GIT_LFS_OBJECT_ROOT")
+        if lfs_root and self._serve_lfs(lfs_root):
+            return
         if not self._authorized():
             self.send_response(401)
             self.send_header("WWW-Authenticate", 'Basic realm="git"')
