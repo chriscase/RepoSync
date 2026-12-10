@@ -4520,21 +4520,69 @@ impl SyncEngine {
         // before or during its upload, and the push below runs no hook, so
         // nothing else would send them. They are read from the commit itself,
         // and uploading an object the remote already has sends nothing.
+        //
+        // What the push publishes is bounded by the commit the remote branch
+        // was at. When the bridge checkout does not hold that commit it is
+        // fetched; if it still cannot be read, the pair is held on that, which
+        // is not an upload failure.
         let uploaded = {
             let git = self.git_client.lock().unwrap_or_else(|p| p.into_inner());
-            svn_content::unpublished_lfs_objects(
-                git.repo_path(),
-                &op.intended_local_git_sha,
-                &op.pre_push_git_sha,
-            )
-            .and_then(|oids| {
-                crate::lfs::push_lfs_objects(
+            let list = || {
+                svn_content::unpublished_lfs_objects(
                     git.repo_path(),
+                    &op.intended_local_git_sha,
+                    &op.pre_push_git_sha,
                     &op.pre_push_git_remote,
-                    &oids,
-                    git.stored_http_auth_token().as_deref(),
+                    &op.pre_push_git_branch,
                 )
-            })
+            };
+            let listed = match list() {
+                Err(svn_content::UnpublishedLfsError::PublishedTipUnknown(_)) => {
+                    let fetched = git.fetch(
+                        &op.pre_push_git_remote,
+                        git.stored_http_auth_token().as_deref(),
+                    );
+                    match (list(), fetched) {
+                        (
+                            Err(svn_content::UnpublishedLfsError::PublishedTipUnknown(unknown)),
+                            fetched,
+                        ) => {
+                            let detail = match fetched {
+                                Ok(()) => format!(
+                                    "{unknown}, also after a fetch from {}; the recorded push was not attempted",
+                                    op.pre_push_git_remote
+                                ),
+                                Err(error) => format!(
+                                    "{unknown}, and the fetch from {} failed: {error}; the recorded push was not attempted",
+                                    op.pre_push_git_remote
+                                ),
+                            };
+                            let _ = self
+                                .db
+                                .note_git_push_reconciliation_reason(rid, &op.id, &detail);
+                            return Err(SyncError::GitPushHeld {
+                                reason: "recorded_remote_tip_unavailable".into(),
+                                detail,
+                            });
+                        }
+                        (listed, _) => listed,
+                    }
+                }
+                listed => listed,
+            };
+            listed
+                .map_err(|error| match error {
+                    svn_content::UnpublishedLfsError::PublishedTipUnknown(reason)
+                    | svn_content::UnpublishedLfsError::Refused(reason) => reason,
+                })
+                .and_then(|oids| {
+                    crate::lfs::push_lfs_objects(
+                        git.repo_path(),
+                        &op.pre_push_git_remote,
+                        &oids,
+                        git.stored_http_auth_token().as_deref(),
+                    )
+                })
         };
         if let Err(reason) = uploaded {
             // Nothing was pushed: the resume stays authorized and the next
