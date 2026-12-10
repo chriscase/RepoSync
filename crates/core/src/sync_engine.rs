@@ -1129,8 +1129,8 @@ impl SyncEngine {
         self.repo_id = Some(id);
     }
 
-    /// Late-pair publish replay: reload git tokens without embedding them in
-    /// `remote.origin.url` (scheduler sync continues to use URL embed).
+    /// Late-pair publish replay: a missing git token clears the in-memory
+    /// token too. Neither setting writes a token into `remote.origin.url`.
     pub fn set_git_credential_apply_clean(&self, clean: bool) {
         self.git_credential_apply_clean
             .store(clean, Ordering::Release);
@@ -6888,6 +6888,17 @@ impl SyncEngine {
             .to_string()
     }
 
+    /// Fixture-only accessor for credential isolation proofs: the Git token
+    /// this engine hands to Git subprocesses, or an empty string.
+    #[doc(hidden)]
+    pub fn fixture_git_http_token_marker(&self) -> String {
+        self.git_client
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .stored_http_auth_token()
+            .unwrap_or_default()
+    }
+
     /// Re-read SVN password and Git token from the DB so that credentials
     /// saved via the repo detail page take effect without a daemon restart.
     /// Uses the same scoped resolver as the scheduler: repo → parent chain →
@@ -6978,7 +6989,7 @@ impl SyncEngine {
                     debug!("reloaded Git token from database");
                 }
                 Ok(()) if git_state.explicitly_revoked => {
-                    debug!("cleared embedded git credentials after explicit revocation");
+                    debug!("cleared git credentials after explicit revocation");
                 }
                 Ok(()) => {}
                 Err(e) => {

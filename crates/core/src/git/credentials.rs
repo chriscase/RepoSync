@@ -123,11 +123,15 @@ pub fn apply_git_credential_chain_state(
     }
 }
 
-/// Scheduler/daemon sync reload only: embed scoped tokens in `remote.origin.url`.
+/// Scheduler/daemon sync reload: the token stays in process memory.
 ///
-/// RS-11 credential-isolation tests depend on URL-embedded canaries on this path.
-/// Import, setup, and late-pair publish/replay must use
-/// [`apply_git_credential_chain_state`] (clean URL + subprocess env auth) instead.
+/// A resolved token is handed to the Git CLI through the subprocess
+/// environment, and `remote.origin.url` is kept, or made, free of userinfo. A
+/// workdir an older daemon left with a token in its origin URL is healed here
+/// the next time a token resolves for it. This differs from
+/// [`apply_git_credential_chain_state`] only in what a chain miss does: the
+/// scheduler leaves the remote and the in-memory token as they are, so one
+/// missed lookup cannot take away the only credential a legacy workdir has.
 pub fn apply_git_credential_chain_state_for_sync(
     git: &GitClient,
     remote_name: &str,
@@ -136,13 +140,13 @@ pub fn apply_git_credential_chain_state_for_sync(
     if state.explicitly_revoked {
         git.clear_remote_credentials(remote_name)
     } else if let Some(tok) = state.value.as_deref() {
-        git.ensure_remote_credentials_embedded(remote_name, Some(tok))
+        git.ensure_remote_credentials(remote_name, Some(tok))
     } else if state.is_read_failure() {
-        debug!("git credential chain read failed; preserving embedded remote");
+        debug!("git credential chain read failed; preserving remote and in-memory token");
         Ok(())
     } else {
         // Absent leaves the remote unchanged so a chain miss cannot strip
-        // URL-embedded tokens on the scheduler path.
+        // a legacy URL-embedded token on the scheduler path.
         Ok(())
     }
 }
@@ -337,6 +341,54 @@ mod tests {
         assert!(!after.contains("x-access-token:"));
         assert!(!config.contains(secret));
         assert_eq!(after, clean);
+    }
+
+    /// The scheduler path once wrote the token into `remote.origin.url`. That
+    /// left a secret at rest in `.git/config`, and reviewed late pairing then
+    /// refused the daemon's own workdir as a credential-bearing endpoint.
+    #[test]
+    fn sync_apply_resolved_keeps_token_out_of_git_config_and_heals_legacy_url() {
+        let tmp = TempDir::new().unwrap();
+        let bare = tmp.path().join("origin.git");
+        std::process::Command::new("git")
+            .args(["init", "--bare", bare.to_str().unwrap()])
+            .status()
+            .unwrap();
+        let work = tmp.path().join("work");
+        std::process::Command::new("git")
+            .args(["clone", bare.to_str().unwrap(), work.to_str().unwrap()])
+            .status()
+            .unwrap();
+        let clean = "https://git.invalid/lab/widget.git";
+        let secret = "sync-resolved-secret";
+        std::process::Command::new("git")
+            .args(["remote", "set-url", "origin", clean])
+            .current_dir(&work)
+            .status()
+            .unwrap();
+
+        let git = GitClient::new(&work).unwrap();
+        let resolved = CredentialChainState::resolved(secret.to_string());
+        apply_git_credential_chain_state_for_sync(&git, "origin", &resolved).unwrap();
+        let config = std::fs::read_to_string(work.join(".git/config")).unwrap();
+        assert_eq!(git_origin_url(&work), clean);
+        assert!(!config.contains(secret), "token at rest in .git/config");
+        assert!(!config.contains("x-access-token"));
+        assert_eq!(git.stored_http_auth_token().as_deref(), Some(secret));
+
+        // A workdir written by an older daemon is healed on the next reload.
+        let legacy = format!("https://x-access-token:{secret}@git.invalid/lab/widget.git");
+        std::process::Command::new("git")
+            .args(["remote", "set-url", "origin", &legacy])
+            .current_dir(&work)
+            .status()
+            .unwrap();
+        let reopened = GitClient::new(&work).unwrap();
+        apply_git_credential_chain_state_for_sync(&reopened, "origin", &resolved).unwrap();
+        let config = std::fs::read_to_string(work.join(".git/config")).unwrap();
+        assert_eq!(git_origin_url(&work), clean);
+        assert!(!config.contains(secret), "legacy token left in .git/config");
+        assert_eq!(reopened.stored_http_auth_token().as_deref(), Some(secret));
     }
 
     #[test]

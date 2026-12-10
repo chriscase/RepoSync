@@ -217,6 +217,13 @@ async fn reconcile_with_window(
             let git_client = git_workdir
                 .filter(|path| path.join(".git").exists())
                 .and_then(|path| GitClient::new(path).ok());
+            if let Some(git) = git_client.as_ref() {
+                // The origin URL carries no token; the remote observation
+                // below authenticates through this client's in-memory token.
+                let token = db.resolve_credential_chain_state(&repo.id, "secret_git_token");
+                let _ =
+                    crate::git::apply_git_credential_chain_state_for_sync(git, "origin", &token);
+            }
             match git_client.as_ref() {
                 Some(git) => {
                     match git_push::apply_git_push_reconciliation(db, &repo.id, &op.id, git) {

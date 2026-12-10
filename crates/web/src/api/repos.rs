@@ -3070,6 +3070,11 @@ async fn reconcile_git_push(
         .join("git-repo");
     let git = GitClient::new(&workdir)
         .map_err(|e| AppError::Internal(format!("git workdir unavailable: {e}")))?;
+    // The origin URL carries no token; the remote observation authenticates
+    // through this client's in-memory token.
+    let git_token = db.resolve_credential_chain_state(&id, "secret_git_token");
+    reposync_core::git::apply_git_credential_chain_state_for_sync(&git, "origin", &git_token)
+        .map_err(|e| AppError::Internal(format!("git credentials unavailable: {e}")))?;
     let reconciled =
         reposync_core::git_push::apply_git_push_reconciliation(db, &id, &operation_id, &git)
             .map_err(import_write_error)?;

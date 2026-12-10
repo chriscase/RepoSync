@@ -280,37 +280,6 @@ impl GitClient {
         Ok(())
     }
 
-    /// Embed HTTP(S) credentials in the remote URL (scheduler/sync reload path).
-    pub fn ensure_remote_credentials_embedded(
-        &self,
-        remote_name: &str,
-        token: Option<&str>,
-    ) -> Result<(), GitError> {
-        let Some(tok) = token else {
-            return Ok(());
-        };
-        let remote = self.repo.find_remote(remote_name)?;
-        let Some(url) = remote.url() else {
-            return Ok(());
-        };
-        let Some(clean_url) = Self::strip_http_credentials(url) else {
-            return Ok(());
-        };
-        let new_url = if let Some(hostpath) = clean_url.strip_prefix("https://") {
-            format!("https://x-access-token:{tok}@{hostpath}")
-        } else if let Some(hostpath) = clean_url.strip_prefix("http://") {
-            format!("http://x-access-token:{tok}@{hostpath}")
-        } else {
-            return Ok(());
-        };
-        if url != new_url {
-            info!("updating remote URL to embed fresh credentials");
-            self.repo.remote_set_url(remote_name, &new_url)?;
-        }
-        *self.http_auth_token.borrow_mut() = Some(tok.to_string());
-        Ok(())
-    }
-
     /// Store HTTP(S) auth in memory only (no remote mutation).
     pub fn set_in_memory_http_auth(&self, token: &str) {
         *self.http_auth_token.borrow_mut() = Some(token.to_string());

@@ -2296,5 +2296,82 @@ pub mod reconciliation {
                 "incomplete info".into()
             )));
         }
+
+        /// The scheduler prepares a parent's workdir before every sync cycle.
+        /// Reviewed pairing must admit that workdir afterwards: the scheduler
+        /// once wrote the token into the origin URL, and the preview then
+        /// refused the daemon's own parent as a credential-bearing endpoint.
+        #[test]
+        fn scheduler_prepared_workdir_is_admitted_for_reviewed_pairing() {
+            use crate::db::queries::CredentialChainState;
+            let tmp = tempfile::TempDir::new().unwrap();
+            let work = tmp.path().join("git-repo");
+            let repository = git2::Repository::init(&work).unwrap();
+            repository
+                .remote("origin", "https://gitea.invalid:3000/lab/widget.git")
+                .unwrap();
+            drop(repository);
+            let now = chrono::Utc::now().to_rfc3339();
+            let parent = crate::models::Repository {
+                id: "parent".into(),
+                name: "widget".into(),
+                svn_url: "https://svn.invalid/svn/widget".into(),
+                svn_branch: "trunk".into(),
+                svn_username: "fixture".into(),
+                git_provider: "gitea".into(),
+                git_api_url: "https://gitea.invalid:3000/api/v1".into(),
+                git_repo: "lab/widget".into(),
+                git_branch: "main".into(),
+                sync_mode: "direct".into(),
+                poll_interval_secs: 30,
+                lfs_threshold_mb: 0,
+                auto_merge: false,
+                enabled: true,
+                created_by: None,
+                parent_id: None,
+                created_at: now.clone(),
+                updated_at: now,
+                last_svn_rev: 0,
+                last_git_sha: String::new(),
+                last_sync_at: None,
+                sync_status: "idle".into(),
+                total_syncs: 0,
+                total_errors: 0,
+                allowed_paths: None,
+                blocked_patterns: None,
+                consecutive_errors: 0,
+                teams_webhook_url: None,
+            };
+            let token = CredentialChainState::resolved("scheduler-secret".to_string());
+            let prepare = || {
+                let git = crate::git::GitClient::new(&work).unwrap();
+                crate::git::apply_git_credential_chain_state_for_sync(&git, "origin", &token)
+                    .unwrap();
+            };
+
+            prepare();
+            assert_eq!(
+                verify_git_remote(&work, &parent).unwrap(),
+                "https://gitea.invalid:3000/lab/widget.git"
+            );
+
+            // A workdir an older daemon left with the token in its origin URL
+            // is refused as it stands, and admitted once the scheduler has
+            // prepared it again.
+            git2::Repository::open(&work)
+                .unwrap()
+                .remote_set_url(
+                    "origin",
+                    "https://x-access-token:scheduler-secret@gitea.invalid:3000/lab/widget.git",
+                )
+                .unwrap();
+            let refused = verify_git_remote(&work, &parent).unwrap_err();
+            assert!(refused.to_string().contains("credential-bearing"));
+            prepare();
+            verify_git_remote(&work, &parent).unwrap();
+            assert!(!std::fs::read_to_string(work.join(".git/config"))
+                .unwrap()
+                .contains("scheduler-secret"));
+        }
     }
 }

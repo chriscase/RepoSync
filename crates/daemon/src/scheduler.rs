@@ -1195,7 +1195,8 @@ impl Scheduler {
                 }
             };
 
-            // Ensure remote has credentials embedded (or cleared on revocation).
+            // Hold the token in memory for Git subprocesses; the origin URL
+            // stays free of credentials (and is cleared on revocation).
             reposync_core::git::apply_git_credential_chain_state_for_sync(
                 &git_client,
                 "origin",
