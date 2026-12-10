@@ -45,7 +45,7 @@ that process is still running.
 | Situation | Why it cannot be decided | What to do |
 |---|---|---|
 | The record names this host, the PID exists and has the recorded start time | That is the holder itself | A RepoSync process is running. Stop it first. |
-| The record names this host and the PID exists, but the start times cannot be compared: the record was written by an older RepoSync, on macOS, or in an earlier instance of a container (a restarted container has a new PID namespace) | Only the PID number is known, and here it belongs to some process or thread | Check that nothing else is running (below), then start again. The refusal ends once no process or thread has that PID number: on a host, when the process shown by `ps -p <n>` exits; in a container, on a start where the number is free. |
+| The record names this host and the PID exists, but the start times cannot be compared: the record was written by an older RepoSync (or an older RepoSync has run on this data directory since), on macOS, or in an earlier instance of a container (a restarted container has a new PID namespace) | Only the PID number is known, and here it belongs to some process or thread | Check that nothing else is running (below), then start again. The refusal ends once no process or thread has that PID number: on a host, when the process shown by `ps -p <n>` exits. In a container the number may never be free: see "When the PID in the message never goes away" below. |
 | The record names another host | RepoSync cannot look at another machine, and never takes over from one | Stop RepoSync on that host. If the "other host" is this container under an earlier name, see the note on host names below. |
 
 **Check that nothing else is running** before you start again:
@@ -60,6 +60,46 @@ docker ps --filter volume=<volume-name>
 ```
 
 Also check every other machine that mounts the same storage.
+
+**When the PID in the message never goes away** (containers). In a container
+the daemon normally has the same PID on every start: PID 1 when it is the
+container's main process. A record left by an unclean stop then names a PID
+that always exists, and "wait until the PID is free" does not apply.
+
+- *The daemon starts with the PID that the record names* (the usual case after
+  `docker kill` or a crash, followed by `docker start` of the same container).
+  The daemon takes the record as its own and continues; it does not refuse.
+  The one exception is a start that has to upgrade the database, typically the
+  first start of a newer RepoSync version: an upgrade never proceeds over a
+  record whose holder may be running, so it refuses with this message and
+  names its own PID. Start the version that was running before, in the same
+  container, let it come up, stop it cleanly (`docker stop -t 120`), and then
+  start the new version.
+- *The daemon starts with a different PID than the record names, and that PID
+  belongs to something that is always there*: for example the record names
+  PID 1 from when the daemon was the main process, and the container now runs
+  an init (`init: true`, `tini`) or a wrapper as PID 1. RepoSync cannot tell
+  that process from the old daemon and keeps refusing. Start the daemon the way
+  it ran when the record was written (so that it has that PID again), let it
+  come up, stop it cleanly, and then switch to the new way of starting it.
+
+**A related refusal**: `native lease acquisition identity changed or became unknown`.
+Where `/etc/machine-id` is a regular file owned by root that only root can
+write, RepoSync also records the machine, boot and PID namespace of the
+process that wrote the record. A container image without that file (the
+`Dockerfile` in this repository adds none) does not write this second record.
+The message appears on a start where the daemon has the PID
+that the record names, but that second record was written in another boot or
+another PID namespace (a restarted container has a new one), or `/etc/machine-id`
+has changed or can no longer be read. The daemon then does not continue as
+the holder.
+
+- On a host, start RepoSync again. It gets another PID, and the ordinary rules
+  above apply: it takes over once no process has the old PID.
+- In a container where the daemon has the same PID on every start, there is no
+  supported way to clear this today. A later start can succeed by chance
+  (when the kernel gives the new container the same PID namespace number as
+  the old one), but do not rely on it. Keep the message and ask for help.
 
 There is no command yet that clears the record by force. If RepoSync still
 refuses after you have confirmed that no other RepoSync process exists
