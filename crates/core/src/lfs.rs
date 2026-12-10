@@ -704,8 +704,9 @@ fn smudge_lfs_pointer(
 ) -> Result<Vec<u8>, String> {
     // The smudge downloads the object from the remote, so it carries the
     // credential a fetch uses; the origin URL holds none. The header is
-    // limited to the origin of the checkout's `origin` remote, so an LFS URL
-    // on another host (a committed `.lfsconfig` can name one) gets none.
+    // limited to the origin of the checkout's `origin` remote, and the LFS
+    // endpoint is pinned to the one the checkout's Git configuration gives
+    // (by default the origin's own): a committed `.lfsconfig` cannot move it.
     let mut command = crate::git::subprocess_auth::build_git_cli_command(
         repo_root,
         &["lfs", "smudge"],

@@ -124,6 +124,20 @@ impl GitClient {
         info!("cloning git repository");
         let clean_url = Self::strip_http_credentials(url).unwrap_or_else(|| url.to_string());
         let mut builder = RepoBuilder::new();
+        let mut fetch_options = FetchOptions::new();
+        // libgit2 hands the credentials callback the URL the clone was
+        // started with even when the challenge comes from a redirect's
+        // target, so the origin check below cannot see a redirect: the token
+        // would go to whatever the server names. `RemoteRedirect::None`
+        // refuses a redirect to another host. libgit2 has no setting that
+        // refuses one to another port or scheme on the same host, so a clone
+        // that will carry the token first asks the URL for its refs with the
+        // Git CLI, which follows no redirect at all, and is refused when the
+        // answer is a redirect.
+        fetch_options.follow_redirects(git2::RemoteRedirect::None);
+        if token.is_some_and(|tok| !tok.is_empty()) {
+            Self::refuse_redirecting_clone_url(&clean_url, token)?;
+        }
         if let Some(tok) =
             token.filter(|_| clean_url.starts_with("https://") || clean_url.starts_with("http://"))
         {
@@ -143,11 +157,18 @@ impl GitClient {
                     Err(git2::Error::from_str("unsupported git credential type"))
                 }
             });
-            let mut fetch_options = FetchOptions::new();
             fetch_options.remote_callbacks(callbacks);
-            builder.fetch_options(fetch_options);
         }
-        let repo = builder.clone(&clean_url, path)?;
+        builder.fetch_options(fetch_options);
+        let repo = builder.clone(&clean_url, path).map_err(|error| {
+            let message = error.message().to_string();
+            match super::subprocess_auth::git_redirect_refusal_hint(&message) {
+                Some(hint) => {
+                    git2::Error::new(error.code(), error.class(), format!("{message}\n{hint}"))
+                }
+                None => error,
+            }
+        })?;
         info!("clone completed");
         let client = Self {
             repo,
@@ -161,6 +182,36 @@ impl GitClient {
             super::startup_handoff::remember_startup_http_auth(path, tok);
         }
         Ok(client)
+    }
+
+    /// Ask `clean_url` for its refs with the Git CLI, which follows no
+    /// redirect when it carries the token, and fail when the server answers
+    /// with one. Any other outcome is left for the clone itself to report.
+    fn refuse_redirecting_clone_url(clean_url: &str, token: Option<&str>) -> Result<(), GitError> {
+        let Some(auth) =
+            super::subprocess_auth::GitHttpAuth::for_remote_url_optional(token, clean_url)
+        else {
+            return Ok(());
+        };
+        let mut probe = std::process::Command::new("git");
+        probe
+            .args(["ls-remote", "--", clean_url, "HEAD"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null());
+        super::subprocess_auth::apply_git_http_auth(&mut probe, &auth);
+        let Ok(output) = probe.output() else {
+            return Ok(());
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        match super::subprocess_auth::git_redirect_refusal_hint(&stderr) {
+            Some(hint) if !output.status.success() => {
+                Err(GitError::Git2Error(git2::Error::from_str(&format!(
+                    "git clone refused: {}\n{hint}",
+                    crate::errors::redact_vcs_error_detail(stderr.trim())
+                ))))
+            }
+            _ => Ok(()),
+        }
     }
 
     fn migrate_remote_url_clean(&self, remote_name: &str) -> Result<(), GitError> {
@@ -204,21 +255,17 @@ impl GitClient {
         self.http_auth_for_remote("origin", None)
     }
 
-    /// `git` in this client's checkout, carrying the held HTTP auth.
+    /// `git` in this client's checkout, without the held HTTP auth.
     ///
-    /// Every Git CLI child of this client is built here or passes through
-    /// [`Self::apply_cli_http_auth`], whether or not its subcommand names a
-    /// remote: a command that writes working-tree content (`reset --hard`,
-    /// `apply --3way`) runs the Git LFS smudge filter, which downloads a
-    /// missing object from the remote and needs the same credential as a
-    /// fetch. The origin URL carries none. The header is limited to the
-    /// origin of the `origin` remote.
+    /// For the commands that neither contact the remote nor write
+    /// working-tree content (`add`, `diff`, `commit`, `rev-parse`). They
+    /// need no credential and get none, so a local hook they run (pre-commit,
+    /// commit-msg, post-commit) runs the same way whether or not the client
+    /// holds a token, and never with the token in its environment. A command
+    /// that fetches, pushes or writes working-tree content goes through
+    /// [`Self::apply_cli_http_auth`] instead.
     fn cli_command(&self, repo_path: &Path, args: &[&str]) -> std::process::Command {
-        super::subprocess_auth::build_git_cli_command(
-            repo_path,
-            args,
-            self.stored_http_auth().as_ref(),
-        )
+        super::subprocess_auth::build_git_cli_command(repo_path, args, None)
     }
 
     /// Give `cmd` the token, limited to the origin of `remote_name`. Call it
@@ -392,7 +439,7 @@ impl GitClient {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(GitError::Git2Error(git2::Error::from_str(&format!(
                 "git fetch failed: {}",
-                stderr.trim()
+                super::subprocess_auth::with_git_redirect_hint(&stderr)
             ))));
         }
         debug!("fetch completed");
@@ -731,7 +778,7 @@ impl GitClient {
                     "git push failed (exit {:?}, {:.1}s): {}",
                     output.status.code(),
                     elapsed.as_secs_f64(),
-                    stderr.trim()
+                    super::subprocess_auth::with_git_redirect_hint(&stderr)
                 ),
             });
         }
@@ -771,7 +818,7 @@ impl GitClient {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(GitError::RefNotFound(format!(
                 "git ls-remote {remote} {ref_name} failed: {}",
-                stderr.trim()
+                super::subprocess_auth::with_git_redirect_hint(&stderr)
             )));
         }
         let sha = String::from_utf8_lossy(&output.stdout)

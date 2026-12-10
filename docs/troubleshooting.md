@@ -49,6 +49,59 @@ curl -H "Authorization: token $REPOSYNC_GITHUB_TOKEN" https://github.company.com
 - Token missing `repo` scope
 - Wrong API URL (GitHub.com vs GHE)
 
+### Git fails with "The Git server answered with a redirect"
+
+**Symptom**: A clone, fetch, `ls-remote` or push fails and the error ends with
+"The Git server answered with a redirect. RepoSync does not follow redirects
+on a command that carries the pair's Git token, so the registered Git URL must
+be the repository's final URL". Git's own line above it reads
+`The requested URL returned error: 301` (or 302, 303, 307, 308).
+
+**Cause**: The pair's Git token is sent only to the host of the registered Git
+URL. A redirect would carry it to whatever address the server names, so
+RepoSync runs Git with `http.followRedirects=false` and refuses the redirect.
+A pair whose registered URL used to work through a redirect stops with this
+error after an upgrade.
+
+**Fix**: Register the URL the server redirects to. The usual cases:
+
+- The URL is `http://` and the server redirects to `https://`. Register the
+  `https://` URL.
+- The repository or its owner was renamed or moved, and the host redirects
+  the old name. Register the current name.
+- A front end redirects to another host name or port. Register that one.
+
+```bash
+# Shows the redirect and where it leads, without sending a token
+curl -sI "https://git.example.com/acme/app.git/info/refs?service=git-upload-pack" | grep -i '^location'
+```
+
+### Git LFS objects go to the wrong server, or a `.lfsconfig` is ignored
+
+**Symptom**: A repository's committed `.lfsconfig` names an LFS server
+(`lfs.url`, `lfs.pushurl`, `remote.<name>.lfsurl`), but RepoSync downloads and
+uploads LFS objects at the Git remote's own LFS endpoint
+(`<remote URL>.git/info/lfs`), and the transfer fails or the objects are not
+where the team expects.
+
+**Cause**: A Git command that carries the pair's token does not let repository
+content choose its LFS server. A server named in `.lfsconfig` could answer
+with a transfer address on the pair's own Git host, and Git LFS would send the
+token to that address. RepoSync therefore pins the LFS endpoint for those
+commands to what the checkout's own Git configuration says, and Git
+configuration outranks `.lfsconfig`.
+
+**Fix**: If the LFS server in `.lfsconfig` is the right one, an administrator
+sets it in the pair's checkout (or in the daemon user's global Git
+configuration). RepoSync keeps a value set there:
+
+```bash
+git -C <data_dir>/repos/<pair id>/git-repo config lfs.url https://lfs.example.com/acme/app/info/lfs
+```
+
+That server is then trusted to direct LFS transfers. It receives the pair's
+token only if it is on the same host and port as the Git remote.
+
 ### Author mapping not working
 
 **Symptom**: Commits appear as wrong author or as the sync service account

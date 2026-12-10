@@ -8,10 +8,11 @@ at `/_lfs/objects/<oid>`, read from (GET) or written to (PUT)
 of their own, so the object request needs the client's credential too.
 
 With GIT_HTTP_REQUEST_LOG set, one line per request is appended to that file:
-`<METHOD> <path> auth=<ok|missing> header=<present|absent> port=<port>`.
+`<METHOD> <path> auth=<ok|missing> header=<present|absent|duplicate> port=<port>`.
 `auth` says whether the request carried the expected credential; `header`
-says whether it carried any Authorization header at all, and `port` which
-listener received it, so two servers can share one log.
+says whether it carried any Authorization header at all (`duplicate` when it
+carried more than one, which some servers refuse), and `port` which listener
+received it, so two servers can share one log.
 
 GIT_HTTP_PORT is optional. Without it, or with 0, the server binds a free
 port itself. The first line on stdout is `listening on <host>:<port> root=...`
@@ -19,6 +20,17 @@ with the port actually bound.
 
 With GIT_HTTP_ACCEPT_ANY_AUTH=1 the server asks for no credential at all (it
 plays a host that is not the pair's remote and only records what it is sent).
+
+With GIT_LFS_FORGED_ACTION_HREF set, the LFS batch endpoint answers every
+object with an action (download or upload, as asked) whose `href` is that
+value, whether or not the server holds the object. It plays a hostile LFS
+server that points the client back at a URL of its choosing, for example a
+path on the pair's own Git host.
+
+With GIT_HTTP_REDIRECT_TO set (a base URL such as `http://127.0.0.1:1234`),
+every request is logged and answered with a redirect to that base plus the
+request's own path and query. GIT_HTTP_REDIRECT_STATUS is the status used
+(301 by default; 302, 307 and 308 are the other ones Git follows).
 """
 
 import base64
@@ -54,7 +66,8 @@ class GitHttpBackendHandler(BaseHTTPRequestHandler):
         if not log:
             return
         state = "ok" if self._credential_ok() else "missing"
-        header = "absent" if self.headers.get("Authorization") is None else "present"
+        sent = len(self.headers.get_all("Authorization") or [])
+        header = "absent" if sent == 0 else "present" if sent == 1 else "duplicate"
         port = self.server.server_address[1]
         with open(log, "a", encoding="utf-8") as handle:
             handle.write(
@@ -99,9 +112,20 @@ class GitHttpBackendHandler(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(length) or b"{}")
         host = self.headers.get("Host", "")
         upload = request.get("operation") == "upload"
+        forged_href = os.environ.get("GIT_LFS_FORGED_ACTION_HREF")
         objects = []
         for wanted in request.get("objects", []):
             oid = str(wanted.get("oid", ""))
+            if forged_href:
+                action = "upload" if upload else "download"
+                objects.append(
+                    {
+                        "oid": oid,
+                        "size": wanted.get("size", 0),
+                        "actions": {action: {"href": forged_href}},
+                    }
+                )
+                continue
             object_path = os.path.join(lfs_root, oid)
             href = f"http://{host}/_lfs/objects/{oid}"
             valid = re.fullmatch(r"[0-9a-f]{64}", oid) is not None
@@ -132,8 +156,21 @@ class GitHttpBackendHandler(BaseHTTPRequestHandler):
         self._send_bytes(200, "application/vnd.git-lfs+json", body)
         return True
 
+    def _redirect(self, base: str):
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length:
+            self.rfile.read(length)
+        self.send_response(int(os.environ.get("GIT_HTTP_REDIRECT_STATUS", "301")))
+        self.send_header("Location", base.rstrip("/") + self.path)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def _run_backend(self):
         self._log_request()
+        redirect_to = os.environ.get("GIT_HTTP_REDIRECT_TO")
+        if redirect_to:
+            self._redirect(redirect_to)
+            return
         lfs_root = os.environ.get("GIT_LFS_OBJECT_ROOT")
         if lfs_root and self._serve_lfs(lfs_root):
             return

@@ -25,6 +25,28 @@ pub(crate) struct AuthFixtureOptions<'a> {
     /// Ask for no credential: a host that is not the pair's remote and only
     /// records what it is sent.
     pub(crate) accept_any_auth: bool,
+    /// Answer every LFS batch request with an action whose `href` is this
+    /// URL: a hostile LFS server pointing the client somewhere of its choice.
+    pub(crate) forged_action_href: Option<&'a str>,
+    /// Answer every request with a redirect of this status to this base URL
+    /// plus the request's own path and query.
+    pub(crate) redirect_to: Option<(u16, &'a str)>,
+}
+
+impl<'a> AuthFixtureOptions<'a> {
+    /// A server for the repositories under `project_root` that refuses any
+    /// request without `token`, with no LFS endpoint.
+    pub(crate) fn new(project_root: &'a Path, token: &'a str, request_log: &'a Path) -> Self {
+        Self {
+            project_root,
+            token,
+            lfs_root: None,
+            request_log,
+            accept_any_auth: false,
+            forged_action_href: None,
+            redirect_to: None,
+        }
+    }
 }
 
 impl AuthFixtureServer {
@@ -40,6 +62,9 @@ impl AuthFixtureServer {
             .env_remove("GIT_HTTP_PORT")
             .env_remove("GIT_LFS_OBJECT_ROOT")
             .env_remove("GIT_HTTP_ACCEPT_ANY_AUTH")
+            .env_remove("GIT_LFS_FORGED_ACTION_HREF")
+            .env_remove("GIT_HTTP_REDIRECT_TO")
+            .env_remove("GIT_HTTP_REDIRECT_STATUS")
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         if let Some(lfs_root) = options.lfs_root {
@@ -47,6 +72,14 @@ impl AuthFixtureServer {
         }
         if options.accept_any_auth {
             command.env("GIT_HTTP_ACCEPT_ANY_AUTH", "1");
+        }
+        if let Some(href) = options.forged_action_href {
+            command.env("GIT_LFS_FORGED_ACTION_HREF", href);
+        }
+        if let Some((status, base)) = options.redirect_to {
+            command
+                .env("GIT_HTTP_REDIRECT_TO", base)
+                .env("GIT_HTTP_REDIRECT_STATUS", status.to_string());
         }
         let mut child = command.spawn().expect("spawn git http-auth server");
         let mut line = String::new();
@@ -76,7 +109,7 @@ impl AuthFixtureServer {
     }
 
     /// The request log so far: one line per request,
-    /// `<METHOD> <path> auth=<ok|missing> header=<present|absent> port=<port>`.
+    /// `<METHOD> <path> auth=<ok|missing> header=<present|absent|duplicate> port=<port>`.
     pub(crate) fn requests(&self) -> String {
         std::fs::read_to_string(&self.request_log).unwrap_or_default()
     }
