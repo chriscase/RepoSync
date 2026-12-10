@@ -894,7 +894,8 @@ pub const LFS_UNAVAILABLE_ADVICE: &str = "Install git-lfs on the RepoSync host (
 ///
 /// `git lfs version` must run, and the checkout must have its own LFS
 /// clean and smudge filters; `git lfs install --local` adds them when they
-/// are missing. `Err` carries the reason in words. Nothing else is changed.
+/// are missing, and when that fails the filters are configured without the
+/// hooks. `Err` carries the reason in words. Nothing else is changed.
 ///
 /// `search_path`, when given, replaces `PATH` for the `git lfs version`
 /// probe alone.
@@ -920,7 +921,30 @@ pub fn ensure_bridge_lfs(
     if repo_lfs_ready(repo_root).is_ok() {
         return Ok(());
     }
-    install_lfs_hooks(repo_root)?;
+    if let Err(install) = install_lfs_hooks(repo_root) {
+        // `git lfs install` also writes hooks, and stops when it cannot (a
+        // hooks folder it may not write, a hook of another tool). A Team pair
+        // needs the filters only: it uploads objects itself before each push.
+        info!(path = %repo_root.display(), reason = %install, "git lfs install failed; configuring the LFS filters alone");
+        for (key, value) in [
+            ("filter.lfs.clean", "git-lfs clean -- %f"),
+            ("filter.lfs.smudge", "git-lfs smudge -- %f"),
+            ("filter.lfs.process", "git-lfs filter-process"),
+            ("filter.lfs.required", "true"),
+        ] {
+            let output = Command::new("git")
+                .args(["config", "--local", key, value])
+                .current_dir(repo_root)
+                .output()
+                .map_err(|error| format!("{install}; git config could not be run: {error}"))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "{install}; the Git LFS filters could not be configured either: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+        }
+    }
     repo_lfs_ready(repo_root).map(|_| ())
 }
 
@@ -1722,6 +1746,56 @@ mod tests {
             hydrate_verified_lfs_pointer(dir.path(), b"not a pointer", None, 1024),
             Err(LfsHydrateError::Mismatch(_))
         ));
+    }
+
+    #[test]
+    fn test_ensure_bridge_lfs_installs_filters_and_names_a_missing_git_lfs() {
+        if !git_lfs_available_for_test("test_ensure_bridge_lfs") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        assert!(Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success());
+        // A PATH that holds nothing: `git lfs` is not a command there.
+        let empty = tempfile::tempdir().unwrap();
+        let git = String::from_utf8(
+            Command::new("sh")
+                .args(["-c", "command -v git"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(git.trim(), empty.path().join("git")).unwrap();
+        let refused = ensure_bridge_lfs(dir.path(), Some(empty.path().as_os_str())).unwrap_err();
+        assert!(refused.contains("git lfs version"), "{refused}");
+        assert!(repo_lfs_ready(dir.path()).is_err(), "nothing was installed");
+
+        ensure_bridge_lfs(dir.path(), None).unwrap();
+        assert!(repo_lfs_ready(dir.path()).unwrap().contains("git-lfs"));
+        // A hook of another tool stops `git lfs install`; the filters still arrive.
+        let other = tempfile::tempdir().unwrap();
+        assert!(Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(other.path())
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(
+            other.path().join(".git/hooks/pre-push"),
+            "#!/bin/sh\nexit 0\n",
+        )
+        .unwrap();
+        ensure_bridge_lfs(other.path(), None).unwrap();
+        assert!(repo_lfs_ready(other.path()).is_ok());
+        assert_eq!(
+            std::fs::read_to_string(other.path().join(".git/hooks/pre-push")).unwrap(),
+            "#!/bin/sh\nexit 0\n"
+        );
     }
 
     #[test]
