@@ -17,6 +17,115 @@ journalctl -u reposync -n 50 --no-pager
 - Port already in use → check `ss -tlnp | grep 8080`
 - Database permissions → verify `reposync` user owns data directory
 
+### Daemon refuses to start: "Another RepoSync writer holds the data directory"
+
+**Symptom**: the daemon (or a `reposync` command that writes) exits at once with
+
+```
+Another RepoSync writer holds the data directory (host <name>, PID <n>, epoch <e>). ...
+```
+
+**What it means**: only one RepoSync process may write to a data directory. The
+process that writes records its host name, PID and start time in the database
+and removes that record when it stops cleanly (`systemctl stop`, `docker stop`,
+SIGTERM or Ctrl+C). After a crash, a power loss, `kill -9`, or a stop that ran
+out of time, the record stays. The next start reads it and must decide whether
+that process is still running.
+
+**RepoSync recovers on its own** when the record names this host and either:
+
+- no process has that PID any more, or
+- the PID now belongs to a different process. RepoSync compares the start time
+  recorded by the holder with the start time of the process that has the PID
+  now (Linux; same boot and same PID namespace). The log then shows
+  `taking over stale writer fence lease: the holder's PID was reused by another process`.
+
+**RepoSync keeps refusing** whenever the recorded process may still be running:
+
+| Situation | Why it cannot be decided | What to do |
+|---|---|---|
+| The record names this host, the PID exists and has the recorded start time | That is the holder itself | A RepoSync process is running. Stop it first. |
+| The record names this host and the PID exists, but the start times cannot be compared: the record was written by an older RepoSync (or an older RepoSync has run on this data directory since), on macOS, or in an earlier instance of a container (a restarted container has a new PID namespace) | Only the PID number is known, and here it belongs to some process or thread | Check that nothing else is running (below), then start again. The refusal ends once no process or thread has that PID number: on a host, when the process shown by `ps -p <n>` exits. In a container the number may never be free: see "When the PID in the message never goes away" below. |
+| The record names another host | RepoSync cannot look at another machine, and never takes over from one | Stop RepoSync on that host. If the "other host" is this container under an earlier name, see the note on host names below. |
+
+**Check that nothing else is running** before you start again:
+
+```bash
+# On the host named in the message
+pgrep -a reposync
+ps -p <n> -o pid,lstart,args      # what has that PID now
+
+# Containers that mount the same data directory or volume
+docker ps --filter volume=<volume-name>
+```
+
+Also check every other machine that mounts the same storage.
+
+**When the PID in the message never goes away** (containers). In a container
+the daemon normally has the same PID on every start: PID 1 when it is the
+container's main process. A record left by an unclean stop then names a PID
+that always exists, and "wait until the PID is free" does not apply.
+
+- *The daemon starts with the PID that the record names* (the usual case after
+  `docker kill` or a crash, followed by `docker start` of the same container).
+  The daemon takes the record as its own and continues; it does not refuse.
+  The one exception is a start that has to upgrade the database, typically the
+  first start of a newer RepoSync version: an upgrade never proceeds over a
+  record whose holder may be running, so it refuses with this message and
+  names its own PID. Start the version that was running before, in the same
+  container, let it come up, stop it cleanly (`docker stop -t 120`), and then
+  start the new version.
+- *The daemon starts with a different PID than the record names, and that PID
+  belongs to something that is always there*: for example the record names
+  PID 1 from when the daemon was the main process, and the container now runs
+  an init (`init: true`, `tini`) or a wrapper as PID 1. RepoSync cannot tell
+  that process from the old daemon and keeps refusing. Start the daemon the way
+  it ran when the record was written (so that it has that PID again), let it
+  come up, stop it cleanly, and then switch to the new way of starting it.
+
+**A related refusal**: `native lease acquisition identity changed or became unknown`.
+Where `/etc/machine-id` is a regular file owned by root that only root can
+write, RepoSync also records the machine, boot and PID namespace of the
+process that wrote the record. A container image without that file (the
+`Dockerfile` in this repository adds none) does not write this second record.
+The message appears on a start where the daemon has the PID
+that the record names, but that second record was written in another boot or
+another PID namespace (a restarted container has a new one), or `/etc/machine-id`
+has changed or can no longer be read. The daemon then does not continue as
+the holder.
+
+- On a host, start RepoSync again. It gets another PID, and the ordinary rules
+  above apply: it takes over once no process has the old PID.
+- In a container where the daemon has the same PID on every start, there is no
+  supported way to clear this today. A later start can succeed by chance
+  (when the kernel gives the new container the same PID namespace number as
+  the old one), but do not rely on it. Keep the message and ask for help.
+
+There is no command yet that clears the record by force. If RepoSync still
+refuses after you have confirmed that no other RepoSync process exists
+anywhere, keep the full message and ask for help (see [Getting Help](#getting-help))
+rather than editing the database.
+
+**Prevent it**:
+
+- Let the daemon stop cleanly. It releases the data directory after it has
+  finished or stopped the running sync cycle and import, which can take up to
+  about two minutes. Docker waits 10 seconds by default before it kills the
+  container: set `stop_grace_period: 2m` (Compose) or `docker stop -t 120`.
+- Make sure the stop signal reaches the daemon. Run it as the container's main
+  process, or under an init that forwards signals (`init: true`, `tini`). A
+  wrapper that stays in between can swallow or shorten the stop: `runuser` and
+  `su` kill their child two seconds after SIGTERM. Drop privileges with
+  something that replaces itself with the daemon instead, such as
+  `exec setpriv --reuid=reposync --regid=reposync --init-groups reposync-daemon ...`.
+- A recreated container gets a new random host name, and a record left by the
+  previous one then names "another host". A fixed host name (`hostname:` in
+  Compose) avoids that, but only use one that is unique among every machine and
+  container that can mount the data directory. Never give two of them the same
+  name: RepoSync tells writers apart by host name and process number, and two
+  containers with one name and the same process number are not kept apart on
+  storage where the lock file does not reach both.
+
 ### SVN authentication failure
 
 **Symptom**: Logs show "SVN authentication failed"
