@@ -6909,7 +6909,7 @@ impl SyncEngine {
             crate::lfs::LfsHydrateError::Missing(reason)
             | crate::lfs::LfsHydrateError::Mismatch(reason) => self.record_history_block(
                 "lfs_object_missing",
-                &format!("{object}, and that object could not be read from the Git remote or is not the object the pointer names: {}. Nothing was written to SVN and no mapping was recorded. Upload the object (`git lfs push --all origin` from a clone that has it); the pair retries on its next cycle", crate::errors::redact_vcs_error_detail(&reason)),
+                &format!("{object}, and that object could not be read from the Git remote or is not the object the pointer names: {}. Nothing was written to SVN and no mapping was recorded. Upload the object (`git lfs push --all origin` from a clone that has it); the pair retries on its next cycle. If the object is lost, skipping this commit lets the pair continue", crate::errors::redact_vcs_error_detail(&reason)),
                 Some(sha),
                 None,
                 None,

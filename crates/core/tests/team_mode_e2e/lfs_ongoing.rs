@@ -1620,3 +1620,39 @@ async fn svn_pointer_text_under_an_lfs_rule_is_held_under_its_own_name() {
     assert_eq!(bridge_status(&pair), "");
     assert_quiet(&pair, "after the rule was lifted").await;
 }
+
+/// An object that is lost for good: the commit that points at it can be skipped,
+/// as its hold says, and a later commit that stores the file again is carried.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_whose_object_is_lost_can_be_skipped() {
+    let pair = pair("lfs-lost-object").await;
+    let remote = serve(&pair);
+    git_cli(&pair.bridge, &["lfs", "install", "--local"]);
+    track_bin(&pair).await;
+    let lost = binary(160, 7_000);
+    let held = developer_push_exact(&pair, "lost.bin", &pointer_for(&lost), "a lost object");
+    assert!(remote.object(&sha256(&lost)).is_none());
+    let detail = assert_held_three_times(&pair, "lfs_object_missing", "lost object").await;
+    assert!(
+        detail.contains("lost.bin") && detail.contains("skipping this commit"),
+        "{detail}"
+    );
+    assert_eq!(
+        std::fs::read(pair.bridge.join("lost.bin")).unwrap(),
+        pointer_for(&lost)
+    );
+
+    skip_held(&pair, &held);
+    cycle(&pair, 0, 0, "the skip alone").await;
+    assert!(!svn_has(&pair, "lost.bin"));
+    assert_eq!(bridge_status(&pair), "");
+
+    let again = binary(161, 7_100);
+    developer_write(&pair, "lost.bin", &again);
+    developer_commit_all(&pair, "the file again");
+    developer_push(&pair);
+    cycle(&pair, 0, 1, "the file again").await;
+    assert_eq!(svn_bytes(&pair, "lost.bin"), again);
+    assert_sides_equal_through_remote_lfs(&pair, &remote, "the file again");
+    assert_quiet(&pair, "the file again").await;
+}

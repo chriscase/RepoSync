@@ -132,7 +132,15 @@ default) sets no threshold.
   remote's own LFS endpoint; a committed `.lfsconfig` does not change that.
 - One LFS object carried to SVN may be at most 1 GiB. It is held in memory
   while its revision is prepared, and a copy stays in the pair's checkout
-  under `.git/lfs`.
+  under `.git/lfs`. The size is read from the pointer: a larger object is
+  never downloaded.
+- The pair's own checkout does not turn pointers into files. After a Git
+  change, an LFS file in `<data_dir>/repos/<pair id>/git-repo` holds the
+  pointer text; SVN gets the object's bytes, which RepoSync downloads and
+  checks itself. Do not run `git lfs pull` there. RepoSync needs only the LFS
+  filters in that checkout and writes no Git hooks for ongoing sync.
+- Pointer text in a file that no `.gitattributes` rule gives to LFS is
+  ordinary text and is carried both ways as it is.
 
 The holds are listed in [Troubleshooting](troubleshooting.md#a-pair-stops-with-could-not-be-applied-or-unsupported_git_semantics).
 

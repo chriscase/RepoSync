@@ -177,8 +177,15 @@ pair has no token; that refusal reads `cannot redirect from '...' to '...'`
 and has the same fix.
 
 Git hooks in the bridge checkout do not run on the commands that carry the
-token (fetch, checkout, reset and the like). The pre-push hook that uploads
-Git LFS objects still runs on push.
+token (fetch, checkout, reset and the like). On a syncing Team pair no hook
+runs on the branch push either: RepoSync uploads the Git LFS objects of each
+commit itself, checks them, and then pushes with hooks off, so a pre-push
+hook that an import left in the checkout, or one in a shared `core.hooksPath`
+directory, cannot refuse the push. The commands of ongoing sync that start Git
+LFS also run with hooks off, which keeps Git LFS from writing its hooks into
+the checkout or into a shared hooks directory. An import with an LFS threshold
+and the publication of a late pair still install Git LFS's hooks and upload
+through its pre-push hook.
 
 **Fix**: Register the URL the server redirects to. The usual cases:
 
@@ -327,10 +334,31 @@ the path and the SVN revision or Git commit.
   (`git push --no-verify`, or a clone without `git lfs install`), the token
   may not read LFS objects, or the Git host does not serve LFS for the
   repository. Upload the object from a clone that has it
-  (`git lfs push --all origin`); the next cycle retries.
+  (`git lfs push --all origin`); the next cycle retries. If the object is
+  lost, skip the named commit: later commits are carried, and a later commit
+  that stores the file again brings it to SVN.
 - **"lfs_object_too_large"**: the pointer names an object above 1 GiB, which is
-  the most RepoSync carries to SVN for one LFS file. Nothing was downloaded
-  or written. Skip the named commit, or replace the file in Git.
+  the most RepoSync carries to SVN for one LFS file. The size is read from the
+  pointer, so nothing was downloaded and nothing was written to SVN. Skip the
+  named commit; the file then exists in Git only.
+- **"lfs_pointer_not_canonical"**: a Git commit holds, at a path under a Git
+  LFS rule, text that Git LFS itself reads as a pointer and that is not in the
+  form Git LFS writes: a `version` line from before Git LFS's release
+  (`https://hawser.github.com/spec/v1`, `http://git-media.io/v/2`), a missing
+  final newline, Windows line endings, blank lines, a size with leading zeros,
+  or extension lines. RepoSync replaces only pointers in the usual form by
+  their object and never writes pointer text to SVN, so nothing was downloaded
+  or written. Skip the named commit. A later commit that stores the file
+  through Git LFS in the usual form (`git add --renormalize <path>` in a clone
+  that has the object) is carried.
+- **"lfs_pointer_text_in_svn"**: an SVN revision holds, as a file's content,
+  the text of a Git LFS pointer, at a path that a `.gitattributes` rule in Git
+  gives to Git LFS. Git would store that text as a pointer to an object nobody
+  has. The local commit was removed and nothing was pushed. Exempt the path
+  from Git LFS in Git (a line such as `/dir/file.bin !filter !diff !merge`
+  after the rule in `.gitattributes`); the next cycle then carries the
+  revision as the text it is. The same text at a path under no LFS rule is
+  ordinary text and is carried both ways.
 - **"lfs_tracking_failed"**: an SVN file is above the pair's `lfs_threshold_mb`
   and RepoSync could not put it under Git LFS: `.gitattributes` could not be
   written, or another rule in Git (a `filter` set in a `.gitattributes` file
@@ -341,8 +369,10 @@ the path and the SVN revision or Git commit.
   a file that Git's attributes give to LFS was in the commit as the file
   itself and not as a pointer, which happens when the LFS filter configured
   in the pair's checkout is not Git LFS's own. The local commit was removed
-  and nothing was pushed. Run `git lfs install --local --force` in
-  `<data_dir>/repos/<pair id>/git-repo` as the service user.
+  and nothing was pushed. Run `git lfs install --local --skip-repo --force` in
+  `<data_dir>/repos/<pair id>/git-repo` as the service user: it sets the
+  filters and writes no hooks. (When the cause is pointer text that SVN itself
+  holds, the hold is `lfs_pointer_text_in_svn`.)
 - **"lfs_upload_failed"**: the Git LFS objects of an SVN revision could not be
   uploaded to the Git remote, so the branch was not pushed and the local
   commit was removed. The message carries Git LFS's own error. Check that the

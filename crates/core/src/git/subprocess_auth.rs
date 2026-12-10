@@ -489,10 +489,13 @@ impl GitHttpAuth {
     /// A token-carrying command other than `git push` also gets
     /// `core.hooksPath` pointed at a path that holds no hooks, so a local
     /// hook (post-checkout, post-merge) never runs with the header in its
-    /// environment. `git push` keeps its hooks: Git LFS uploads objects
-    /// from its pre-push hook. The other hooks `git lfs install` adds
-    /// (post-checkout, post-commit, post-merge) only make lockable files
-    /// read-only, which RepoSync does not use.
+    /// environment. `git push` keeps its hooks here: an import and the
+    /// publication of a late pair upload Git LFS objects from the pre-push
+    /// hook. The Team sync engine uploads its objects itself and switches
+    /// the hooks of its own push off (`GitClient::push_without_hooks`). The
+    /// other hooks `git lfs install` adds (post-checkout, post-commit,
+    /// post-merge) only make lockable files read-only, which RepoSync does
+    /// not use.
     pub fn env_for_args<I, S>(&self, args: I) -> Vec<(String, String)>
     where
         I: IntoIterator<Item = S>,
