@@ -5,7 +5,7 @@ pub mod credentials;
 pub mod github;
 pub mod remote_url;
 #[cfg(test)]
-mod scoped_auth_tests;
+pub(crate) mod scoped_auth_tests;
 pub mod startup_handoff;
 pub mod subprocess_auth;
 #[cfg(test)]
@@ -109,6 +109,7 @@ pub use credentials::{
     apply_git_credential_chain_state_for_sync, apply_managed_git_credentials,
     resolve_git_http_auth_token, resolve_git_http_auth_token_for_clone,
     resolve_git_http_auth_token_for_workdir, sync_git_http_auth_from_resolution,
+    sync_team_git_http_auth_fail_closed,
 };
 pub use github::GitHubClient;
 pub use remote_url::derive_git_remote_url;

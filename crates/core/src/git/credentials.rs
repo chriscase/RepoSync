@@ -101,6 +101,50 @@ pub fn sync_git_http_auth_from_resolution(
     Ok(())
 }
 
+/// Team late-pair replay: hold the pair's resolved Git token, or none.
+///
+/// Unlike [`sync_git_http_auth_from_resolution`] (the Personal-mode path),
+/// nothing stands in for a token the credential chain did not return. After
+/// a read failure, a definite miss or a revocation the client holds no
+/// token, and the one this process remembered for the checkout is not used:
+/// a store that cannot be read says nothing about whether that token is
+/// still valid, and a miss says the pair has none. The replay then runs
+/// without a credential and a private remote refuses it.
+pub fn sync_team_git_http_auth_fail_closed(
+    git: &GitClient,
+    db: &Database,
+    scope_id: &str,
+) -> Result<(), GitError> {
+    let state = db.resolve_credential_chain_state(scope_id, "secret_git_token");
+    apply_team_git_http_auth_fail_closed(git, &state)
+}
+
+fn apply_team_git_http_auth_fail_closed(
+    git: &GitClient,
+    state: &CredentialChainState,
+) -> Result<(), GitError> {
+    let has_origin = git.repo().find_remote("origin").is_ok();
+    let token = state
+        .value
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .filter(|_| !state.explicitly_revoked && !state.is_read_failure());
+    match token {
+        Some(tok) if has_origin => git.ensure_remote_credentials("origin", Some(tok)),
+        Some(tok) => {
+            git.set_in_memory_http_auth(tok);
+            Ok(())
+        }
+        None if state.explicitly_revoked && has_origin => git.clear_http_auth_memory("origin"),
+        None => {
+            if state.is_read_failure() {
+                warn!("git credential chain read failed; late-pair replay holds no Git token");
+            }
+            git.clear_in_memory_http_auth("origin")
+        }
+    }
+}
+
 /// Apply a resolved credential-chain state to an HTTP(S) remote.
 ///
 /// - **Resolved** — store the token for CLI/callback auth; remote URL stays clean.
@@ -479,6 +523,75 @@ mod tests {
             assert!(first.stored_http_auth_token().is_none());
             assert!(startup_handoff::peek_startup_http_auth(&work).is_none());
         }
+    }
+
+    /// The Team late-pair replay takes its token from the credential chain
+    /// or holds none. The Personal-mode resolution, given the same miss,
+    /// falls back to the token this process remembered for the checkout.
+    #[test]
+    fn team_late_pair_replay_holds_no_token_after_a_miss_or_a_read_failure() {
+        let tmp = TempDir::new().unwrap();
+        let bare = tmp.path().join("origin.git");
+        std::process::Command::new("git")
+            .args(["init", "--quiet", "--bare", bare.to_str().unwrap()])
+            .status()
+            .unwrap();
+        let work = tmp.path().join("work");
+        std::process::Command::new("git")
+            .args([
+                "clone",
+                "--quiet",
+                bare.to_str().unwrap(),
+                work.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        let clean = "https://git.invalid/lab/late-pair.git";
+        std::process::Command::new("git")
+            .args(["remote", "set-url", "origin", clean])
+            .current_dir(&work)
+            .status()
+            .unwrap();
+        let db = Database::in_memory().unwrap();
+        db.initialize().unwrap();
+        let remembered = "ghp_remembered_for_the_checkout";
+
+        // A definite miss: the chain has no token for the pair.
+        startup_handoff::remember_startup_http_auth(&work, remembered);
+        assert_eq!(
+            resolve_git_http_auth_token_for_workdir(&db, "child", None, &work).as_deref(),
+            Some(remembered),
+            "the Personal-mode resolution falls back to the remembered token"
+        );
+        let git = GitClient::new(&work).unwrap();
+        sync_team_git_http_auth_fail_closed(&git, &db, "child").unwrap();
+        assert!(git.stored_http_auth_token().is_none());
+        assert!(git.stored_http_auth().is_none());
+        assert!(startup_handoff::peek_startup_http_auth(&work).is_none());
+
+        // A read failure, with a token remembered and one already held.
+        startup_handoff::remember_startup_http_auth(&work, remembered);
+        let git = GitClient::new(&work).unwrap();
+        git.set_in_memory_http_auth("ghp_held_before_the_read_failure");
+        apply_team_git_http_auth_fail_closed(&git, &CredentialChainState::read_failure()).unwrap();
+        assert!(git.stored_http_auth_token().is_none());
+        assert!(git.stored_http_auth().is_none());
+        assert_eq!(git_origin_url(&work), clean);
+
+        // A resolved token is held, and a revocation drops it.
+        db.set_state("secret_git_token_child", "ghp_chain_token")
+            .unwrap();
+        let git = GitClient::new(&work).unwrap();
+        sync_team_git_http_auth_fail_closed(&git, &db, "child").unwrap();
+        assert_eq!(
+            git.stored_http_auth_token().as_deref(),
+            Some("ghp_chain_token")
+        );
+        assert_eq!(git_origin_url(&work), clean);
+        db.set_state("secret_git_token_child", "").unwrap();
+        sync_team_git_http_auth_fail_closed(&git, &db, "child").unwrap();
+        assert!(git.stored_http_auth_token().is_none());
+        assert!(startup_handoff::peek_startup_http_auth(&work).is_none());
     }
 
     #[test]

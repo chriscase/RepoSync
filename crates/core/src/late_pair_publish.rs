@@ -1601,8 +1601,18 @@ async fn replay_pending_git(
         detail: e.to_string(),
         plan: None,
     })?;
-    crate::git::sync_git_http_auth_from_resolution(&git_client, git_workdir, db, &child.id, None)
-        .ok();
+    // The replay holds the pair's resolved token or none: nothing stands in
+    // for it after a read failure or a miss.
+    crate::git::sync_team_git_http_auth_fail_closed(&git_client, db, &child.id).map_err(|e| {
+        LatePairPublishRefusal {
+            reason: "git_workdir_failed".into(),
+            detail: format!(
+                "failed to apply git credentials to child workdir: {}",
+                redact_vcs_error_detail(&e.to_string())
+            ),
+            plan: None,
+        }
+    })?;
     let mut repo_config = app_config.for_pair(child);
     repo_config.svn.url = child.svn_url.clone();
 
