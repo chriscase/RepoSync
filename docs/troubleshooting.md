@@ -277,28 +277,51 @@ the path and the SVN revision or Git commit.
     `<data_dir>/repos/<pair id>/git-repo`. The local commit was removed and
     the checkout was put back; the next cycle retries. Do not run Git
     commands in that checkout while the service is running.
-  - With **"the Git checkout differs from the new commit"**: a `text` or `eol`
-    rule came into force over a file that Git already stores with other line
-    endings (a `.gitattributes` revision in SVN, for example, over a file
-    stored with CRLF). The commit RepoSync makes for an SVN revision holds
-    exactly the paths that revision changed, so RepoSync does not renormalise
-    the file the rule now covers; Git reports that file as changed, and the
-    pair stops instead of storing other bytes than SVN holds. The local
-    commit was removed and nothing was pushed. Either commit the file to Git
-    with the line endings the rule asks for (an ordinary team commit, which
-    syncs to SVN; the held revision then crosses on the same cycle), or take
-    the rule out. A team that adds such a rule in Git should commit the
-    normalisation with it (`git add --renormalize .`): a rule pushed without
-    it holds the pair with `local_dirty` on the next cycle.
+  - With **"the Git checkout differs from the new commit"**: after the commit
+    for an SVN revision was made, a file in the pair's checkout
+    (`<data_dir>/repos/<pair id>/git-repo`) does not hold what that commit
+    holds. The message names the first such path as Git reports it (` M` for
+    changed content, ` D` for a missing file). Either a file the revision did
+    not change no longer has the bytes of its commit, which means something
+    other than RepoSync wrote in the checkout, or Git's rules rewrite one of
+    the revision's own files. The path can be a submodule's: its directory in
+    the checkout is missing or has files in it. The local commit was removed
+    and nothing was pushed; the next cycle retries. If the message repeats,
+    stop the service and put the checkout back (`git status` there shows the
+    paths; `git reset --hard` restores files, and an empty directory at a
+    submodule's path restores a submodule entry). Do not run Git commands in
+    that checkout while the service is running.
+  - A `text` or `eol` rule that comes into force over a file Git already
+    stores with other line endings does not stop the pair, whether the rule
+    arrives as a `.gitattributes` revision in SVN or as a Git commit. The
+    commit RepoSync makes for an SVN revision holds exactly the paths that
+    revision changed, so RepoSync does not renormalise the file: it keeps its
+    stored bytes, the same in SVN and in Git, and later changes to other files
+    cross in both directions. Git can show such a file as modified in a
+    clone, though nobody changed it, until someone commits it with the rule's
+    line endings (`git add --renormalize .`); that is an ordinary team commit
+    and syncs to SVN, which then holds the new line endings. The pair stops
+    only when an SVN revision changes such a file with line endings the rule
+    rewrites ("Git would not hold SVN's content", above).
 - **"a Git submodule"**, or **"was deleted in SVN and is still in the Git
   commit"** at a path where Git holds a submodule: the SVN revision changes
   or deletes a file where a Git commit that was skipped put a submodule, or
   adds a file inside one. A commit made from SVN never adds, removes or
   changes a submodule entry, so the revision is refused on every cycle and
-  Git is left as it is. Remove or move the submodule with a team commit in
-  Git, or undo the change in SVN. When SVN deletes a whole folder that holds
-  a submodule in Git, the revision syncs: Git loses the files SVN deleted and
-  keeps the submodule entry.
+  Git is left as it is. Changing SVN again (putting the file back, deleting
+  the added file) does not release the pair: the refused revision is still
+  the next one to carry. What works is a team commit in Git that removes the
+  submodule:
+  - after a refused **deletion**, neither side then holds anything at the
+    path, and the pair runs again on the next cycle;
+  - where SVN **changed the file** at the path or **added a file inside** it,
+    that Git commit and the SVN revision both changed the path. The pair then
+    stops with a conflict on the submodule's path, which is resolved like any
+    other conflict.
+
+  When SVN deletes a folder that holds a submodule in Git, or a folder whose
+  own place a submodule took, the revision syncs: Git loses the files SVN
+  deleted and keeps the submodule entry.
 - **"is a link in SVN; Git reads a file of that name for its own rules"**: SVN
   holds a link named `.gitignore`, `.gitattributes` or `.gitmodules`. Git
   would read the file the link points at, which may be outside the
@@ -421,10 +444,20 @@ the path and the SVN revision or Git commit.
   given when the upload fails before a resumed push (after a
   `push_outcome_uncertain` hold was reconciled): the recorded commit is then
   kept, the branch is not pushed, and the next cycle tries again.
-  When the bridge checkout does not hold the commit the remote branch was at
-  when the push was recorded, that is not an upload failure: the commit is
-  fetched first, and if it still cannot be read the pair is held with
-  `recorded_remote_tip_unavailable` and the push is not attempted.
+- **"recorded_remote_tip_unavailable"**: a push is being resumed (after a
+  `push_outcome_uncertain` hold was reconciled), and the pair's checkout
+  cannot read the commit the remote branch was at when the push was recorded.
+  RepoSync needs that commit to know which Git LFS objects the push
+  publishes. It fetches from the remote first; the hold is raised when the
+  commit still cannot be read, and the message says whether the fetch itself
+  failed. Nothing was pushed and the recorded commit is kept. This is not an
+  upload failure and it does not need another reconciliation: the resume
+  stays authorized, every cycle fetches again, and the push goes ahead on the
+  first cycle that can read the commit. If the fetch fails, fix what its
+  error names (the remote unreachable, the pair's token refused). If the
+  fetch succeeds and the hold stays, the checkout's object store is damaged:
+  stop the service and run `git fsck` in
+  `<data_dir>/repos/<pair id>/git-repo`.
 - **"git_submodule"**: a Git commit adds a submodule or moves its pointer. The
   message names the path, the Git commit, and the commit the submodule points
   at. Submodules do not cross to SVN and nothing was written. Skip the named
