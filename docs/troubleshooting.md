@@ -118,9 +118,13 @@ rather than editing the database.
   `su` kill their child two seconds after SIGTERM. Drop privileges with
   something that replaces itself with the daemon instead, such as
   `exec setpriv --reuid=reposync --regid=reposync --init-groups reposync-daemon ...`.
-- Give the container a fixed host name (`hostname: reposync` in Compose). A
-  recreated container otherwise gets a new random host name, and a record left
-  by the previous one then names "another host".
+- A recreated container gets a new random host name, and a record left by the
+  previous one then names "another host". A fixed host name (`hostname:` in
+  Compose) avoids that, but only use one that is unique among every machine and
+  container that can mount the data directory. Never give two of them the same
+  name: RepoSync tells writers apart by host name and process number, and two
+  containers with one name and the same process number are not kept apart on
+  storage where the lock file does not reach both.
 
 ### SVN authentication failure
 
