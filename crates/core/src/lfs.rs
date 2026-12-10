@@ -1119,6 +1119,64 @@ pub fn checkout_filter_attributes(
     Ok(filters)
 }
 
+/// Whether everything `git status --porcelain -z` reports in the checkout at
+/// `repo_root` is a file Git stores whole under a Git LFS rule.
+///
+/// When a `.gitattributes` rule gives an existing file to Git LFS and the file
+/// was not converted in the same commit, Git reports that file as modified in
+/// every checkout that has the LFS filters, although nobody changed it. Such
+/// an entry is not a local change: the working file holds exactly the bytes
+/// of the committed blob, the blob is not a pointer, and the path's `filter`
+/// attribute is `lfs`. Any other entry makes this `false`.
+pub fn status_is_only_unconverted_lfs(repo_root: &Path, status_z: &[u8]) -> bool {
+    let mut paths = Vec::new();
+    for entry in status_z.split(|byte| *byte == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let Some(path) = entry.strip_prefix(b" M ") else {
+            return false;
+        };
+        let Ok(path) = std::str::from_utf8(path) else {
+            return false;
+        };
+        paths.push(path.to_string());
+    }
+    if paths.is_empty() {
+        return false;
+    }
+    let Ok(filters) = checkout_filter_attributes(repo_root, &paths) else {
+        return false;
+    };
+    let Ok(repo) = git2::Repository::open(repo_root) else {
+        return false;
+    };
+    let Ok(tree) = repo.head().and_then(|head| head.peel_to_tree()) else {
+        return false;
+    };
+    paths.iter().all(|path| {
+        if filters.get(path).map(String::as_str) != Some("lfs") {
+            return false;
+        }
+        let Ok(entry) = tree.get_path(Path::new(path)) else {
+            return false;
+        };
+        if !matches!(entry.filemode(), 0o100644 | 0o100755) {
+            return false;
+        }
+        let Ok(blob) = repo.find_blob(entry.id()) else {
+            return false;
+        };
+        if blob.content().starts_with(LFS_POINTER_PREFIX.as_bytes()) {
+            return false;
+        }
+        let file = repo_root.join(path);
+        std::fs::symlink_metadata(&file)
+            .is_ok_and(|meta| meta.is_file() && meta.len() == blob.content().len() as u64)
+            && std::fs::read(&file).is_ok_and(|bytes| bytes == blob.content())
+    })
+}
+
 /// Store a large file as an LFS object and return the pointer content.
 ///
 /// Uses `git lfs clean` to convert file content into an LFS pointer and

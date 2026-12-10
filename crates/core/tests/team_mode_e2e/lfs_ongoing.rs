@@ -411,6 +411,9 @@ async fn git_adds_then_modifies_an_lfs_file() {
 async fn a_pointer_pushed_without_its_object_holds_until_the_object_is_uploaded() {
     let pair = pair("lfs-missing-object").await;
     let remote = serve(&pair);
+    // The checkout already has the LFS filters, as on a pair that has carried
+    // an LFS file before: advancing it runs the smudge filter.
+    git_cli(&pair.bridge, &["lfs", "install", "--local"]);
     let bytes = binary(42, 12_345);
     developer_write(&pair, ".gitattributes", TRACK_BIN.as_bytes());
     developer_write(&pair, "orphan.bin", &bytes);
@@ -730,7 +733,11 @@ async fn other_filters_and_partial_pointers_stay_held() {
     developer_write(&pair, ".gitattributes", b"*.enc filter=crypt\n");
     developer_write(&pair, "secret.enc", &pointer_for(&bytes));
     developer_commit_all(&pair, "pointer text under another filter");
-    developer_push(&pair);
+    // Git LFS's own pre-push hook would refuse to push pointer text with no object.
+    git_cli(
+        &pair.developer,
+        &["push", "--quiet", "--no-verify", "origin", "main"],
+    );
     let before = observe(&pair);
     assert_held(&pair, "unsupported_git_semantics", &before, "another filter").await;
 
@@ -746,7 +753,9 @@ async fn pair_with_partial_pointer() -> QualifiedPair {
     developer_write(&pair, ".gitattributes", TRACK_BIN.as_bytes());
     git_cli(&pair.developer, &["add", ".gitattributes"]);
     git_cli(&pair.developer, &["commit", "--quiet", "-m", "track *.bin"]);
-    // Written past the clean filter: the developer's clone has none installed.
+    git_cli(&pair.developer, &["push", "--quiet", "origin", "main"]);
+    cycle(&pair, 0, 1, "the rule").await;
+    // The clean filter leaves text that is not a complete pointer as it is.
     let mut partial = pointer_for(&binary(82, 4_000));
     partial.truncate(partial.len() - 12);
     developer_write(&pair, "cut.bin", &partial);
@@ -779,8 +788,18 @@ async fn a_large_file_that_git_would_commit_whole_is_held() {
     let remote = serve(&pair);
     pair.engine.set_lfs_threshold_bytes(4096);
     // The checkout has an LFS clean filter that does not make pointers.
+    let passthrough = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/passthrough_filter_process.py");
     git_cli(&pair.bridge, &["config", "filter.lfs.clean", "cat"]);
     git_cli(&pair.bridge, &["config", "filter.lfs.smudge", "cat"]);
+    git_cli(
+        &pair.bridge,
+        &[
+            "config",
+            "filter.lfs.process",
+            &format!("python3 {}", passthrough.display()),
+        ],
+    );
     let large = binary(91, 20_000);
     put(&pair, "whole.dat", &large);
     commit(&pair, "a large file");
@@ -794,4 +813,37 @@ async fn a_large_file_that_git_would_commit_whole_is_held() {
     git_cli(&pair.bridge, &["lfs", "install", "--local", "--force"]);
     cycle(&pair, 1, 0, "real filters").await;
     assert_pointer_with_object(&pair, &remote, "whole.dat", "real filters");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_svn_revision_converts_a_file_git_stored_whole_under_an_lfs_rule() {
+    let pair = pair("lfs-unconverted").await;
+    let remote = serve(&pair);
+    let bytes = binary(92, 10_000);
+    developer_write(&pair, "sprite.bin", &bytes);
+    developer_commit_all(&pair, "an ordinary binary");
+    developer_push(&pair);
+    cycle(&pair, 0, 1, "ordinary binary").await;
+    // The rule arrives and the file is not converted: Git now reports it as
+    // modified in every checkout that has the LFS filters.
+    git_cli(&pair.bridge, &["lfs", "install", "--local"]);
+    developer_write(&pair, ".gitattributes", TRACK_BIN.as_bytes());
+    git_cli(&pair.developer, &["add", ".gitattributes"]);
+    git_cli(&pair.developer, &["commit", "--quiet", "-m", "track *.bin"]);
+    developer_push(&pair);
+    cycle(&pair, 0, 1, "the rule").await;
+    assert_eq!(remote_blob(&pair, "sprite.bin"), bytes);
+    // That report is not local work: the pair goes on, and a repeat is idle.
+    assert_quiet(&pair, "unconverted file").await;
+
+    // The next SVN revision is committed with `git add`, which converts the
+    // file as it would for any committer. Its object reaches the remote too.
+    svn(&pair, &["update", "--quiet"]);
+    put(&pair, "readme.txt", b"unrelated\n");
+    commit(&pair, "an unrelated SVN change");
+    cycle(&pair, 1, 0, "unrelated SVN change").await;
+    assert_eq!(remote_blob(&pair, "sprite.bin"), pointer_for(&bytes));
+    assert_pointer_with_object(&pair, &remote, "sprite.bin", "converted");
+    assert_sides_equal_through_remote_lfs(&pair, &remote, "converted");
+    assert_quiet(&pair, "converted").await;
 }

@@ -3898,7 +3898,7 @@ impl SyncEngine {
                         // as the pointer for SVN's bytes, never as the bytes under
                         // an LFS attribute, and its object is on the remote before
                         // the branch names the commit.
-                        if !lfs_paths.is_empty() {
+                        {
                             let undo = |refusal: fn(String) -> SvnContentCommitError,
                                         reason: String| {
                                 created.remove_created();
@@ -5066,20 +5066,7 @@ impl SyncEngine {
                                 &reason,
                                 Some(&change.sha),
                             ),
-                            Ok(crate::lfs::LfsHydrateError::TooLarge { size, max }) => self
-                                .record_history_block(
-                                    "lfs_object_too_large",
-                                    &format!("{object}. That is {size} bytes, above the {max} bytes RepoSync carries for one Git LFS object. Nothing was downloaded or written to SVN, and no mapping was recorded. Skipping this commit lets the pair continue"),
-                                    Some(&change.sha), None, None, None,
-                                ),
-                            Ok(
-                                crate::lfs::LfsHydrateError::Missing(reason)
-                                | crate::lfs::LfsHydrateError::Mismatch(reason),
-                            ) => self.record_history_block(
-                                "lfs_object_missing",
-                                &format!("{object}, and that object could not be read from the Git remote or is not the object the pointer names: {reason}. Nothing was written to SVN and no mapping was recorded. Upload the object (`git lfs push --all origin` from a clone that has it); the pair retries on its next cycle"),
-                                Some(&change.sha), None, None, None,
-                            ),
+                            Ok(refusal) => self.lfs_object_hold(&object, refusal, &change.sha),
                         })?;
                         info!(
                             sha = %change.sha,
@@ -6703,6 +6690,124 @@ impl SyncEngine {
         ))
     }
 
+    /// Bring into the checkout's local LFS store the object of every Git LFS
+    /// pointer that differs between `from` and `to`, each proven against its
+    /// pointer. Nothing but that store is written.
+    fn fetch_incoming_lfs_objects(
+        &self,
+        git: &GitClient,
+        from: &str,
+        to: &str,
+    ) -> Result<(), SyncError> {
+        let repo = git.repo();
+        let tree_of = |sha: &str| {
+            git2::Oid::from_str(sha)
+                .and_then(|oid| repo.find_commit(oid))
+                .and_then(|commit| commit.tree())
+                .map_err(crate::errors::GitError::from)
+        };
+        let (old_tree, new_tree) = (tree_of(from)?, tree_of(to)?);
+        let diff = repo
+            .diff_tree_to_tree(Some(&old_tree), Some(&new_tree), None)
+            .map_err(crate::errors::GitError::from)?;
+        let mut pointers: Vec<(String, Vec<u8>, crate::lfs::LfsPointer)> = Vec::new();
+        for delta in diff.deltas() {
+            let file = delta.new_file();
+            if !matches!(
+                file.mode(),
+                git2::FileMode::Blob | git2::FileMode::BlobExecutable
+            ) || file.id().is_zero()
+            {
+                continue;
+            }
+            let Some(path) = file.path().and_then(Path::to_str) else {
+                continue;
+            };
+            let Ok(blob) = repo.find_blob(file.id()) else {
+                continue;
+            };
+            if let Some(pointer) = crate::lfs::canonical_lfs_pointer(blob.content()) {
+                pointers.push((path.to_string(), blob.content().to_vec(), pointer));
+            }
+        }
+        if pointers.is_empty() {
+            return Ok(());
+        }
+        // Only a pointer the target commit gives to Git LFS is smudged.
+        let source = format!("--source={to}");
+        let mut args = vec!["check-attr", "-z", source.as_str(), "filter", "--"];
+        args.extend(pointers.iter().map(|(path, _, _)| path.as_str()));
+        let attributes =
+            sync_git_command_output(git.repo_path(), &args, Duration::from_secs(30), None)
+                .filter(|output| output.status.success())
+                .ok_or_else(|| {
+                    SyncError::GitError(crate::errors::GitError::Git2Error(
+                        git2::Error::from_str(
+                            "the attributes of incoming Git LFS pointers could not be read",
+                        ),
+                    ))
+                })?;
+        let lfs_paths: HashSet<&[u8]> = attributes
+            .stdout
+            .split(|byte| *byte == 0)
+            .collect::<Vec<_>>()
+            .chunks_exact(3)
+            .filter(|record| record[1] == b"filter" && record[2] == b"lfs")
+            .map(|record| record[0])
+            .collect();
+        for (path, content, pointer) in &pointers {
+            if !lfs_paths.contains(path.as_bytes())
+                || pointer.size > crate::lfs::TEAM_LFS_OBJECT_MAX_BYTES
+            {
+                // Not smudged, or held with its own commit when it is replayed.
+                continue;
+            }
+            let object = format!(
+                "The incoming Git commits hold '{path}' as a Git LFS pointer for object {} ({} bytes)",
+                pointer.oid, pointer.size
+            );
+            self.ensure_bridge_lfs(git.repo_path()).map_err(|reason| {
+                self.lfs_unavailable_hold(&object, "SVN", &reason, Some(to))
+            })?;
+            crate::lfs::hydrate_verified_lfs_pointer(
+                git.repo_path(),
+                content,
+                git.stored_http_auth_token().as_deref(),
+                crate::lfs::TEAM_LFS_OBJECT_MAX_BYTES,
+            )
+            .map_err(|refusal| self.lfs_object_hold(&object, refusal, to))?;
+        }
+        Ok(())
+    }
+
+    /// The hold for a Git LFS object that cannot be given to SVN.
+    fn lfs_object_hold(
+        &self,
+        object: &str,
+        refusal: crate::lfs::LfsHydrateError,
+        sha: &str,
+    ) -> SyncError {
+        match refusal {
+            crate::lfs::LfsHydrateError::TooLarge { size, max } => self.record_history_block(
+                "lfs_object_too_large",
+                &format!("{object}. That is {size} bytes, above the {max} bytes RepoSync carries for one Git LFS object. Nothing was downloaded or written to SVN, and no mapping was recorded. Skipping this commit lets the pair continue"),
+                Some(sha),
+                None,
+                None,
+                None,
+            ),
+            crate::lfs::LfsHydrateError::Missing(reason)
+            | crate::lfs::LfsHydrateError::Mismatch(reason) => self.record_history_block(
+                "lfs_object_missing",
+                &format!("{object}, and that object could not be read from the Git remote or is not the object the pointer names: {}. Nothing was written to SVN and no mapping was recorded. Upload the object (`git lfs push --all origin` from a clone that has it); the pair retries on its next cycle", crate::errors::redact_vcs_error_detail(&reason)),
+                Some(sha),
+                None,
+                None,
+                None,
+            ),
+        }
+    }
+
     fn checkout_admitted_git_batch(
         &self,
         admission: &TeamHistoryAdmission,
@@ -6754,6 +6859,7 @@ impl SyncEngine {
             "--no-optional-locks",
             "status",
             "--porcelain",
+            "-z",
             "--untracked-files=all",
         ])
         .ok_or_else(|| {
@@ -6762,7 +6868,9 @@ impl SyncEngine {
                 "bridge index/worktree could not be inspected",
             )
         })?;
-        if !status.is_empty() {
+        if !status.is_empty()
+            && !crate::lfs::status_is_only_unconverted_lfs(git.repo_path(), &status)
+        {
             return Err(reject(
                 "local_dirty",
                 "bridge index or worktree has unpublished changes",
@@ -6795,6 +6903,13 @@ impl SyncEngine {
                 "incoming tracked paths overlap ignored bridge data",
             ));
         }
+
+        // The reset below runs the Git LFS smudge filter for every pointer the
+        // batch leaves at its tip, and a download that fails there stops the
+        // reset half way. Each of those objects is therefore fetched and proven
+        // first: one that is missing holds the pair here, with the checkout and
+        // SVN as they were.
+        self.fetch_incoming_lfs_objects(&git, &local, reset_target)?;
 
         // Use the preflighted object and exact symbolic branch; never refetch
         // or reset to a moving ref at the mutation boundary.
