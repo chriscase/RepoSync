@@ -683,7 +683,13 @@ fi
         updated_at: row.updated_at ?? null,
       };
     };
-    let preview, plan: any;
+    // Publishing takes the parent's busy slot. When the scheduler holds it for
+    // one of the parent's cycles, the publish is refused with this exact
+    // message and nothing is written; the person previews again and publishes
+    // that review. Each such round is recorded, and three rounds are the limit.
+    const PARENT_BUSY = "parent repository is busy";
+    let preview, plan: any, published, result: any;
+    for (let round = 1; ; round++) {
     for (let attempt = 1; ; attempt++) {
       const parentBeforeTry = await parentCursors();
       const previewResponse = reply("preview");
@@ -706,7 +712,17 @@ fi
     }
     const publishResponse = reply("publish");
     await dialog.getByRole("button", {name: "Publish reviewed result", exact: true}).click();
-    const published = await publishResponse; let result = await published.json();
+    published = await publishResponse; result = await published.json();
+    if (published.status() === 400 && result?.error === PARENT_BUSY && round < 3) {
+      this.observation(`${parent.name}-page-pair-publish-busy-${round}`, {status: published.status(), result, review_pin: plan.review_pin});
+      if ((await this.repos()).some(row => row.parent_id === parent.id && row.git_branch === branch)) {
+        throw new Error("a publish refused as busy still registered the pair");
+      }
+      await new Promise(resolve => setTimeout(resolve, 3000));
+      continue;
+    }
+    break;
+    }
     if (published.status() !== 200 || result.review_pin !== plan.review_pin || !result.operation_id) {
       this.observation(`${parent.name}-page-pair-publish-refused`, {status: published.status(), result});
       throw new Error(`the page's publish did not keep the reviewed operation (${published.status()}): ${JSON.stringify(result).slice(0, 300)}`);
