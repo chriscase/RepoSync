@@ -17090,3 +17090,6 @@ mod svn_content_parity;
 
 #[path = "team_mode_e2e/svn_operations_parity.rs"]
 mod svn_operations_parity;
+
+#[path = "team_mode_e2e/lfs_ongoing.rs"]
+mod lfs_ongoing;

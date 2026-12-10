@@ -876,6 +876,249 @@ pub fn require_committed_lfs_pointers(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Team mode: readiness, verified hydration, upload
+// ---------------------------------------------------------------------------
+
+/// The largest LFS object a Team pair carries from Git to SVN.
+///
+/// The object is held in memory while its revision is prepared, as every
+/// other file of the commit is. A pointer that declares more is held with
+/// `lfs_object_too_large` before anything is downloaded.
+pub const TEAM_LFS_OBJECT_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// What the operator is told when the `git lfs` command cannot be run.
+pub const LFS_UNAVAILABLE_ADVICE: &str = "Install git-lfs on the RepoSync host (Debian or Ubuntu: `apt-get install git-lfs`; other systems: https://git-lfs.com) so that `git lfs version` works for the user RepoSync runs as. The pair retries on its next cycle";
+
+/// Make sure Git LFS can be used in the checkout at `repo_root`.
+///
+/// `git lfs version` must run, and the checkout must have its own LFS
+/// clean and smudge filters; `git lfs install --local` adds them when they
+/// are missing. `Err` carries the reason in words. Nothing else is changed.
+///
+/// `search_path`, when given, replaces `PATH` for the `git lfs version`
+/// probe alone.
+pub fn ensure_bridge_lfs(
+    repo_root: &Path,
+    search_path: Option<&std::ffi::OsStr>,
+) -> Result<(), String> {
+    let mut probe = Command::new("git");
+    probe.args(["lfs", "version"]).current_dir(repo_root);
+    if let Some(path) = search_path {
+        probe.env("PATH", path);
+    }
+    match probe.output() {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => {
+            return Err(format!(
+                "`git lfs version` failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Err(error) => return Err(format!("`git lfs version` could not be run: {error}")),
+    }
+    if repo_lfs_ready(repo_root).is_ok() {
+        return Ok(());
+    }
+    install_lfs_hooks(repo_root)?;
+    repo_lfs_ready(repo_root).map(|_| ())
+}
+
+/// The pointer `content` is, when it is exactly the text Git LFS writes for an
+/// object: the version line, a lower-case SHA-256 `oid` and a `size`, and
+/// nothing else. A pointer that is cut short, carries other lines or names an
+/// `oid` of another form is not one.
+pub fn canonical_lfs_pointer(content: &[u8]) -> Option<LfsPointer> {
+    if content.len() > 512 {
+        return None;
+    }
+    let pointer = parse_lfs_pointer(content)?;
+    if pointer.oid.len() != 64
+        || !pointer
+            .oid
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let canonical = format!(
+        "{LFS_POINTER_PREFIX}oid sha256:{}\nsize {}\n",
+        pointer.oid, pointer.size
+    );
+    (content == canonical.as_bytes()).then_some(pointer)
+}
+
+/// Why the object of an LFS pointer could not be given to SVN.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LfsHydrateError {
+    /// The object could not be obtained from the local store or the remote.
+    Missing(String),
+    /// Bytes were obtained and are not the ones the pointer names.
+    Mismatch(String),
+    /// The pointer declares more than [`TEAM_LFS_OBJECT_MAX_BYTES`].
+    TooLarge { size: u64, max: u64 },
+}
+
+fn object_matches_pointer(bytes: &[u8], pointer: &LfsPointer) -> Result<(), String> {
+    use sha2::Digest;
+    if bytes.len() as u64 != pointer.size {
+        return Err(format!(
+            "the object is {} bytes and the pointer says {}",
+            bytes.len(),
+            pointer.size
+        ));
+    }
+    let oid = hex::encode(sha2::Sha256::digest(bytes));
+    if oid != pointer.oid {
+        return Err(format!(
+            "the object's SHA-256 is {oid} and the pointer says {}",
+            pointer.oid
+        ));
+    }
+    Ok(())
+}
+
+/// The bytes an LFS pointer stands for, proven against the pointer.
+///
+/// The object is read from the checkout's local store or downloaded from the
+/// remote with `git lfs smudge`. Either way its length and SHA-256 must be
+/// the pointer's `size` and `oid` before it is returned: a local copy is not
+/// trusted unread, and one that does not match is removed and fetched again.
+/// The remote and the Git history are only read.
+pub fn hydrate_verified_lfs_pointer(
+    repo_root: &Path,
+    pointer_content: &[u8],
+    http_auth_token: Option<&str>,
+    max_bytes: u64,
+) -> Result<Vec<u8>, LfsHydrateError> {
+    let pointer = canonical_lfs_pointer(pointer_content).ok_or_else(|| {
+        LfsHydrateError::Mismatch("the blob is not a complete Git LFS pointer".to_string())
+    })?;
+    if pointer.size > max_bytes {
+        return Err(LfsHydrateError::TooLarge {
+            size: pointer.size,
+            max: max_bytes,
+        });
+    }
+    if local_lfs_object_available(repo_root, &pointer.oid) {
+        let path = local_lfs_object_path(repo_root, &pointer.oid);
+        let usable = std::fs::metadata(&path).is_ok_and(|meta| meta.len() == pointer.size);
+        if usable {
+            if let Ok(bytes) = std::fs::read(&path) {
+                if object_matches_pointer(&bytes, &pointer).is_ok() {
+                    return Ok(bytes);
+                }
+            }
+        }
+        // A damaged cache entry would be served again by the smudge below.
+        info!(oid = %pointer.oid, "removing a local LFS object that does not match its name");
+        std::fs::remove_file(&path).map_err(|error| {
+            LfsHydrateError::Mismatch(format!(
+                "the local copy of the object is damaged and could not be removed: {error}"
+            ))
+        })?;
+    }
+    let smudged = smudge_lfs_pointer(repo_root, pointer_content, http_auth_token)
+        .map_err(LfsHydrateError::Missing)?;
+    if smudged == pointer_content {
+        return Err(LfsHydrateError::Missing(
+            "git lfs smudge returned the pointer itself: the object was not downloaded".to_string(),
+        ));
+    }
+    object_matches_pointer(&smudged, &pointer).map_err(LfsHydrateError::Mismatch)?;
+    Ok(smudged)
+}
+
+/// Upload the named LFS objects from the checkout's local store to `remote`.
+///
+/// Runs `git lfs push --object-id`, which asks the server which of the
+/// objects it lacks and uploads those. Repeating it uploads nothing. The
+/// command carries the pair's token, limited to the remote's origin, with the
+/// LFS endpoint pinned as for every other command.
+pub fn push_lfs_objects(
+    repo_root: &Path,
+    remote: &str,
+    oids: &[String],
+    http_auth_token: Option<&str>,
+) -> Result<(), String> {
+    if oids.is_empty() {
+        return Ok(());
+    }
+    let mut args = vec!["lfs", "push", "--object-id", remote];
+    args.extend(oids.iter().map(String::as_str));
+    let mut command = crate::git::subprocess_auth::build_git_cli_command(
+        repo_root,
+        &args,
+        crate::git::subprocess_auth::GitHttpAuth::for_workdir_push_remote(
+            repo_root,
+            remote,
+            http_auth_token,
+        )
+        .as_ref(),
+    );
+    let output = command
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| format!("git lfs push could not be run: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git lfs push failed (exit {}): {}",
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+/// The value of the `filter` attribute for each path, read from the checkout
+/// at `repo_root` (its working-tree attribute files). A path with no such
+/// attribute is left out.
+pub fn checkout_filter_attributes(
+    repo_root: &Path,
+    paths: &[String],
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut filters = std::collections::BTreeMap::new();
+    if paths.is_empty() {
+        return Ok(filters);
+    }
+    let mut input = Vec::new();
+    for path in paths {
+        input.extend_from_slice(path.as_bytes());
+        input.push(0);
+    }
+    let mut stdin = tempfile::tempfile().map_err(|error| error.to_string())?;
+    stdin
+        .write_all(&input)
+        .and_then(|()| std::io::Seek::rewind(&mut stdin))
+        .map_err(|error| error.to_string())?;
+    let output = Command::new("git")
+        .args(["check-attr", "-z", "--stdin", "filter"])
+        .current_dir(repo_root)
+        .stdin(std::process::Stdio::from(stdin))
+        .output()
+        .map_err(|error| format!("git check-attr could not be run: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git check-attr failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let fields: Vec<&[u8]> = output.stdout.split(|byte| *byte == 0).collect();
+    if fields.len() % 3 != 1 || fields.len() / 3 != paths.len() {
+        return Err("git check-attr gave an incomplete answer".to_string());
+    }
+    for (record, path) in fields.chunks_exact(3).zip(paths) {
+        if record[0] != path.as_bytes() || record[1] != b"filter" {
+            return Err("git check-attr answered for another path".to_string());
+        }
+        let value = String::from_utf8_lossy(record[2]).into_owned();
+        if value != "unspecified" {
+            filters.insert(path.clone(), value);
+        }
+    }
+    Ok(filters)
+}
+
 /// Store a large file as an LFS object and return the pointer content.
 ///
 /// Uses `git lfs clean` to convert file content into an LFS pointer and
