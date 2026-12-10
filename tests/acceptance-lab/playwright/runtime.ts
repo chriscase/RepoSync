@@ -981,6 +981,27 @@ git -C ${dir} rev-list --reverse ${ancestor}..FETCH_HEAD
     return commits;
   }
 
+  /// The bytes of `path` in `commit`, which must still be in the history of the
+  /// published branch tip and must not be the tip itself.
+  async gitBytesInHistory(pair: Pair, commit: string, path: string): Promise<string> {
+    if (!/^[0-9a-f]{40}$/.test(commit)) throw new Error("invalid history commit");
+    const rel = safeRelativePath(path);
+    const branch = safe(pair.gitBranch || "main", "ref");
+    const dir = `/work/read-${safe(pair.id, "repo id")}`;
+    return this.observer(`
+set -eu
+auth=$(printf '%s:%s' "$GIT_USER" "$GIT_TOKEN" | base64 | tr -d '\\n')
+if [ ! -d ${dir}/.git ]; then
+  git -c http.extraHeader="Authorization: Basic $auth" -c http.sslCAInfo=/certs/ca.crt \\
+    clone --branch ${branch} https://gitea:3000/${pair.gitRepo}.git ${dir}
+fi
+git -C ${dir} -c http.extraHeader="Authorization: Basic $auth" -c http.sslCAInfo=/certs/ca.crt fetch origin ${branch}
+[ "$(git -C ${dir} rev-parse FETCH_HEAD)" != ${commit} ] || { echo 'the commit is the branch tip, not an earlier commit' >&2; exit 1; }
+git -C ${dir} merge-base --is-ancestor ${commit} FETCH_HEAD || { echo 'the commit is no longer in the history of the published branch' >&2; exit 1; }
+git -C ${dir} show ${commit}:${rel}
+`);
+  }
+
   async waitOutboundGitHistory(pair: Pair, before: Snap, commits: string[], path: string, bytes: string): Promise<Snap> {
     // Finish every intended Git-to-SVN receipt, the selected tip, its bytes,
     // and both outbound Git checkpoints before any repeat-idleness baseline.

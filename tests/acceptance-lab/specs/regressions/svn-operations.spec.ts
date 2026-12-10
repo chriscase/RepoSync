@@ -132,7 +132,6 @@ function world(fault: string) {
       state = {...state, svn: next()};
       if (fault !== "no-receipt") audit.push({svn_rev: revision, action: "svn_to_git_no_target", details: "no change", pending: true});
       if (fault === "two-receipts") audit.push({svn_rev: revision, action: "svn_to_git_no_target", details: "no change", pending: true});
-      if (fault === "tag-in-git") git["tags/v1/release.txt"] = "release\n";
       return `Committing transaction...\nCommitted revision ${revision}.\n`;
     },
     observation: () => {},
@@ -153,17 +152,6 @@ for (const fault of ["none", "no-receipt", "two-receipts", "checkpoint-moved", "
     await fake.observer();
     const run = requireOutsideRevisionPassed(fake, pair, "2");
     if (fault === "none") await run; else await expect(run).rejects.toThrow();
-  });
-}
-
-for (const fault of ["none", "no-receipt", "two-receipts", "checkpoint-moved", "tag-in-git", "svn-change-lost", "git-change-differs"]) {
-  test(`actual tag-copy handler passes only on the audit row and equal sides: ${fault}`, async () => {
-    let passed = "";
-    const fake = world(fault);
-    fake.pass = (reason: string) => { passed = reason; };
-    const run = runCase(fake, {id: "SVN-TAG-COPY", title: "fixture", suite: "full", contract: "SUPPORTED"});
-    if (fault === "none") { await run; expect(passed).toContain("svn_to_git_no_target"); }
-    else { await expect(run).rejects.toThrow(); expect(passed).toBe(""); }
   });
 }
 

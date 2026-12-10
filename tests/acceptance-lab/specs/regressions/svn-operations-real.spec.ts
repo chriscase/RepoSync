@@ -17,7 +17,8 @@ import {runCase} from "../../playwright/handlers.ts";
 const pair: Pair = {id: "fixture", name: "fixture", svnUrl: "https://unused/svn/fixture", gitRepo: "lab/fixture"};
 
 type Fault = "none" | "drop-svn-file" | "alter-git-bytes" | "no-outside-receipt" | "move-checkpoint-outside" | "ignore-externals"
-  | "drop-git-change" | "strip-carriage-returns" | "keep-old-path";
+  | "drop-git-change" | "strip-carriage-returns" | "keep-old-path" | "rewrite-git-history"
+  | "snapshot-of-trunk" | "wrong-pin" | "import-refused" | "tag-pair-moves";
 
 function standIn(fault: Fault) {
   const root = mkdtempSync(join(tmpdir(), "lab-ops-"));
@@ -49,7 +50,9 @@ function standIn(fault: Fault) {
     const keep = fault === "keep-old-path" ? ":" : "git rm -r -q --ignore-unmatch .";
     const out = sh(`mkdir ${dir}\ncd ${dir}\nsvn export -q --ignore-externals --ignore-keywords --native-eol LF ${trunk} tree\n${damage}\n`
       + `git clone -q ${bare} clone\ncd clone\n${keep}\ncp -a ../tree/. .\ngit add -A\n`
-      + "if git diff --cached --quiet; then echo SAME; else git commit -q -m 'from svn'; git push -q origin main; echo CHANGED; fi\n");
+      + (fault === "rewrite-git-history"
+        ? "if git diff --cached --quiet; then echo SAME; else git commit -q --amend -m 'from svn'; git push -q -f origin main; echo CHANGED; fi\n"
+        : "if git diff --cached --quiet; then echo SAME; else git commit -q -m 'from svn'; git push -q origin main; echo CHANGED; fi\n"));
     return out.includes("CHANGED");
   };
   // Git to SVN: the Git tree becomes the next SVN revision.
@@ -84,17 +87,59 @@ function standIn(fault: Fault) {
     }
   };
 
+  // A second registration: a snapshot import of another SVN path into its own bare repository.
+  const mirror = {id: "", path: "", bare: join(root, "bare-tag"), pin: "", tip: ""};
+  const snapshot = (source: string) => {
+    const dir = join(root, `snap-${turn += 1}`);
+    const damage = fault === "alter-git-bytes" ? "for f in tree/*.txt; do printf 'x' >> \"$f\"; done" : ":";
+    sh(`mkdir ${dir}\ncd ${dir}\nsvn export -q --ignore-externals --ignore-keywords --native-eol LF ${source} tree\n${damage}\n`
+      + `git clone -q ${mirror.bare} clone 2>/dev/null\ncd clone\ngit rm -r -q --ignore-unmatch . 2>/dev/null || true\ncp -a ../tree/. .\ngit add -A\ngit commit -q -m snapshot\ngit push -q origin HEAD:main\n`);
+    mirror.tip = run("git", ["rev-parse", "main"], mirror.bare).trim();
+  };
+  const api = async (method: string, path: string, body?: any) => {
+    const answer = (status: number, json: unknown) => ({status, json, text: JSON.stringify(json)});
+    if (method === "POST" && path === "/api/repos") {
+      expect(body).toMatchObject({svn_url: pair.svnUrl, git_repo: "lab/fixturetag", git_branch: "main", enabled: false});
+      mirror.id = "fixturetag"; mirror.path = body.svn_branch;
+      return answer(200, {id: mirror.id});
+    }
+    if (method === "POST" && path === `/api/repos/${mirror.id}/credentials`) return answer(200, {ok: true});
+    if (method === "POST" && path === `/api/repos/${mirror.id}/import`) {
+      if (fault === "import-refused") return answer(400, {error: "refused"});
+      expect(body.import_mode).toBe("snapshot");
+      const revision = String(body.svn_revision);
+      snapshot(fault === "snapshot-of-trunk" ? `${trunk}@${head()}` : `file://${svn}/${mirror.path}@${revision}`);
+      mirror.pin = fault === "wrong-pin" ? head() : revision;
+      return answer(200, {ok: true, operation_id: "op-tag", import_mode: "snapshot", starting_revision: Number(revision)});
+    }
+    throw new Error(`unexpected API call ${method} ${path}`);
+  };
+
   const real = <K extends keyof Lab>(name: K) => (...args: unknown[]) => (Lab.prototype[name] as (...a: unknown[]) => unknown).apply(fake, args);
   const fake: any = {
     createPair: async () => pair,
     observer: async (script: string) => sh(script.replaceAll("https://gitea:3000/lab/fixture.git", `file://${bare}`)
+      .replaceAll("https://gitea:3000/lab/fixturetag.git", `file://${mirror.bare}`)
       .replaceAll(pair.svnUrl, `file://${svn}`).replaceAll("/work/", `${work}/`)),
-    snap: async (): Promise<Snap> => ({svn: head(), git: tip(), maps: "1", records: String(records), watermark, gitWatermark: mapped, gitColumn: mapped}),
+    snap: async (p: Pair = pair): Promise<Snap> => p.id === mirror.id && mirror.id
+      ? {svn: head(), git: mirror.tip, maps: "1", records: "1", watermark: mirror.pin, gitWatermark: mirror.tip, gitColumn: mirror.tip}
+      : {svn: head(), git: tip(), maps: "1", records: String(records), watermark, gitWatermark: mapped, gitColumn: mapped},
+    api, admin: async () => "token", svnPassword: "synthetic", gitToken: "synthetic", waitImport: async () => {},
+    giteaApi: async (method: string, path: string, body: any) => {
+      expect([method, path, body.name]).toEqual(["POST", "/api/v1/orgs/lab/repos", "fixturetag"]);
+      run("git", ["init", "-q", "--bare", "--initial-branch=main", mirror.bare]);
+      return {status: 201, json: {}};
+    },
+    gitBytesInHistory: real("gitBytesInHistory"),
     commitSvn: real("commitSvn"), commitGit: real("commitGit"),
     svnBytes: real("svnBytes"), svnBytesOrMissing: real("svnBytesOrMissing"), gitBytes: real("gitBytes"), gitBytesOrMissing: real("gitBytesOrMissing"),
     gitEntryMode: real("gitEntryMode"), svnProperty: real("svnProperty"), svnRevisionLog: real("svnRevisionLog"),
     svnTree: real("svnTree"), gitTree: real("gitTree"),
-    syncSvnChange: async (p: Pair, script: string) => { await fake.commitSvn(p, script); cycle(); return fake.snap(); },
+    syncSvnChange: async (p: Pair, script: string) => {
+      await fake.commitSvn(p, script); cycle();
+      if (fault === "tag-pair-moves" && mirror.tip) snapshot(trunk);
+      return fake.snap();
+    },
     syncGitChange: async (p: Pair, script: string) => {
       await fake.commitGit(p, script); gitToSvn();
       // The daemon's own revision is not carried back.
@@ -103,6 +148,7 @@ function standIn(fault: Fault) {
     },
     triggerSvn: async () => cycle(), triggerGit: async () => 200,
     sqlRows: async (sql: string) => {
+      if (sql.includes("FROM commit_map")) return mirror.tip && sql.includes(`repo_id='${mirror.id}'`) ? [{svn_rev: Number(mirror.pin), git_sha: mirror.tip}] : [];
       const revision = Number(sql.match(/svn_rev=([0-9]+)/)?.[1]), action = sql.match(/action='([a-z_]+)'/)?.[1], success = sql.match(/success=([01])/)?.[1];
       return audit.filter(row => row.svn_rev === revision && (!action || row.action === action) && (success === undefined || row.success === Number(success)));
     },
@@ -118,10 +164,11 @@ function standIn(fault: Fault) {
 const rows: Array<{id: string; contract: string; breaks: Fault[]}> = [
   {id: "SVN-COPY", contract: "SUPPORTED", breaks: ["drop-svn-file", "alter-git-bytes", "no-outside-receipt", "move-checkpoint-outside", "drop-git-change"]},
   {id: "SVN-MOVE", contract: "SUPPORTED", breaks: ["drop-svn-file", "alter-git-bytes", "keep-old-path", "drop-git-change"]},
-  {id: "SVN-REPLACE", contract: "SUPPORTED", breaks: ["alter-git-bytes", "drop-git-change"]},
-  {id: "SVN-TAG-COPY", contract: "SUPPORTED", breaks: ["no-outside-receipt", "move-checkpoint-outside", "alter-git-bytes", "drop-git-change"]},
+  {id: "SVN-REPLACE", contract: "SUPPORTED", breaks: ["alter-git-bytes", "drop-git-change", "rewrite-git-history"]},
+  {id: "SVN-TAG-COPY", contract: "SUPPORTED", breaks: ["snapshot-of-trunk", "wrong-pin", "import-refused", "tag-pair-moves", "alter-git-bytes",
+    "no-outside-receipt", "move-checkpoint-outside", "drop-git-change"]},
   {id: "SVN-MERGE-NORMAL", contract: "SUPPORTED", breaks: ["drop-svn-file", "alter-git-bytes", "no-outside-receipt", "keep-old-path"]},
-  {id: "SVN-MERGE-REVERSE", contract: "SUPPORTED", breaks: ["alter-git-bytes", "keep-old-path", "drop-git-change"]},
+  {id: "SVN-MERGE-REVERSE", contract: "SUPPORTED", breaks: ["alter-git-bytes", "keep-old-path", "drop-git-change", "rewrite-git-history"]},
   {id: "SVN-MERGE-CHERRY", contract: "SUPPORTED", breaks: ["drop-svn-file", "alter-git-bytes", "keep-old-path"]},
   {id: "SVN-MERGEINFO-ONLY", contract: "SUPPORTED", breaks: ["no-outside-receipt", "alter-git-bytes", "drop-git-change"]},
   {id: "SVN-EXTERNALS", contract: "SAFE_REFUSAL_REQUIRED", breaks: ["ignore-externals", "alter-git-bytes", "drop-git-change"]},
@@ -144,6 +191,15 @@ for (const row of rows) {
           expect(f.fake.passed).not.toBe("");
           // The stand-in left both sides equal, as a separate reading shows.
           expect(await Lab.prototype.gitTree.call(f.fake, pair)).toEqual(await Lab.prototype.svnTree.call(f.fake, pair));
+          if (row.id === "SVN-TAG-COPY") {
+            // The tag pair's Git tree is the tag as SVN holds it, which is no longer what trunk holds.
+            const tag: Pair = {...pair, id: "fixturetag", gitRepo: "lab/fixturetag", svnBranch: "tags/1.0"};
+            const tagTree = await Lab.prototype.svnTree.call(f.fake, tag);
+            expect(Object.keys(tagTree).sort()).toEqual(["README.txt", "bin/run.sh", "release.txt"]);
+            expect(await Lab.prototype.gitTree.call(f.fake, tag)).toEqual(tagTree);
+            expect(tagTree).not.toEqual(await Lab.prototype.svnTree.call(f.fake, pair));
+            expect(f.fake.passed).toContain("tags/1.0");
+          }
         } else {
           await expect(run).rejects.toThrow();
           expect(f.fake.passed).toBe("");

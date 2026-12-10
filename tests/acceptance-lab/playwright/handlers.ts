@@ -909,6 +909,72 @@ async function webPairAndRefreshCase(lab: Lab, op: LabOp): Promise<void> {
   lab.pass(`branch ${pair.gitBranch} was paired through the repository page; its page showed refresh plan ${plan.plan_digest.slice(0, 12)} as not executed, sent only two preview requests, and nothing was written. The page offers no refresh execution`);
 }
 
+// A release tag as the SVN path of a pair of its own: a new Team pair is pointed at
+// tags/1.0 and imported as a snapshot pinned at the revision of the tag. The Git
+// tree of the new pair must equal the tag, and must not follow trunk afterwards.
+// The pair on trunk only passes the tag revision by; that is not the tag sync.
+// No refusal of a tag path is documented, so a refusal fails the row.
+async function tagMirrorCase(lab: Lab, op: LabOp): Promise<void> {
+  const pair = await own(lab, op);
+  const branch = pair.svnBranch || "trunk";
+  const tagPath = "tags/1.0";
+  await lab.syncSvnChange(pair, "mkdir bin\nprintf 'release\\n' > release.txt\nprintf '#!/bin/sh\\n' > bin/run.sh\nsvn add release.txt bin\nsvn propset svn:executable '*' bin/run.sh\n");
+  const tagged = await svnServerSide(lab, `copy --parents -m tag ${pair.svnUrl}/${branch} ${pair.svnUrl}/${tagPath}`);
+  const log = await lab.svnRevisionLog(pair, tagged);
+  if (!log.includes(`copyfrom-path="/${branch}"`) || !log.includes(`>/${tagPath}<`)) throw new Error(`r${tagged} is not the copy of /${branch} to /${tagPath}`);
+  // The pair on trunk records the tag revision and writes nothing.
+  await requireOutsideRevisionPassed(lab, pair, tagged);
+  // Trunk moves on, so the tag and trunk differ from here.
+  await lab.syncSvnChange(pair, "printf 'release, edited on trunk\\n' > release.txt\nprintf 'after the tag\\n' > later.txt\nsvn add later.txt\n");
+
+  const name = `${pair.name}tag`;
+  const provider = await lab.giteaApi("POST", "/api/v1/orgs/lab/repos", {name, private: true, auto_init: false, default_branch: "main"});
+  if (provider.status !== 201) throw new Error(`the empty Git target for the tag pair was not created (${provider.status})`);
+  await lab.admin();
+  const created = await lab.api("POST", "/api/repos", {
+    name, svn_url: pair.svnUrl, svn_branch: tagPath, svn_username: "svc-sync",
+    git_provider: "gitea", git_api_url: "https://gitea:3000/api/v1", git_repo: `lab/${name}`, git_branch: "main",
+    sync_mode: "direct", poll_interval_secs: 30,
+    // The scheduler stays off: this row is the snapshot of the tag, not ongoing sync of a tag path.
+    enabled: false,
+  });
+  const id = (created.json as {id?: string} | null)?.id;
+  if (created.status !== 200 || !id) throw new Error(`a pair on ${tagPath} was not registered (${created.status}): ${created.text.slice(0, 300)}`);
+  const credentials = await lab.api("POST", `/api/repos/${id}/credentials`, {svn_password: lab.svnPassword, git_token: lab.gitToken});
+  if (credentials.status !== 200) throw new Error(`credentials for the tag pair failed (${credentials.status})`);
+  const started = await lab.api("POST", `/api/repos/${id}/import`, {import_mode: "snapshot", svn_revision: tagged});
+  const answer = started.json as {operation_id?: unknown; import_mode?: unknown; starting_revision?: unknown} | null;
+  const operation = importOperationId(answer?.operation_id);
+  if (started.status !== 200 || !operation) throw new Error(`the snapshot import of ${tagPath} was not started (${started.status}): ${started.text.slice(0, 300)}`);
+  if (answer?.import_mode !== "snapshot" || String(answer?.starting_revision) !== tagged) {
+    throw new Error(`the import is not a snapshot pinned at the tag revision r${tagged}: ${JSON.stringify(answer).slice(0, 300)}`);
+  }
+  await lab.waitImport(id, operation);
+
+  const mirror: Pair = {id, name, svnUrl: pair.svnUrl, gitRepo: `lab/${name}`, svnBranch: tagPath};
+  await requireSidesEqual(lab, mirror, `snapshot of ${tagPath}`);
+  if (await lab.gitBytes(mirror, "release.txt") !== "release\n") throw new Error("the tag pair does not hold the tagged bytes in Git");
+  if (await lab.gitEntryMode(mirror, "bin/run.sh") !== "100755") throw new Error("the tag pair lost the executable bit in Git");
+  if (await lab.gitBytesOrMissing(mirror, "later.txt") !== null) throw new Error("the tag pair holds a file trunk added after the tag");
+  const baseline = await lab.snap(mirror);
+  if (!/^[0-9a-f]{40}$/.test(baseline.git) || baseline.watermark !== tagged || baseline.maps !== "1") {
+    throw new Error(`the tag pair's baseline is not one mapping at r${tagged}: ${JSON.stringify(baseline)}`);
+  }
+  const mapped = await lab.sqlRows(`SELECT svn_rev,git_sha FROM commit_map WHERE repo_id='${id}';`);
+  if (mapped.length !== 1 || String(mapped[0].svn_rev) !== tagged || mapped[0].git_sha !== baseline.git) {
+    throw new Error(`the tag pair's mapping is not r${tagged} to the published commit: ${JSON.stringify(mapped)}`);
+  }
+
+  // Trunk goes on syncing, and the tag pair does not move with it.
+  await requireKeepsSyncing(lab, pair, "tag");
+  const later = await lab.snap(mirror);
+  for (const field of ["git", "maps", "records", "watermark", "gitWatermark", "gitColumn"] as const) {
+    if (later[field] !== baseline[field]) throw new Error(`the tag pair moved after trunk changed: ${field} ${baseline[field]} -> ${later[field]}`);
+  }
+  await requireSidesEqual(lab, mirror, `${tagPath} after trunk moved on`);
+  lab.pass(`a new Team pair on ${tagPath}, imported as a snapshot pinned at the tag revision r${tagged}, published one Git commit whose whole tree equals the tag (bytes, executable bit) and not the later trunk; its one mapping is r${tagged}, and it did not move while trunk took one more change on each side. The pair on trunk recorded r${tagged} with one svn_to_git_no_target audit row. The tag pair's scheduler was left off: ongoing sync of a tag path is not exercised, and an SVN tag does not become a Git tag`);
+}
+
 async function latePairCase(lab: Lab, op: LabOp): Promise<void> {
   const parent = await own(lab, op);
   const baseline = await lab.snap(parent);
@@ -1360,10 +1426,12 @@ rm -f "$body" "$body.err" "$meta"
     }
     case "SVN-REPLACE": {
       const pair = await own(lab, op);
-      await lab.syncSvnChange(pair, "printf 'old\\n' > r.txt\nsvn add r.txt\n");
+      const original = await lab.syncSvnChange(pair, "printf 'old\\n' > r.txt\nsvn add r.txt\n");
       // Delete and add the same path in one revision.
       await lab.syncSvnChange(pair, "svn rm r.txt\nprintf 'new\\n' > r.txt\nsvn add r.txt\n");
       if (await lab.gitBytes(pair, "r.txt") !== "new\n") throw new Error("replaced file does not hold the new bytes in Git");
+      // The commit that held the old bytes is still in the branch's history.
+      if (await lab.gitBytesInHistory(pair, original.git, "r.txt") !== "old\n") throw new Error("the old bytes of the replaced file are not in Git history");
       // The file replaced by a directory, then the directory by a file.
       await lab.syncSvnChange(pair, "svn rm r.txt\nmkdir r.txt\nprintf 'inside\\n' > r.txt/in.txt\nsvn add r.txt\n");
       if (await lab.gitBytes(pair, "r.txt/in.txt") !== "inside\n") throw new Error("file replaced by a directory did not reach Git");
@@ -1373,21 +1441,13 @@ rm -f "$body" "$body.err" "$meta"
       if (await lab.gitEntryMode(pair, "r.txt") !== "100644") throw new Error("directory replaced by a file is not a file in Git");
       await requireSidesEqual(lab, pair, "directory replaced by a file");
       await requireKeepsSyncing(lab, pair, "replace");
-      lab.pass("a path deleted and added in one revision, as a file, as a directory and as a file again, reached Git with the new content each time; both sides then took one more change each and a repeat trigger was idle");
+      if (await lab.gitBytesInHistory(pair, original.git, "r.txt") !== "old\n") throw new Error("the old bytes of the replaced file left Git history after the later replacements");
+      lab.pass("a path deleted and added in one revision, as a file, as a directory and as a file again, reached Git with the new content each time, and the commit with the old bytes stayed in the branch's history; both sides then took one more change each and a repeat trigger was idle");
       return;
     }
-    case "SVN-TAG-COPY": {
-      // A tag is a copy to a path outside the pair's own: nothing is written to
-      // Git, the pair's checkpoints stay, and one audit row records the revision.
-      const pair = await own(lab, op);
-      await lab.syncSvnChange(pair, "printf 'release\\n' > release.txt\nsvn add release.txt\n");
-      const tagged = await svnServerSide(lab, `copy --parents -m tag ${pair.svnUrl}/${pair.svnBranch || "trunk"} ${pair.svnUrl}/tags/v1`);
-      await requireOutsideRevisionPassed(lab, pair, tagged);
-      await requireSidesEqual(lab, pair, "after the tag");
-      await requireKeepsSyncing(lab, pair, "tag");
-      lab.pass(`svn copy of the pair path to tags/v1 (r${tagged}) wrote nothing to Git or to the pair's checkpoints and has one svn_to_git_no_target audit row; both sides then took one more change each and a repeat trigger was idle. An SVN tag does not become a Git tag`);
+    case "SVN-TAG-COPY":
+      await tagMirrorCase(lab, op);
       return;
-    }
     case "SVN-MERGE-NORMAL":
     case "SVN-MERGE-REVERSE":
     case "SVN-MERGE-CHERRY":
@@ -1446,8 +1506,13 @@ rm -f "$body" "$body.err" "$meta"
         if (await lab.gitBytes(pair, "keep.txt") !== "keep\n") throw new Error("the reverse merge did not restore the deleted file in Git");
         if (await lab.gitBytesOrMissing(pair, "added.txt") !== null) throw new Error("the reverse merge did not remove the merged file from Git");
         await requireSidesEqual(lab, pair, "reverse merge");
+        // The reverse merge is a new commit: the commit of the merge stays in history.
+        const stillMerged = async () => await lab.gitBytesInHistory(pair, merged.git, "merged.txt") === "base\nfrom branch\n"
+          && await lab.gitBytesInHistory(pair, merged.git, "added.txt") === "added on branch\n";
+        if (!await stillMerged()) throw new Error("the Git commit of the merge does not hold the merged content any more");
         await requireKeepsSyncing(lab, pair, "reverse");
-        lab.pass(`svn merge -c -${merged.svn} undid the merge in Git as well: the edit, the new file and the deletion were each reversed; both sides are equal, then took one more change each, and a repeat trigger was idle`);
+        if (!await stillMerged()) throw new Error("the Git commit of the merge left the branch's history");
+        lab.pass(`svn merge -c -${merged.svn} undid the merge in Git as a new commit: the edit, the new file and the deletion were each reversed, and the commit of the merge (${merged.git.slice(0, 12)}) stayed in the branch's history; both sides are equal, then took one more change each, and a repeat trigger was idle`);
         return;
       }
       await requireKeepsSyncing(lab, pair, "merge");

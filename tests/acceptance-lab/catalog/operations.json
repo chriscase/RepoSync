@@ -1045,7 +1045,7 @@
     },
     {
       "id": "SVN-REPLACE",
-      "title": "svn delete and add of the same path in one revision (replace), as a file or a directory: Git receives the new content",
+      "title": "svn delete and add of the same path in one revision (replace), as a file or a directory: Git receives the new content and keeps the old content in history",
       "suite": "full",
       "disposition": "execute",
       "supports_workflow": true,
@@ -1140,7 +1140,7 @@
     },
     {
       "id": "SVN-TAG-COPY",
-      "title": "svn copy of the paired path to a tag path: nothing is written to Git and one no-target audit row records the revision",
+      "title": "A new Team pair pointed at an SVN tag path (tags/1.0) and imported as a snapshot pinned at the tag revision: its Git tree equals the tag and does not follow trunk",
       "suite": "full",
       "disposition": "execute",
       "supports_workflow": true,
@@ -1167,7 +1167,7 @@
     },
     {
       "id": "SVN-MERGE-REVERSE",
-      "title": "Reverse merge (svn merge -c -N) recorded as a new revision: Git receives the reversed file changes",
+      "title": "Reverse merge (svn merge -c -N) recorded as a new revision: Git receives the reversed file changes as a new commit and keeps the merge commit in history",
       "suite": "full",
       "disposition": "execute",
       "supports_workflow": true,
