@@ -49,7 +49,7 @@ pub enum EnrollmentOutcome {
     AlreadyEnrolled,
 }
 
-fn is_installed(conn: &Connection) -> Result<bool, DatabaseError> {
+pub(super) fn is_installed(conn: &Connection) -> Result<bool, DatabaseError> {
     let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     let installed = schema::installed_team::pending(conn, version)?;
     if !installed
@@ -62,7 +62,7 @@ fn is_installed(conn: &Connection) -> Result<bool, DatabaseError> {
     Ok(installed)
 }
 
-fn lower_hex(value: &str, width: usize) -> bool {
+pub(super) fn lower_hex(value: &str, width: usize) -> bool {
     value.len() == width
         && value
             .bytes()

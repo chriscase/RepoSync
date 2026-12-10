@@ -56,6 +56,30 @@ impl RegisteredTransport {
     }
 }
 
+impl RegisteredTransport {
+    /// An isolated client for this pair's registered SVN branch.
+    pub(crate) fn svn_client(&self) -> anyhow::Result<crate::svn::SvnClient> {
+        let url = crate::legacy_svn_recovery::branch_url(&self.pair)?;
+        Ok(crate::svn::SvnClient::new_isolated_refresh(
+            &url,
+            &self.svn_username,
+            self.svn_password.as_deref(),
+        )?)
+    }
+    pub(crate) fn pair(&self) -> &LegacyPairPins {
+        &self.pair
+    }
+    pub(crate) fn git_url(&self) -> &str {
+        &self.git_url
+    }
+    pub(crate) fn git_token(&self) -> Option<&str> {
+        self.git_token.as_deref()
+    }
+    pub(crate) fn context_digest(&self) -> Option<&str> {
+        self.context_digest.as_deref()
+    }
+}
+
 fn refuse(message: &str) -> DatabaseError {
     DatabaseError::Other(message.to_owned())
 }
@@ -89,35 +113,64 @@ struct Secret {
     updated: String,
 }
 
-fn root_secret(
-    conn: &Connection,
-    prefix: &str,
-    repo_id: &str,
-) -> Result<Option<Secret>, DatabaseError> {
-    // Only root registrations are eligible. As in the ordinary resolver, a
-    // present per-repository key takes precedence over the installation key.
-    let key = format!("{prefix}_{repo_id}");
-    let selected = conn
+/// Which stored credential a review may use.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SecretLookup {
+    /// The single-pair workflow: a root registration's own key, then the
+    /// installation key. An own key that is present and empty was revoked.
+    Root,
+    /// The site workflow, as the installed release resolved credentials: the
+    /// pair's own key, then each ancestor's for a branch pair, then the
+    /// installation key. An empty key is the same as no key and falls
+    /// through to the next one.
+    Inherited,
+}
+
+fn stored_secret(conn: &Connection, key: &str) -> Result<Option<Secret>, DatabaseError> {
+    Ok(conn
         .query_row(
-            "SELECT key,value,updated_at FROM kv_state WHERE key IN (?1,?2)
-         ORDER BY CASE key WHEN ?1 THEN 0 ELSE 1 END LIMIT 1",
-            [&key, prefix],
+            "SELECT key,value,updated_at FROM kv_state WHERE key=?1",
+            [key],
             |r| {
                 Ok(Secret {
                     key: r.get(0)?,
-                    value: r.get(1)?,
+                    value: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
                     updated: r.get(2)?,
                 })
             },
         )
-        .optional()?;
-    match selected {
-        Some(s) if s.value.is_empty() && s.key == key => {
-            Err(refuse("registered read credential was explicitly revoked"))
+        .optional()?)
+}
+
+fn root_secret(
+    conn: &Connection,
+    prefix: &str,
+    repo_id: &str,
+    lookup: SecretLookup,
+) -> Result<Option<Secret>, DatabaseError> {
+    let mut owner = Some(repo_id.to_owned());
+    let mut visited = std::collections::BTreeSet::new();
+    while let Some(id) = owner.filter(|id| visited.insert(id.clone())) {
+        match stored_secret(conn, &format!("{prefix}_{id}"))? {
+            Some(s) if !s.value.is_empty() => return Ok(Some(s)),
+            Some(_) if lookup == SecretLookup::Root => {
+                return Err(refuse("registered read credential was explicitly revoked"))
+            }
+            _ => {}
         }
-        Some(s) if s.value.is_empty() => Ok(None),
-        s => Ok(s),
+        if lookup == SecretLookup::Root {
+            break;
+        }
+        owner = conn
+            .query_row(
+                "SELECT parent_id FROM repositories WHERE id=?1",
+                [&id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
     }
+    Ok(stored_secret(conn, prefix)?.filter(|s| !s.value.is_empty()))
 }
 
 fn network_context(
@@ -166,16 +219,35 @@ pub(super) fn read_registered_transport(
     pair: &LegacyPairPins,
     session: Option<&ReviewSessionKey>,
 ) -> Result<RegisteredTransport, DatabaseError> {
+    read_transport(conn, pair, session, SecretLookup::Root)
+}
+
+/// The registered read credentials of one pair of a site, resolved as the
+/// installed release resolved them.
+pub(super) fn read_site_pair_transport(
+    conn: &Connection,
+    pair: &LegacyPairPins,
+    session: Option<&ReviewSessionKey>,
+) -> Result<RegisteredTransport, DatabaseError> {
+    read_transport(conn, pair, session, SecretLookup::Inherited)
+}
+
+fn read_transport(
+    conn: &Connection,
+    pair: &LegacyPairPins,
+    session: Option<&ReviewSessionKey>,
+    lookup: SecretLookup,
+) -> Result<RegisteredTransport, DatabaseError> {
     let git_url = derive_git_remote_url(&pair.git_api_url, None, &pair.git_repo);
     let network_svn = network_target(&pair.svn_url)?;
     let network_git = network_target(&git_url)?;
     let svn = if network_svn {
-        root_secret(conn, "secret_svn_password", &pair.repo_id)?
+        root_secret(conn, "secret_svn_password", &pair.repo_id, lookup)?
     } else {
         None
     };
     let git = if network_git {
-        root_secret(conn, "secret_git_token", &pair.repo_id)?
+        root_secret(conn, "secret_git_token", &pair.repo_id, lookup)?
     } else {
         None
     };
@@ -329,10 +401,12 @@ mod tests {
     fn authenticated_review_binds_the_selected_root_secret_and_its_source() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE kv_state(key TEXT PRIMARY KEY,value TEXT,updated_at TEXT);
+            CREATE TABLE repositories(id TEXT PRIMARY KEY,parent_id TEXT);
+            INSERT INTO repositories VALUES('retained',NULL),('child','retained'),('grandchild','child');
             INSERT INTO kv_state VALUES('secret_git_token','test-global','t');
             INSERT INTO kv_state VALUES('encryption_key','0000000000000000000000000000000000000000000000000000000000000000','t');").unwrap();
         let selected = || {
-            root_secret(&conn, "secret_git_token", "retained")
+            root_secret(&conn, "secret_git_token", "retained", SecretLookup::Root)
                 .unwrap()
                 .unwrap()
         };
@@ -344,6 +418,33 @@ mod tests {
         )
         .unwrap();
         assert_ne!(global, digest());
+        // In a site review a branch pair inherits the nearest ancestor's
+        // key. An empty key is no key, as in the installed release: the
+        // lookup falls through to the next ancestor, then the installation.
+        let site = |id| {
+            root_secret(&conn, "secret_git_token", id, SecretLookup::Inherited)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(site("grandchild").key, "secret_git_token_retained");
+        conn.execute_batch(
+            "INSERT INTO kv_state VALUES('secret_git_token_child','test-child','t')",
+        )
+        .unwrap();
+        assert_eq!(site("grandchild").value, "test-child");
+        assert_eq!(site("retained").key, "secret_git_token_retained");
+        conn.execute_batch(
+            "UPDATE kv_state SET value='' WHERE key='secret_git_token_child';
+             INSERT INTO kv_state VALUES('secret_git_token_grandchild','','t')",
+        )
+        .unwrap();
+        assert_eq!(site("grandchild").key, "secret_git_token_retained");
+        assert_eq!(site("child").key, "secret_git_token_retained");
+        // The single-pair workflow reads the pair's own key or the
+        // installation's, never an ancestor's.
+        let single = |id| root_secret(&conn, "secret_git_token", id, SecretLookup::Root);
+        assert_eq!(single("unkeyed").unwrap().unwrap().key, "secret_git_token");
+        assert!(single("child").is_err());
         let scoped = digest();
         conn.execute_batch(
             "UPDATE kv_state SET updated_at='u' WHERE key='secret_git_token_retained'",
@@ -358,6 +459,19 @@ mod tests {
         assert_ne!(time, digest());
         conn.execute_batch("UPDATE kv_state SET value='' WHERE key='secret_git_token_retained'")
             .unwrap();
-        assert!(root_secret(&conn, "secret_git_token", "retained").is_err());
+        assert!(single("retained").is_err());
+        // With every key of the chain empty the site review uses the
+        // installation key, and nothing when that is empty too.
+        assert_eq!(site("grandchild").key, "secret_git_token");
+        conn.execute_batch("UPDATE kv_state SET value='' WHERE key='secret_git_token'")
+            .unwrap();
+        assert!(root_secret(
+            &conn,
+            "secret_git_token",
+            "grandchild",
+            SecretLookup::Inherited
+        )
+        .unwrap()
+        .is_none());
     }
 }
