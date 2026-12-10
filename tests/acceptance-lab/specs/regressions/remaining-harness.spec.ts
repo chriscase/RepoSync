@@ -5,7 +5,7 @@ import {join} from "node:path";
 import {test, expect} from "@playwright/test";
 import {linearReceiptEvidence} from "../../playwright/oracles.ts";
 import {assertCompletedPublishRefusal, assertReplayEndpoints, Lab, loginError, type Pair, type Snap} from "../../playwright/runtime.ts";
-import {labPairKey, requireRepeatIdle, runCase} from "../../playwright/handlers.ts";
+import {labPairKey, requireMergeDagPublished, requireRepeatIdle, runCase} from "../../playwright/handlers.ts";
 
 const initial: Snap = {svn: "1", git: "a".repeat(40), maps: "1", records: "1", watermark: "1", gitWatermark: "a".repeat(40), gitColumn: "a".repeat(40)};
 const pair: Pair = {id: "fixture", name: "fixture", svnUrl: "https://unused/svn/fixture", gitRepo: "lab/fixture"};
@@ -759,4 +759,53 @@ test("profile rows are run by the profile invocation only, and the catalog marks
   expect(workflow).toMatch(/^permissions:\n  contents: read\n\n/m);
   expect(workflow).not.toMatch(/^\s*(push|pull_request|pull_request_target|schedule):/m);
   expect(workflow).not.toMatch(/\$\{\{\s*secrets\./);
+});
+
+// GIT-MERGE-DAG: the first new SVN revision is not the end of the publication.
+const mergePair: Pair = {id: "merge-fixture", name: "pgitmergedag", svnUrl: "https://unused/svn/pgitmergedag", gitRepo: "lab/pgitmergedag"};
+const [base, side, main, merge] = ["a", "b", "c", "d"].map(letter => letter.repeat(40));
+const mergeBefore: Snap = {svn: "1", git: base, maps: "1", records: "1", watermark: "1", gitWatermark: base, gitColumn: base};
+
+// The daemon's progress, one step per snapshot read: nothing, then the side
+// commit as r2, then the main commit as r3 with both checkpoints on the merge.
+function mergeLab(steps: number, duplicate = false) {
+  let reads = 0;
+  const step = () => Math.min(reads, steps);
+  const fake: any = {
+    gitCommitsSince: async () => [side, main, merge],
+    snap: async (): Promise<Snap> => {
+      reads += 1;
+      const at = step();
+      if (at < 2) return {...mergeBefore, git: merge};
+      if (at === 2) return {...mergeBefore, git: merge, svn: "2", records: "2"};
+      return {svn: "3", git: merge, maps: "1", records: "3", watermark: "1", gitWatermark: merge, gitColumn: merge};
+    },
+    appliedGitToSvn: async () => [
+      ...(step() >= 2 ? [{git_sha: side, svn_rev: "2"}] : []),
+      ...(step() >= 3 ? [{git_sha: main, svn_rev: "3"}] : []),
+      ...(duplicate && step() >= 3 ? [{git_sha: side, svn_rev: "4"}] : []),
+    ],
+    svnBytesOrMissing: async (_pair: Pair, path: string) => path === "side.txt" ? (step() >= 2 ? "side\n" : null) : (step() >= 3 ? "main\n" : null),
+    svnRevisionLog: async (_pair: Pair, revision: string) => `<path action="A">/trunk/${revision === "2" ? "side" : "main"}.txt</path>`,
+    waitUntil: (read: () => Promise<boolean>) => Lab.prototype.waitUntil.call(fake, read, 6_000),
+    observation: () => undefined,
+    reads: () => reads,
+  };
+  return fake as Lab & {reads: () => number};
+}
+
+test("merge DAG settle waits past the first SVN revision for both parents and the merge checkpoint", async () => {
+  const fake = mergeLab(3);
+  expect(await requireMergeDagPublished(fake, mergePair, mergeBefore, merge)).toEqual({side: "2", main: "3"});
+  // The first revision alone (the old wait) was reached two reads earlier.
+  expect(fake.reads()).toBeGreaterThanOrEqual(3);
+});
+
+test("merge DAG settle is not satisfied by the first SVN revision alone", async () => {
+  test.setTimeout(20_000);
+  await expect(requireMergeDagPublished(mergeLab(2), mergePair, mergeBefore, merge)).rejects.toThrow(/merge DAG not published before the repeat baseline/);
+});
+
+test("merge DAG settle rejects a merged commit written twice", async () => {
+  await expect(requireMergeDagPublished(mergeLab(3, true), mergePair, mergeBefore, merge)).rejects.toThrow(/more than one applied receipt/);
 });
