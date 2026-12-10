@@ -52,9 +52,11 @@ export async function requireMergeDagPublished(lab: Lab, pair: Pair, before: Sna
   if (commits.length !== 3 || commits[2] !== merge) throw new Error(`the pushed merge DAG has ${commits.length} commits after ${before.git}, not side, main and the merge`);
   const parents = commits.slice(0, 2);
   const read = async () => {
-    const rows = (await lab.appliedGitToSvn(pair)).filter(row => parents.includes(row.git_sha));
+    const applied = await lab.appliedGitToSvn(pair);
+    const rows = applied.filter(row => parents.includes(row.git_sha));
     const revisions = Object.fromEntries(parents.map(sha => [sha, rows.filter(row => row.git_sha === sha).map(row => row.svn_rev)]));
-    return {now: await lab.snap(pair), revisions, side: await lab.svnBytesOrMissing(pair, "side.txt"), main: await lab.svnBytesOrMissing(pair, "main.txt")};
+    const mergeRevisions = applied.filter(row => row.git_sha === merge).map(row => row.svn_rev);
+    return {now: await lab.snap(pair), revisions, mergeRevisions, side: await lab.svnBytesOrMissing(pair, "side.txt"), main: await lab.svnBytesOrMissing(pair, "main.txt")};
   };
   let last = await read();
   try {
@@ -73,13 +75,20 @@ export async function requireMergeDagPublished(lab: Lab, pair: Pair, before: Sna
   if (revisions[0] === revisions[1] || revisions.some(revision => Number(revision) <= Number(before.svn))) {
     throw new Error(`the merged commits were not written as two new SVN revisions: ${JSON.stringify(last.revisions)}`);
   }
+  // Topological order. The two parents are not ancestors of each other, so Git
+  // fixes no order between them and none is asserted. The merge descends from
+  // both: a revision written for it must come after both of theirs.
+  const early = last.mergeRevisions.filter(revision => revisions.some(parent => Number(revision) <= Number(parent)));
+  if (early.length > 0) {
+    throw new Error(`the merge commit was written to SVN as r${early.join(", r")}, not after its parents r${revisions[0]} and r${revisions[1]}`);
+  }
   // Which parent is which is read from SVN, not from the order Git lists them in.
   const holdsSide = await Promise.all(revisions.map(async revision => (await lab.svnRevisionLog(pair, revision)).includes("/side.txt<")));
   if (holdsSide[0] === holdsSide[1]) throw new Error(`side.txt was not added by exactly one of r${revisions[0]} and r${revisions[1]}`);
   const side = holdsSide[0] ? revisions[0] : revisions[1];
   const main = holdsSide[0] ? revisions[1] : revisions[0];
   if (!(await lab.svnRevisionLog(pair, main)).includes("/main.txt<")) throw new Error(`r${main} does not add main.txt`);
-  lab.observation(`${pair.name}-merge-dag`, {merge, commits, revisions: last.revisions, side, main, settled: last.now});
+  lab.observation(`${pair.name}-merge-dag`, {merge, commits, revisions: last.revisions, mergeRevisions: last.mergeRevisions, side, main, settled: last.now});
   return {side, main};
 }
 
@@ -988,7 +997,11 @@ async function openPageSocket(lab: Lab, name: string, token: string): Promise<{u
 // The shipped page holds no WebSocket: its live status is HTTP polling. So
 // /ws is exercised from the page itself: the socket authenticated before the
 // restart is closed by it, and a new one is admitted afterwards with the token
-// in the first message.
+// in the first message. Only the first message of each socket is read.
+//
+// The row's contract is NOT_IMPLEMENTED: the UI neither resubscribes a socket
+// nor shows a disconnected state. A run in which every assertion here holds is
+// therefore PARTIAL and unqualified, never PASS.
 async function webReconnectCase(lab: Lab, op: LabOp): Promise<void> {
   const pair = await own(lab, op);
   const configured = (lab as Lab & {reconnectWaitTimeout?: number}).reconnectWaitTimeout;
@@ -1054,7 +1067,10 @@ async function webReconnectCase(lab: Lab, op: LabOp): Promise<void> {
   if (second.first !== "connected") throw new Error(`/ws did not admit a new authenticated socket after the restart: ${second.first}`);
   await sameDocument();
   lab.observation(`${pair.name}-web-reconnect`, {pair, baseline, reported, before, after, sockets: [first.first, "closed by restart", second.first], navigations});
-  lab.pass(`the open dashboard showed r${baseline.revision} before the restart and, with no reload or new login, r${reported.revision} and ${reported.hash.slice(0, 12)} after it, as GET /api/status reports; that revision was synced once, after the restart. The page holds no WebSocket and recovers by HTTP polling. A /ws socket opened from the page was closed by the restart and a new one was admitted with the token in its first message; no socket message is replayed or shown as a sync`);
+  // The frozen row is "WebSocket reconnect after the daemon drops": the UI
+  // resubscribes or shows a disconnected state. The product does neither, so
+  // what was verified here is not that row and the verdict is not a pass.
+  lab.mark("PARTIAL", `verified: the open dashboard showed r${baseline.revision} before the restart and, with no reload, navigation or new login, r${reported.revision} and ${reported.hash.slice(0, 12)} after it, as GET /api/status reports, by HTTP polling; that revision was synced once, after the restart; a /ws socket opened from the page by this case was closed by the restart and a new one was admitted with the token in its first message. Not in the product: the UI has no WebSocket client, so it does not resubscribe, and it shows no disconnected state while the daemon is down; WebSocket reconnect remains NOT_IMPLEMENTED`, "UNQUALIFIED");
 }
 
 // A release tag as the SVN path of a pair of its own: a new Team pair is pointed at

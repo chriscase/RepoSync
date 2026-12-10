@@ -768,7 +768,7 @@ const mergeBefore: Snap = {svn: "1", git: base, maps: "1", records: "1", waterma
 
 // The daemon's progress, one step per snapshot read: nothing, then the side
 // commit as r2, then the main commit as r3 with both checkpoints on the merge.
-function mergeLab(steps: number, duplicate = false) {
+function mergeLab(steps: number, duplicate = false, mergeRevision = "") {
   let reads = 0;
   const step = () => Math.min(reads, steps);
   const fake: any = {
@@ -784,6 +784,7 @@ function mergeLab(steps: number, duplicate = false) {
       ...(step() >= 2 ? [{git_sha: side, svn_rev: "2"}] : []),
       ...(step() >= 3 ? [{git_sha: main, svn_rev: "3"}] : []),
       ...(duplicate && step() >= 3 ? [{git_sha: side, svn_rev: "4"}] : []),
+      ...(mergeRevision && step() >= 3 ? [{git_sha: merge, svn_rev: mergeRevision}] : []),
     ],
     svnBytesOrMissing: async (_pair: Pair, path: string) => path === "side.txt" ? (step() >= 2 ? "side\n" : null) : (step() >= 3 ? "main\n" : null),
     svnRevisionLog: async (_pair: Pair, revision: string) => `<path action="A">/trunk/${revision === "2" ? "side" : "main"}.txt</path>`,
@@ -804,6 +805,13 @@ test("merge DAG settle waits past the first SVN revision for both parents and th
 test("merge DAG settle is not satisfied by the first SVN revision alone", async () => {
   test.setTimeout(20_000);
   await expect(requireMergeDagPublished(mergeLab(2), mergePair, mergeBefore, merge)).rejects.toThrow(/merge DAG not published before the repeat baseline/);
+});
+
+test("merge DAG settle requires a revision for the merge commit to follow both parents", async () => {
+  // Written after both parents: topological order holds.
+  expect(await requireMergeDagPublished(mergeLab(3, false, "4"), mergePair, mergeBefore, merge)).toEqual({side: "2", main: "3"});
+  // Written before a parent it descends from.
+  await expect(requireMergeDagPublished(mergeLab(3, false, "1"), mergePair, mergeBefore, merge)).rejects.toThrow(/the merge commit was written to SVN as r1, not after its parents r2 and r3/);
 });
 
 test("merge DAG settle rejects a merged commit written twice", async () => {

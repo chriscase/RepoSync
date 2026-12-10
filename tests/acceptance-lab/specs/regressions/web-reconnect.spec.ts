@@ -70,7 +70,7 @@ poll(); setInterval(poll, 200);
 function reconnectLab(page: Page, fixture: Awaited<ReturnType<typeof daemon>>, fault: "none" | "reload" = "none") {
   const snap = (): Snap => ({svn: String(fixture.state.revision), git: fixture.state.hash, maps: "1", records: String(fixture.state.revision),
     watermark: String(fixture.state.revision), gitWatermark: fixture.state.hash, gitColumn: fixture.state.hash});
-  let passed = "";
+  let marked: {status: string; reason: string; qualification: string} | null = null;
   const receipts: string[] = [];
   const fake: any = {
     page, ui: fixture.url, adminUser: "admin", adminPassword: "unused", reconnectWaitTimeout: 4_000,
@@ -91,10 +91,12 @@ function reconnectLab(page: Page, fixture: Awaited<ReturnType<typeof daemon>>, f
     assertSingleReceipt: async (_pair: Pair, direction: string, source: string) => { receipts.push(`${direction}:${source}`); },
     waitUntil: (read: () => Promise<boolean>, timeout?: number) => Lab.prototype.waitUntil.call(fake, read, timeout),
     observation: () => undefined,
-    pass: (reason: string) => { passed = reason; },
-    mark: () => { throw new Error("the reconnect case must not mark over a failed assertion"); },
+    // The row is NOT_IMPLEMENTED: the UI has no WebSocket client. No run of
+    // this case may end in PASS.
+    pass: () => { throw new Error("the reconnect case must not pass: the product has no WebSocket reconnect"); },
+    mark: (status: string, reason: string, qualification = "") => { marked = {status, reason, qualification}; },
     gap: (reason: string) => { throw new Error(reason); },
-    passed: () => passed,
+    marked: () => marked,
     receipts: () => receipts,
   };
   return fake;
@@ -102,12 +104,21 @@ function reconnectLab(page: Page, fixture: Awaited<ReturnType<typeof daemon>>, f
 
 const operation = {id: "WEB-RECONNECT", title: "fixture", suite: "full"};
 
-test("WEB-RECONNECT passes when the open page shows the state recorded after the restart", async ({page}) => {
+test("WEB-RECONNECT is PARTIAL, not PASS, when the open page shows the state recorded after the restart", async ({page}) => {
   const fixture = await daemon(false);
   try {
     const fake = reconnectLab(page, fixture);
     await runCase(fake, operation);
-    expect(fake.passed()).toMatch(/r4 before the restart .* r5 and b{12} after it/);
+    const verdict = fake.marked();
+    expect(verdict?.status).toBe("PARTIAL");
+    expect(verdict?.qualification).toBe("UNQUALIFIED");
+    // What was verified, and what the product lacks.
+    expect(verdict?.reason).toMatch(/r4 before the restart .* r5 and b{12} after it/);
+    expect(verdict?.reason).toMatch(/by HTTP polling/);
+    expect(verdict?.reason).toMatch(/no WebSocket client/);
+    expect(verdict?.reason).toMatch(/no disconnected state/);
+    expect(verdict?.reason).toMatch(/NOT_IMPLEMENTED/);
+    expect(verdict?.reason).not.toMatch(/replayed/);
     expect(fake.receipts()).toEqual(["svn_to_git:5"]);
     await expect(page.locator("#revision")).toHaveText("r5");
   } finally { await fixture.close(); }
@@ -118,7 +129,7 @@ test("WEB-RECONNECT fails when the open page does not recover after the restart"
   try {
     const fake = reconnectLab(page, fixture);
     await expect(runCase(fake, operation)).rejects.toThrow(/did not show the position recorded after the restart \(r5, b{12}\) without a reload/);
-    expect(fake.passed()).toBe("");
+    expect(fake.marked()).toBeNull();
     // The stand-in daemon did move on; only the page stayed behind.
     expect(fixture.state.revision).toBe(5);
     await expect(page.locator("#revision")).toHaveText("r4");
@@ -130,6 +141,6 @@ test("WEB-RECONNECT fails when the fresh state appears only because the page was
   try {
     const fake = reconnectLab(page, fixture, "reload");
     await expect(runCase(fake, operation)).rejects.toThrow(/reloaded or navigated/);
-    expect(fake.passed()).toBe("");
+    expect(fake.marked()).toBeNull();
   } finally { await fixture.close(); }
 });

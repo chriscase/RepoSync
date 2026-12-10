@@ -1082,6 +1082,17 @@ git -C ${dir} show ${commit}:${rel}
       },
       body,
     });
+    // The daemon answers 200 with triggered=false for a push that matched no
+    // pair. Callers judge the status only, so the answer goes into the
+    // evidence, where a mis-scoped event can be seen.
+    let triggered: unknown = null;
+    let message: unknown = null;
+    try {
+      const answer = JSON.parse(await response.text()) as {triggered?: unknown; message?: unknown} | null;
+      triggered = answer?.triggered ?? null;
+      message = answer?.message ?? null;
+    } catch { /* Not JSON: recorded as triggered=null. */ }
+    this.observation(`git-webhook-${repo.replaceAll("/", "-")}`, {repo, branch, forced, status: response.status, triggered, message});
     return response.status;
   }
 
