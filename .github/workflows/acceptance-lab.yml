@@ -438,6 +438,18 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+      - name: Show scrubbed daemon log excerpt when the lab failed
+        if: always() && steps.lab.outcome == 'failure'
+        run: |
+          shopt -s nullglob globstar
+          for log in "${RUNNER_TEMP}"/acceptance-lab/*/publish/**/reposync.log; do
+            echo "== ${log}: $(wc -l < "$log") lines"
+            echo "== warnings, errors and panics (last 200)"
+            grep -nE "panic|ERROR|WARN|deadlock|locked|timed out" "$log" | cut -c1-600 | tail -n 200 || true
+            echo "== last 150 lines"
+            tail -n 150 "$log" | cut -c1-600
+          done
+
       - name: Fail when required runtime artifacts are missing
         if: always()
         run: node tests/acceptance-lab/src/ci-gate.mjs require-publish --root "${RUNNER_TEMP}/acceptance-lab"
