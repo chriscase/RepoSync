@@ -1325,7 +1325,7 @@ pub fn checkout_filter_attributes(
     if fields.len() % 3 != 1 || fields.len() / 3 != paths.len() {
         return Err("git check-attr gave an incomplete answer".to_string());
     }
-    for (record, path) in fields.chunks_exact(3).zip(paths) {
+    for (record, path) in fields.as_chunks::<3>().0.iter().zip(paths) {
         if record[0] != path.as_bytes() || record[1] != b"filter" {
             return Err("git check-attr answered for another path".to_string());
         }
