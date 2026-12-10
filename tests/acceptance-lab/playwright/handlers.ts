@@ -41,6 +41,57 @@ export async function requireRepeatIdle(lab: Lab, pair: Pair): Promise<void> {
   });
 }
 
+// A merge of two branches is published when both Git checkpoints name the
+// merge commit, each parent's file holds its bytes in SVN, and each of the two
+// commits that change a file has exactly one applied receipt, in its own SVN
+// revision. The merge commit itself changes no file, so no receipt is required
+// of it. Returns the revision of each side.
+export async function requireMergeDagPublished(lab: Lab, pair: Pair, before: Snap, merge: string): Promise<{side: string; main: string}> {
+  if (!/^[0-9a-f]{40}$/.test(merge) || merge === before.git) throw new Error("the merge commit was not pushed");
+  const commits = await lab.gitCommitsSince(pair, before.git);
+  if (commits.length !== 3 || commits[2] !== merge) throw new Error(`the pushed merge DAG has ${commits.length} commits after ${before.git}, not side, main and the merge`);
+  const parents = commits.slice(0, 2);
+  const read = async () => {
+    const applied = await lab.appliedGitToSvn(pair);
+    const rows = applied.filter(row => parents.includes(row.git_sha));
+    const revisions = Object.fromEntries(parents.map(sha => [sha, rows.filter(row => row.git_sha === sha).map(row => row.svn_rev)]));
+    const mergeRevisions = applied.filter(row => row.git_sha === merge).map(row => row.svn_rev);
+    return {now: await lab.snap(pair), revisions, mergeRevisions, side: await lab.svnBytesOrMissing(pair, "side.txt"), main: await lab.svnBytesOrMissing(pair, "main.txt")};
+  };
+  let last = await read();
+  try {
+    await lab.waitUntil(async () => {
+      last = await read();
+      // A second receipt for one commit never becomes one again.
+      if (parents.some(sha => last.revisions[sha].length > 1)) throw new Error(`a merged commit has more than one applied receipt: ${JSON.stringify(last.revisions)}`);
+      return last.now.git === merge && last.now.gitWatermark === merge && last.now.gitColumn === merge
+        && last.now.records !== before.records && last.side === "side\n" && last.main === "main\n"
+        && parents.every(sha => last.revisions[sha].length === 1);
+    });
+  } catch (error) {
+    throw new Error(`merge DAG not published before the repeat baseline: merge=${merge} before=${JSON.stringify(before)} after=${JSON.stringify(last)}; ${error}`);
+  }
+  const revisions = parents.map(sha => last.revisions[sha][0]);
+  if (revisions[0] === revisions[1] || revisions.some(revision => Number(revision) <= Number(before.svn))) {
+    throw new Error(`the merged commits were not written as two new SVN revisions: ${JSON.stringify(last.revisions)}`);
+  }
+  // Topological order. The two parents are not ancestors of each other, so Git
+  // fixes no order between them and none is asserted. The merge descends from
+  // both: a revision written for it must come after both of theirs.
+  const early = last.mergeRevisions.filter(revision => revisions.some(parent => Number(revision) <= Number(parent)));
+  if (early.length > 0) {
+    throw new Error(`the merge commit was written to SVN as r${early.join(", r")}, not after its parents r${revisions[0]} and r${revisions[1]}`);
+  }
+  // Which parent is which is read from SVN, not from the order Git lists them in.
+  const holdsSide = await Promise.all(revisions.map(async revision => (await lab.svnRevisionLog(pair, revision)).includes("/side.txt<")));
+  if (holdsSide[0] === holdsSide[1]) throw new Error(`side.txt was not added by exactly one of r${revisions[0]} and r${revisions[1]}`);
+  const side = holdsSide[0] ? revisions[0] : revisions[1];
+  const main = holdsSide[0] ? revisions[1] : revisions[0];
+  if (!(await lab.svnRevisionLog(pair, main)).includes("/main.txt<")) throw new Error(`r${main} does not add main.txt`);
+  lab.observation(`${pair.name}-merge-dag`, {merge, commits, revisions: last.revisions, mergeRevisions: last.mergeRevisions, side, main, settled: last.now});
+  return {side, main};
+}
+
 // Credentials for an svn subcommand that talks to the server from inside a
 // lab.commitSvn script or an observer script.
 const svnAuth = `--non-interactive --config-dir "$HOME/.svn" --username svc-sync --password "$SVN_PASSWORD"`;
@@ -909,6 +960,119 @@ async function webPairAndRefreshCase(lab: Lab, op: LabOp): Promise<void> {
   lab.pass(`branch ${pair.gitBranch} was paired through the repository page; its page showed refresh plan ${plan.plan_digest.slice(0, 12)} as not executed, sent only two preview requests, and nothing was written. The page offers no refresh execution`);
 }
 
+type PositionStatus = {revision: number; hash: string};
+
+// What GET /api/status reports as the pair's recorded position.
+async function recordedPosition(lab: Lab, pair: Pair): Promise<PositionStatus | null> {
+  const response = await lab.api("GET", `/api/status?repo_id=${encodeURIComponent(pair.id)}`);
+  const body = response.json as {last_svn_revision?: unknown; last_git_hash?: unknown} | null;
+  if (response.status !== 200 || typeof body?.last_svn_revision !== "number" || typeof body.last_git_hash !== "string"
+    || !/^[0-9a-f]{40}$/.test(body.last_git_hash)) return null;
+  return {revision: body.last_svn_revision, hash: body.last_git_hash};
+}
+
+// Open /ws from the page, authenticate in the first message, and return the
+// type of the first answer. The socket stays on the page under `name`.
+async function openPageSocket(lab: Lab, name: string, token: string): Promise<{url: string; first: string}> {
+  return lab.page.evaluate(({name, token}) => new Promise<{url: string; first: string}>(resolve => {
+    const socket = new WebSocket(`${location.origin.replace(/^http/, "ws")}/ws`);
+    const state = {url: socket.url, first: "", closed: false};
+    (window as unknown as Record<string, unknown>)[name] = state;
+    const settle = (first: string) => { if (!state.first) { state.first = first; resolve({url: state.url, first}); } };
+    socket.onopen = () => socket.send(JSON.stringify({type: "auth", token}));
+    socket.onmessage = event => {
+      let type = "unreadable";
+      try { type = String(JSON.parse(String(event.data)).type); } catch { /* Reported as unreadable. */ }
+      settle(type);
+    };
+    socket.onclose = () => { state.closed = true; settle("closed"); };
+    setTimeout(() => settle("no answer"), 15_000);
+  }), {name, token});
+}
+
+// The dashboard of one pair stays open while the daemon restarts. Afterwards a
+// new SVN revision is synced, and the open page must show the position that
+// GET /api/status then reports, without a reload and without a new login.
+//
+// The shipped page holds no WebSocket: its live status is HTTP polling. So
+// /ws is exercised from the page itself: the socket authenticated before the
+// restart is closed by it, and a new one is admitted afterwards with the token
+// in the first message. Only the first message of each socket is read.
+//
+// The row's contract is NOT_IMPLEMENTED: the UI neither resubscribes a socket
+// nor shows a disconnected state. A run in which every assertion here holds is
+// therefore PARTIAL and unqualified, never PASS.
+async function webReconnectCase(lab: Lab, op: LabOp): Promise<void> {
+  const pair = await own(lab, op);
+  const configured = (lab as Lab & {reconnectWaitTimeout?: number}).reconnectWaitTimeout;
+  const timeout = typeof configured === "number" && configured > 0 ? configured : 90_000;
+  const login = await lab.uiLogin(lab.adminUser, lab.adminPassword);
+  const token = (login.json as {token?: unknown} | null)?.token;
+  if (login.status !== 200 || typeof token !== "string" || !token) throw new Error("administrator browser login failed");
+  const page = lab.page;
+  await page.goto(new URL(`/?repo_id=${encodeURIComponent(pair.id)}`, lab.ui).toString());
+  const position = page.locator('[data-rs-region="position"]');
+  // The region's values are whole elements: "r7" must not be met by "r70".
+  const shows = async (status: PositionStatus) => {
+    await expect(position.getByText(`r${status.revision}`, {exact: true})).toBeVisible({timeout});
+    await expect(position.getByText(status.hash.slice(0, 12), {exact: true})).toBeVisible({timeout});
+  };
+
+  const baseline = await recordedPosition(lab, pair);
+  if (!baseline) throw new Error("the pair has no recorded position before the restart");
+  await shows(baseline);
+
+  // From here on the page is not navigated or reloaded by this case.
+  const marker = `open-${Date.now().toString(36)}`;
+  await page.evaluate(value => { (window as unknown as Record<string, unknown>).labOpenPage = value; }, marker);
+  let navigations = 0;
+  page.on("framenavigated", frame => { if (frame === page.mainFrame()) navigations += 1; });
+  const sameDocument = async () => {
+    const kept = await page.evaluate(() => (window as unknown as Record<string, unknown>).labOpenPage);
+    if (kept !== marker || navigations !== 0) throw new Error(`the page was reloaded or navigated (${navigations} navigations) instead of recovering by itself`);
+  };
+
+  const first = await openPageSocket(lab, "labSocketBefore", token);
+  if (first.first !== "connected") throw new Error(`/ws did not admit the authenticated socket before the restart: ${first.first}`);
+  if (!new URL(first.url).pathname.endsWith("/ws") || new URL(first.url).search || first.url.includes(token)) throw new Error("the socket URL carries more than the /ws path");
+
+  const before = await lab.snap(pair);
+  await lab.restartDaemon();
+  await expect.poll(() => page.evaluate(() => (window as unknown as Record<string, {closed?: boolean}>).labSocketBefore?.closed === true),
+    {timeout, message: "the socket opened before the restart was not closed by it"}).toBe(true);
+  const restarted = await lab.snap(pair);
+  for (const field of ["svn", "git", "maps", "records", "watermark", "gitWatermark", "gitColumn"] as const) {
+    if (restarted[field] !== before[field]) throw new Error(`the restart with an open socket changed ${field}: ${before[field]} -> ${restarted[field]}`);
+  }
+
+  // A change made only after the restart. The page can show it only if it
+  // reached the restarted daemon again by itself.
+  const label = slug(op.id);
+  const after = await lab.syncSvnChange(pair, `printf 'after restart\\n' > ${label}.txt\nsvn add ${label}.txt\n`);
+  let fresh: PositionStatus | null = null;
+  await lab.waitUntil(async () => {
+    fresh = await recordedPosition(lab, pair);
+    return fresh !== null && (fresh.revision !== baseline.revision || fresh.hash !== baseline.hash);
+  }, timeout);
+  const reported = fresh as unknown as PositionStatus;
+  try {
+    await shows(reported);
+  } catch (error) {
+    throw new Error(`the open page did not show the position recorded after the restart (r${reported.revision}, ${reported.hash.slice(0, 12)}) without a reload: ${String(error).slice(0, 400)}`);
+  }
+  await sameDocument();
+  await lab.assertSingleReceipt(pair, "svn_to_git", after.svn);
+
+  const second = await openPageSocket(lab, "labSocketAfter", token);
+  if (second.first !== "connected") throw new Error(`/ws did not admit a new authenticated socket after the restart: ${second.first}`);
+  await sameDocument();
+  lab.observation(`${pair.name}-web-reconnect`, {pair, baseline, reported, before, after, sockets: [first.first, "closed by restart", second.first], navigations});
+  // The frozen row is "WebSocket reconnect after the daemon drops": the UI
+  // resubscribes or shows a disconnected state. The product does neither, so
+  // what was verified here is not that row and the verdict is not a pass.
+  lab.mark("PARTIAL", `verified: the open dashboard showed r${baseline.revision} before the restart and, with no reload, navigation or new login, r${reported.revision} and ${reported.hash.slice(0, 12)} after it, as GET /api/status reports, by HTTP polling; that revision was synced once, after the restart; a /ws socket opened from the page by this case was closed by the restart and a new one was admitted with the token in its first message. Not in the product: the UI has no WebSocket client, so it does not resubscribe, and it shows no disconnected state while the daemon is down; WebSocket reconnect remains NOT_IMPLEMENTED`, "UNQUALIFIED");
+}
+
 // A release tag as the SVN path of a pair of its own: a new Team pair is pointed at
 // tags/1.0 and imported as a snapshot pinned at the revision of the tag. The Git
 // tree of the new pair must equal the tag, and must not follow trunk afterwards.
@@ -1642,8 +1806,9 @@ rm -f "$body" "$body.err" "$meta"
       const pair = await own(lab, op);
       const before = await lab.snap(pair);
       if (op.id === "GIT-FETCH-PULL" || op.id === "GIT-REVERT-NEW" || op.id === "GIT-SQUASH-NEW-DESCENDANT" || op.id === "GIT-CHERRY-PICK-NEW" || op.id === "GIT-MERGE-DAG") {
+        let tip = "";
         if (op.id === "GIT-MERGE-DAG") {
-          await lab.commitGit(pair, "git checkout -b side\nprintf 'side\\n' > side.txt\ngit add side.txt\ngit commit -m side\ngit checkout main\nprintf 'main\\n' > main.txt\ngit add main.txt\ngit commit -m main\ngit merge --no-ff side -m merge\n");
+          tip = await lab.commitGit(pair, "git checkout -b side\nprintf 'side\\n' > side.txt\ngit add side.txt\ngit commit -m side\ngit checkout main\nprintf 'main\\n' > main.txt\ngit add main.txt\ngit commit -m main\ngit merge --no-ff side -m merge\n");
         } else if (op.id === "GIT-CHERRY-PICK-NEW") {
           const baseTip = await lab.commitGit(pair, "printf 'picked\\n' > cherry.txt\ngit add cherry.txt\ngit commit -m base\n");
           const baseStatus = await lab.triggerGit(pair.gitRepo, false);
@@ -1663,7 +1828,7 @@ rm -f "$body" "$body.err" "$meta"
           lab.pass("cherry-pick descendant reached the tracked branch with its receipt; the repeat was idle");
           return;
         } else if (op.id === "GIT-SQUASH-NEW-DESCENDANT") {
-          await lab.commitGit(pair, "printf '1\\n' > squash.txt\ngit add squash.txt\ngit commit -m one\nprintf '2\\n' > squash.txt\ngit commit -am two\ngit reset --soft HEAD~2\ngit commit -m squashed\n");
+          tip = await lab.commitGit(pair, "printf '1\\n' > squash.txt\ngit add squash.txt\ngit commit -m one\nprintf '2\\n' > squash.txt\ngit commit -am two\ngit reset --soft HEAD~2\ngit commit -m squashed\n");
         } else if (op.id === "GIT-REVERT-NEW") {
           await lab.commitGit(pair, "printf 'v1\\n' > revert.txt\ngit add revert.txt\ngit commit -m v1\nprintf 'v2\\n' > revert.txt\ngit commit -am v2\ngit revert --no-edit HEAD\n");
           const status = await lab.triggerGit(pair.gitRepo, false);
@@ -1675,10 +1840,20 @@ rm -f "$body" "$body.err" "$meta"
           lab.pass("three revert commits reached v1 bytes and the repeat was idle");
           return;
         } else {
-          await lab.commitGit(pair, "printf 'fetch\\n' > fetch.txt\ngit add fetch.txt\ngit commit -m fetch\n");
+          tip = await lab.commitGit(pair, "printf 'fetch\\n' > fetch.txt\ngit add fetch.txt\ngit commit -m fetch\n");
         }
         await lab.triggerGit(pair.gitRepo, false);
-        await lab.waitUntil(async () => (await lab.snap(pair)).svn !== before.svn);
+        // The first new SVN revision is not the end of the publication: a merge
+        // DAG writes one revision per commit that changes files, and the Git
+        // checkpoints move after the last one. The repeat baseline is taken only
+        // once the whole publication is recorded.
+        if (op.id === "GIT-MERGE-DAG") {
+          const evidence = await requireMergeDagPublished(lab, pair, before, tip);
+          await requireRepeatIdle(lab, pair);
+          lab.pass(`the merge DAG published side.txt as r${evidence.side} and main.txt as r${evidence.main}, one receipt each; both Git checkpoints reached the merge commit and the repeat was idle`);
+          return;
+        }
+        await lab.waitGitPublication(pair, before, tip);
         await requireRepeatIdle(lab, pair);
         lab.pass("history case published and the repeat was idle");
         return;
@@ -2278,11 +2453,13 @@ reposync personal --personal-config /var/lib/reposync/personal-${name}/personal.
       lab.mark("PARTIAL", "The shipped setup route rendered after a real login. The daemon had already created the admin user, so this is not an empty-directory first-time setup.", "UNQUALIFIED");
       return;
     }
+    case "WEB-RECONNECT":
+      await webReconnectCase(lab, op);
+      return;
     case "WEB-AUDIT-HISTORY":
     case "WEB-CONFLICTS":
     case "WEB-ADMIN-CONFIG-LDAP":
     case "WEB-STALE-ERROR-PERMISSION":
-    case "WEB-RECONNECT":
     case "WEB-SKIP-COMMIT":
     case "HOST-ACTIONS-CLIENT": {
       await lab.uiLogin(lab.adminUser, lab.adminPassword);
@@ -2316,10 +2493,6 @@ reposync personal --personal-config /var/lib/reposync/personal-${name}/personal.
         await lab.page.goto("/ldap");
         await expect(lab.page.getByText("Access Denied")).toBeVisible();
         lab.pass("non-admin saw Access Denied on LDAP administration");
-        return;
-      }
-      if (op.id === "WEB-RECONNECT") {
-        lab.gap("No browser assertion waited on a websocket reconnect after restart. That workflow is not claimed.");
         return;
       }
       if (op.id === "WEB-SKIP-COMMIT") {

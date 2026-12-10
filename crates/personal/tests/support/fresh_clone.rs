@@ -55,16 +55,13 @@ pub fn assert_fresh_clone_revocation(binary: &str, prefix: &[&str], command: &st
     git(&bare, &["config", "http.receivepack", "true"]);
     let original_head = git(&bare, &["rev-parse", "main"]);
 
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
     let script = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../core/tests/fixtures/git_http_auth_server.py");
     let mut server = ChildGuard(
         Command::new("python3")
             .arg(script)
             .env("GIT_PROJECT_ROOT", tmp.path())
-            .env("GIT_HTTP_PORT", port.to_string())
+            .env_remove("GIT_HTTP_PORT")
             .env("GIT_TEST_TOKEN", TOKEN)
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -78,10 +75,15 @@ pub fn assert_fresh_clone_revocation(binary: &str, prefix: &[&str], command: &st
         let _ = BufReader::new(stdout).read_line(&mut line);
         let _ = tx.send(line);
     });
-    assert!(rx
-        .recv_timeout(Duration::from_secs(10))
-        .unwrap()
-        .contains("listening"));
+    // The server binds a free port itself and reports it.
+    let listening = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(listening.contains("listening"), "{listening}");
+    let port: u16 = listening
+        .split("127.0.0.1:")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|port| port.parse().ok())
+        .expect("the server reports the port it bound");
 
     // The allowed control proves this origin/token can clone. A managed token
     // must also take precedence over a stale config token. Each case is fresh.

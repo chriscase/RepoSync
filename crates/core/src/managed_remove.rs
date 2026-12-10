@@ -108,6 +108,9 @@ pub fn remove_owned_repo_tree(data_dir: &Path, repo_id: &str) -> Result<(), Owne
             target.display()
         )));
     }
+    // The pair is going away: forget any Git token this process remembered
+    // for a checkout inside its directory, while the path still resolves.
+    crate::git::startup_handoff::forget_startup_http_auth_under(&target_canon);
     if meta.is_dir() {
         remove_tree_nofollow(&target_canon, &repos_canon)?;
     } else {
@@ -300,6 +303,7 @@ pub mod reviewed {
     async fn git_command(
         db: &Database,
         repo: &Repository,
+        remote_url: &str,
         args: &[&str],
         expected_config: Option<&str>,
     ) -> Result<std::process::Output> {
@@ -350,9 +354,15 @@ pub mod reviewed {
                 "credential or dependency generation changed before Git launch"
             );
         }
+        // `remote_url` is the URL the command names; the token is limited
+        // to that URL's origin.
+        let auth = crate::git::subprocess_auth::GitHttpAuth::for_remote_url_optional(
+            token.as_deref(),
+            remote_url,
+        );
         crate::git::subprocess_auth::apply_git_http_auth_tokio_optional(
             &mut command,
-            token.as_deref(),
+            auth.as_ref(),
         );
         let mut output=crate::process::run(command,Duration::from_secs(60),None).await
             .map_err(|error|anyhow::anyhow!("Git removal command did not return collected output (kind {:?}, cleanup unconfirmed: {}): {}",error.kind(),crate::process::cleanup_unconfirmed(&error),crate::errors::redact_vcs_error_detail(&error.to_string())))?;
@@ -372,6 +382,7 @@ pub mod reviewed {
         let output = git_command(
             db,
             repo,
+            &target.remote_url,
             &[
                 "ls-remote",
                 "--exit-code",
@@ -988,6 +999,7 @@ pub mod reviewed {
                 let result = git_command(
                     db,
                     &repo,
+                    &target.remote_url,
                     &[
                         "push",
                         "--porcelain",

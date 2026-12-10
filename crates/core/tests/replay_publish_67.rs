@@ -860,10 +860,6 @@ fn clean_path_inspect_fetched_history_authenticates_http_git() {
 
     const TOKEN: &str = "reposync-http-git-integration-token";
 
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let port = listener.local_addr().expect("port").port();
-    drop(listener);
-
     let tmp = TempDir::new().unwrap();
     let http_root = tmp.path().join("http-root");
     std::fs::create_dir_all(&http_root).unwrap();
@@ -913,8 +909,6 @@ fn clean_path_inspect_fetched_history_authenticates_http_git() {
         .unwrap()
         .success());
 
-    let remote_url = format!("http://127.0.0.1:{port}/repo.git");
-    git_cmd(&bridge, &["remote", "set-url", "origin", &remote_url]);
     git_cmd(&bridge, &["checkout", "main"]);
 
     let script =
@@ -929,28 +923,18 @@ fn clean_path_inspect_fetched_history_authenticates_http_git() {
     server
         .arg(script)
         .env("GIT_PROJECT_ROOT", &http_root)
-        .env("GIT_HTTP_PORT", port.to_string())
+        .env_remove("GIT_HTTP_PORT")
         .env("GIT_TEST_TOKEN", TOKEN)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let mut child = server.spawn().expect("spawn git http-auth server");
-    let mut saw_listen = false;
-    if let Some(mut out) = child.stdout.take() {
-        use std::io::Read;
-        let mut buf = [0u8; 256];
-        for _ in 0..50 {
-            if out.read(&mut buf).unwrap_or(0) > 0 {
-                let text = String::from_utf8_lossy(&buf);
-                if text.contains("listening") {
-                    saw_listen = true;
-                    break;
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-    }
-    assert!(saw_listen, "git http-auth server did not start");
-
+    // The server binds a free port itself and reports it on its first line.
+    let mut listening = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(child.stdout.take().unwrap()),
+        &mut listening,
+    )
+    .unwrap();
     struct ServerGuard(std::process::Child);
     impl Drop for ServerGuard {
         fn drop(&mut self) {
@@ -959,6 +943,18 @@ fn clean_path_inspect_fetched_history_authenticates_http_git() {
         }
     }
     let _guard = ServerGuard(child);
+    assert!(
+        listening.contains("listening"),
+        "git http-auth server did not start: {listening}"
+    );
+    let port: u16 = listening
+        .split("127.0.0.1:")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|port| port.parse().ok())
+        .expect("the server reports the port it bound");
+    let remote_url = format!("http://127.0.0.1:{port}/repo.git");
+    git_cmd(&bridge, &["remote", "set-url", "origin", &remote_url]);
 
     let git_client = GitClient::new(&bridge).unwrap();
     let state = reposync_core::db::queries::CredentialChainState::resolved(TOKEN.to_string());
@@ -982,7 +978,14 @@ fn clean_path_inspect_fetched_history_authenticates_http_git() {
     let ls_cmd = reposync_core::git::build_git_cli_command(
         &bridge,
         &["ls-remote", "--exit-code", "origin", "refs/heads/main"],
-        Some(TOKEN),
+        git_client.stored_http_auth().as_ref(),
+    );
+    assert!(
+        reposync_core::git::command_env_has_git_http_auth(
+            &ls_cmd,
+            &reposync_core::git::GitHttpAuth::for_remote_url(TOKEN, &remote_url).unwrap(),
+        ),
+        "ls-remote carries the token, limited to the remote's origin"
     );
     assert!(
         !reposync_core::git::command_args_contain_secret(&ls_cmd, TOKEN),
@@ -1057,16 +1060,13 @@ async fn replay_pending_git_inspect_team_history_http_auth() {
         .unwrap();
     let tip = String::from_utf8_lossy(&tip.stdout).trim().to_string();
 
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
     let script =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/git_http_auth_server.py");
     let mut server = Command::new("python3");
     server
         .arg(script)
         .env("GIT_PROJECT_ROOT", tmp.path())
-        .env("GIT_HTTP_PORT", port.to_string())
+        .env_remove("GIT_HTTP_PORT")
         .env("GIT_TEST_TOKEN", TOKEN)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit());
@@ -1078,10 +1078,15 @@ async fn replay_pending_git_inspect_team_history_http_auth() {
         let _ = BufReader::new(stdout).read_line(&mut line);
         let _ = tx.send(line);
     });
-    assert!(rx
-        .recv_timeout(std::time::Duration::from_secs(10))
-        .unwrap()
-        .contains("listening"));
+    // The server binds a free port itself and reports it.
+    let listening = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    assert!(listening.contains("listening"), "{listening}");
+    let port: u16 = listening
+        .split("127.0.0.1:")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|port| port.parse().ok())
+        .expect("the server reports the port it bound");
     struct ServerGuard(std::process::Child);
     impl Drop for ServerGuard {
         fn drop(&mut self) {

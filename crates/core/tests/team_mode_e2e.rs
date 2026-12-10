@@ -14157,17 +14157,29 @@ fn git_origin_url(bridge: &Path) -> String {
     git_output(bridge, &["remote", "get-url", "origin"])
 }
 
-fn assert_git_origin_has_only_canary(bridge: &Path, repo_id: &str, forbidden: &[&str]) {
-    let url = git_origin_url(bridge);
-    let canary = git_canary_token(repo_id);
+/// The engine holds exactly its own scoped Git token in memory, and no token
+/// at all is written to the workdir's Git configuration.
+fn assert_git_token_is_only_scoped_canary(
+    scoped: &ScopedCredentialRepo,
+    repo_id: &str,
+    forbidden: &[&str],
+) {
+    assert_eq!(
+        scoped.engine.fixture_git_http_token_marker(),
+        git_canary_token(repo_id),
+        "engine for {repo_id} must hold its scoped canary"
+    );
+    let url = git_origin_url(&scoped.bridge);
+    assert_eq!(url, format!("https://git.invalid/{repo_id}/repo.git"));
+    let config = std::fs::read_to_string(scoped.bridge.join(".git/config")).unwrap();
     assert!(
-        url.contains(&canary),
-        "origin for {repo_id} must embed scoped canary, got {url}"
+        !config.contains("canary-git-token") && !config.contains("x-access-token"),
+        "Git configuration for {repo_id} holds a credential: {config}"
     );
     for other in forbidden {
         assert!(
-            !url.contains(other),
-            "origin for {repo_id} leaked forbidden canary {other}: {url}"
+            !config.contains(other),
+            "Git configuration for {repo_id} leaked forbidden canary {other}"
         );
     }
 }
@@ -14346,7 +14358,7 @@ async fn candidate_rs11_two_repos_reload_uses_scoped_credentials() {
             .filter(|token| **token != own_git && **token != own_svn)
             .map(String::as_str)
             .collect();
-        assert_git_origin_has_only_canary(&scoped.bridge, repo_id, &forbidden_for_repo);
+        assert_git_token_is_only_scoped_canary(scoped, repo_id, &forbidden_for_repo);
         assert_eq!(scoped.engine.fixture_svn_password_marker(), own_svn);
     }
 
@@ -14369,6 +14381,11 @@ async fn candidate_rs11_rotation_and_reopen_reload_scoped_credentials() {
     let mut fixture = TwoRepoCredentialFixture::new().await;
     fixture.reload_all().await;
     let repo_b_before = git_origin_url(&fixture.repo("repo_b").bridge);
+    let repo_b_token_before = fixture
+        .repo("repo_b")
+        .engine
+        .fixture_git_http_token_marker();
+    assert_eq!(repo_b_token_before, git_canary_token("repo_b"));
 
     let rotated_git = "canary-git-token-repo_a-rotated";
     let rotated_svn = "canary-svn-password-repo_a-rotated";
@@ -14381,17 +14398,33 @@ async fn candidate_rs11_rotation_and_reopen_reload_scoped_credentials() {
 
     let reopened = fixture.reopen_engine("repo_a");
     let _ = reopened.run_sync_cycle().await;
+    assert_eq!(
+        reopened.fixture_git_http_token_marker(),
+        rotated_git,
+        "rotated git canary must be held after reopen"
+    );
     assert!(
-        git_origin_url(&fixture.repo("repo_a").bridge).contains(rotated_git),
-        "rotated git canary must be embedded after reopen"
+        !std::fs::read_to_string(fixture.repo("repo_a").bridge.join(".git/config"))
+            .unwrap()
+            .contains("canary-git-token"),
+        "rotated git canary must not be written to the Git configuration"
     );
     assert_eq!(reopened.fixture_svn_password_marker(), rotated_svn);
     assert_eq!(
         git_origin_url(&fixture.repo("repo_b").bridge),
         repo_b_before,
-        "sibling origin must stay on its own canary after repo_a rotation"
+        "sibling origin must be unchanged after repo_a rotation"
     );
     assert!(!repo_b_before.contains(rotated_git));
+    let _ = fixture.repo("repo_b").engine.run_sync_cycle().await;
+    assert_eq!(
+        fixture
+            .repo("repo_b")
+            .engine
+            .fixture_git_http_token_marker(),
+        repo_b_token_before,
+        "sibling must stay on its own canary after repo_a rotation"
+    );
 
     eprintln!(
         "RELIABILITY_EVIDENCE {}",
@@ -14404,13 +14437,24 @@ async fn candidate_rs11_rotation_and_reopen_reload_scoped_credentials() {
     );
 }
 
-/// RS-11 / #63: explicit per-repo revocation must clear embedded credentials
-/// and must not fall back to the global canary while the sibling keeps its own.
+/// RS-11 / #63: explicit per-repo revocation must clear the Git token the
+/// engine holds in memory (and any userinfo in the origin URL) and must not
+/// fall back to the global canary while the sibling keeps its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn candidate_rs11_revocation_clears_without_global_fallback() {
     let mut fixture = TwoRepoCredentialFixture::new().await;
     fixture.reload_all().await;
     let repo_b_before = git_origin_url(&fixture.repo("repo_b").bridge);
+    // The engine that is revoked must hold the token first, or "it is gone"
+    // proves nothing.
+    assert_eq!(
+        fixture
+            .repo("repo_a")
+            .engine
+            .fixture_git_http_token_marker(),
+        git_canary_token("repo_a"),
+        "repo_a must hold its own git token before the revocation"
+    );
 
     setup_db(&fixture.db_path)
         .set_state("secret_git_token_repo_a", "")
@@ -14419,22 +14463,51 @@ async fn candidate_rs11_revocation_clears_without_global_fallback() {
         .set_state("secret_svn_password_repo_a", "")
         .unwrap();
 
+    // The same engine, still holding the token, runs its next cycle.
+    let _ = fixture.repo("repo_a").engine.run_sync_cycle().await;
+    assert_eq!(
+        fixture
+            .repo("repo_a")
+            .engine
+            .fixture_git_http_token_marker(),
+        "",
+        "the revocation must clear the git token the running engine held"
+    );
+    assert_eq!(
+        fixture.repo("repo_a").engine.fixture_svn_password_marker(),
+        ""
+    );
+
     let reopened = fixture.reopen_engine("repo_a");
     let _ = reopened.run_sync_cycle().await;
     let repo_a_url = git_origin_url(&fixture.repo("repo_a").bridge);
     assert!(
         !repo_a_url.contains("x-access-token:"),
-        "revoked repo must not keep embedded git credentials: {repo_a_url}"
+        "revoked repo must not keep git credentials in its origin URL: {repo_a_url}"
     );
     assert!(
         !repo_a_url.contains("canary-git-token-global"),
         "revoked repo must not borrow global git canary: {repo_a_url}"
+    );
+    assert_eq!(
+        reopened.fixture_git_http_token_marker(),
+        "",
+        "revoked repo must hold no git token, its own or the global one"
     );
     assert_eq!(reopened.fixture_svn_password_marker(), "");
     assert_eq!(
         git_origin_url(&fixture.repo("repo_b").bridge),
         repo_b_before,
         "sibling credentials must survive repo_a revocation"
+    );
+    let _ = fixture.repo("repo_b").engine.run_sync_cycle().await;
+    assert_eq!(
+        fixture
+            .repo("repo_b")
+            .engine
+            .fixture_git_http_token_marker(),
+        git_canary_token("repo_b"),
+        "sibling token must survive repo_a revocation"
     );
 
     eprintln!(
@@ -14448,8 +14521,8 @@ async fn candidate_rs11_revocation_clears_without_global_fallback() {
     );
 }
 
-/// RS-11 / #63: a credential-chain miss must not wipe in-memory SVN secrets or
-/// HTTP origin userinfo that were already loaded from scoped keys.
+/// RS-11 / #63: a credential-chain miss must not wipe the in-memory SVN and
+/// Git secrets that were already loaded from scoped keys.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn candidate_rs11_missed_lookup_preserves_embedded_credentials() {
     let mut fixture = TwoRepoCredentialFixture::new().await;
@@ -14458,7 +14531,10 @@ async fn candidate_rs11_missed_lookup_preserves_embedded_credentials() {
     let scoped = fixture.repo("repo_a");
     let svn_before = scoped.engine.fixture_svn_password_marker().to_string();
     let git_before = git_origin_url(&scoped.bridge);
-    assert!(git_before.contains(&git_canary_token("repo_a")));
+    assert_eq!(
+        scoped.engine.fixture_git_http_token_marker(),
+        git_canary_token("repo_a")
+    );
 
     let db = setup_db(&fixture.db_path);
     for key in [
@@ -14481,7 +14557,12 @@ async fn candidate_rs11_missed_lookup_preserves_embedded_credentials() {
     assert_eq!(
         git_origin_url(&scoped.bridge),
         git_before,
-        "missed git lookup must keep URL-embedded credentials"
+        "missed git lookup must leave the origin URL as it was"
+    );
+    assert_eq!(
+        scoped.engine.fixture_git_http_token_marker(),
+        git_canary_token("repo_a"),
+        "missed git lookup must keep the in-memory token"
     );
 
     eprintln!(
@@ -14489,7 +14570,7 @@ async fn candidate_rs11_missed_lookup_preserves_embedded_credentials() {
         serde_json::json!({
             "case":"RS11_TEAM_CREDENTIAL_MISSED_LOOKUP_PRESERVED",
             "svn_preserved":true,
-            "url_token_preserved":true
+            "git_token_preserved":true
         })
     );
 }

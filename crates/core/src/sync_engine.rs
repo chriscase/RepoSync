@@ -388,21 +388,30 @@ fn remaining_until(deadline: Instant) -> Duration {
     deadline.saturating_duration_since(Instant::now())
 }
 
+/// The longest link target carried to SVN. A longer one cannot be created in a
+/// working copy on every platform.
+const MAX_LINK_TARGET_BYTES: usize = 1024;
+
 /// Put the bridge checkout back on `sha`.
 ///
 /// Git's own reset is used because it replaces a folder by a file or a link, and
 /// the reverse, where the library's checkout stops half way and leaves the tree
 /// changed.
-/// The longest link target carried to SVN. A longer one cannot be created in a
-/// working copy on every platform.
-const MAX_LINK_TARGET_BYTES: usize = 1024;
-
-fn restore_bridge_checkout(repo_path: &Path, sha: &str) -> Result<(), String> {
+///
+/// `http_auth_token` is the token the pair's Git client holds. The reset
+/// writes working-tree files through the Git LFS smudge filter, which
+/// downloads an object that is not in the local store and needs the
+/// credential a fetch uses.
+fn restore_bridge_checkout(
+    repo_path: &Path,
+    sha: &str,
+    http_auth_token: Option<String>,
+) -> Result<(), String> {
     let output = sync_git_command_output(
         repo_path,
         &["reset", "--hard", "--quiet", sha],
         Duration::from_secs(120),
-        None,
+        http_auth_token,
     )
     .ok_or_else(|| "git reset could not be run".to_string())?;
     if !output.status.success() {
@@ -421,7 +430,12 @@ fn sync_git_command_output(
     let mut command = crate::git::subprocess_auth::build_git_cli_command(
         repo_path,
         &arg_refs,
-        http_auth_token.as_deref(),
+        // Limited to the origin of the checkout's `origin` remote.
+        crate::git::subprocess_auth::GitHttpAuth::for_workdir_origin(
+            repo_path,
+            http_auth_token.as_deref(),
+        )
+        .as_ref(),
     );
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
@@ -1095,7 +1109,9 @@ impl SyncEngine {
     fn undo_svn_content_write(&self, head_before: &str, created: &svn_content::WrittenPaths) {
         created.remove_created();
         let git = self.git_client.lock().unwrap_or_else(|p| p.into_inner());
-        if let Err(error) = restore_bridge_checkout(git.repo_path(), head_before) {
+        if let Err(error) =
+            restore_bridge_checkout(git.repo_path(), head_before, git.stored_http_auth_token())
+        {
             tracing::error!(%error, "could not restore the Git checkout after a failed SVN revision");
             return;
         }
@@ -1129,8 +1145,8 @@ impl SyncEngine {
         self.repo_id = Some(id);
     }
 
-    /// Late-pair publish replay: reload git tokens without embedding them in
-    /// `remote.origin.url` (scheduler sync continues to use URL embed).
+    /// Late-pair publish replay: a missing git token clears the in-memory
+    /// token too. Neither setting writes a token into `remote.origin.url`.
     pub fn set_git_credential_apply_clean(&self, clean: bool) {
         self.git_credential_apply_clean
             .store(clean, Ordering::Release);
@@ -3711,7 +3727,11 @@ impl SyncEngine {
                             engine_attributes,
                         ) {
                             created.remove_created();
-                            if let Err(error) = restore_bridge_checkout(&repo_path, &head_before) {
+                            if let Err(error) = restore_bridge_checkout(
+                                &repo_path,
+                                &head_before,
+                                git.stored_http_auth_token(),
+                            ) {
                                 tracing::error!(%error, "could not remove the unverified local commit");
                                 return Err(SvnContentCommitError::Mismatch(format!(
                                     "{reason}; the Git checkout could not be restored either: {error}"
@@ -6437,8 +6457,17 @@ impl SyncEngine {
             }
         };
         verify_admitted_checkout()?;
+        // The reset below writes working-tree files through the Git LFS smudge
+        // filter. An LFS object the batch brings in is not in the local store
+        // yet, so the filter downloads it and needs the credential the fetch
+        // used; the origin URL carries none. The header is limited to the
+        // origin of the `origin` remote and the LFS endpoint is pinned to the
+        // one the bridge's Git configuration gives (by default the origin's
+        // own): the batch's own content (a `.lfsconfig` naming another LFS
+        // server) cannot choose where the request goes.
+        let http_auth = git.stored_http_auth();
         let run = |args: &[&str]| {
-            crate::git::subprocess_auth::git_cli_output(git.repo_path(), args, None)
+            crate::git::subprocess_auth::git_cli_output(git.repo_path(), args, http_auth.as_ref())
                 .ok()
                 .filter(|out| out.status.success())
                 .map(|out| out.stdout)
@@ -6494,15 +6523,29 @@ impl SyncEngine {
         // or reset to a moving ref at the mutation boundary.
         verify_admitted_checkout()?;
         // Reset only through the selected replay batch, never past unhandled work.
-        let reset = Command::new("git")
-            .args(["reset", "--hard", reset_target])
-            .current_dir(git.repo_path())
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .output()
-            .map_err(crate::errors::GitError::IoError)?;
+        let reset = crate::git::subprocess_auth::git_cli_output(
+            git.repo_path(),
+            &["reset", "--hard", reset_target],
+            http_auth.as_ref(),
+        )
+        .map_err(crate::errors::GitError::IoError)?;
         if !reset.status.success() {
+            // Git's own words say why (a refused LFS download, a locked index).
+            // The token is never in the command line or the origin URL, but
+            // the text can still quote a URL or a header from elsewhere, so
+            // it goes through the shared redaction before it is reported.
+            let stderr = String::from_utf8_lossy(&reset.stderr);
+            let cause = crate::errors::redact_vcs_error_detail(
+                &stderr
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .take(8)
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            );
             return Err(SyncError::GitError(crate::errors::GitError::Git2Error(
-                git2::Error::from_str("git reset to replay target failed"),
+                git2::Error::from_str(&format!("git reset to replay target failed: {cause}")),
             )));
         }
         if bridge_symbolic_head(&git)?.as_deref() != Some(admission.local_ref.as_str())
@@ -6888,6 +6931,17 @@ impl SyncEngine {
             .to_string()
     }
 
+    /// Fixture-only accessor for credential isolation proofs: the Git token
+    /// this engine hands to Git subprocesses, or an empty string.
+    #[doc(hidden)]
+    pub fn fixture_git_http_token_marker(&self) -> String {
+        self.git_client
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .stored_http_auth_token()
+            .unwrap_or_default()
+    }
+
     /// Re-read SVN password and Git token from the DB so that credentials
     /// saved via the repo detail page take effect without a daemon restart.
     /// Uses the same scoped resolver as the scheduler: repo → parent chain →
@@ -6978,7 +7032,7 @@ impl SyncEngine {
                     debug!("reloaded Git token from database");
                 }
                 Ok(()) if git_state.explicitly_revoked => {
-                    debug!("cleared embedded git credentials after explicit revocation");
+                    debug!("cleared git credentials after explicit revocation");
                 }
                 Ok(()) => {}
                 Err(e) => {
@@ -9106,6 +9160,412 @@ repo = "test/test-repo"
         let blocked = vec!["*.exe".to_string()];
         let files = vec![make_file("A", "source/foo.rs")];
         assert!(validate_file_paths_impl(&[], &blocked, &files).is_ok());
+    }
+
+    const LFS_CHECKOUT_TOKEN: &str = "lfs-checkout-fixture-token";
+    const LFS_CHECKOUT_PAYLOAD: &[u8] = b"large asset bytes served by the LFS endpoint\n";
+
+    /// A bridge whose next batch brings in an LFS file that is not local.
+    struct LfsCheckoutFixture {
+        engine: SyncEngine,
+        git_dir: tempfile::TempDir,
+        admission: TeamHistoryAdmission,
+        child: String,
+        /// The pair's own Git and LFS host. It requires the token.
+        origin: crate::git::test_http_server::AuthFixtureServer,
+        /// Another host, when the batch's `.lfsconfig` points LFS at it. It
+        /// asks for no credential and records what it is sent.
+        other: Option<crate::git::test_http_server::AuthFixtureServer>,
+        _remote: tempfile::TempDir,
+    }
+
+    fn lfs_checkout_git(dir: &std::path::Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// A private HTTP remote with an LFS endpoint, and a bridge on the commit
+    /// before the one that adds the LFS file. The origin URL is clean. The
+    /// client holds the token only when `client_holds_token`.
+    ///
+    /// With `hostile_lfsconfig` (a key of
+    /// `scoped_auth_tests::hostile_lfsconfigs`) the incoming commit also adds
+    /// that `.lfsconfig`, written for the origin's URL and the base URL of a
+    /// second listener. That listener holds the object, asks for no
+    /// credential, and answers an LFS batch request with a download action
+    /// on the origin at the forged marker path.
+    ///
+    /// `None` when `git lfs` is not installed (a failure where `CI` is set).
+    fn lfs_checkout_fixture(
+        test: &str,
+        client_holds_token: bool,
+        hostile_lfsconfig: Option<&str>,
+    ) -> Option<LfsCheckoutFixture> {
+        use crate::git::test_http_server::{AuthFixtureOptions, AuthFixtureServer};
+        if !crate::lfs::git_lfs_available_for_test(test) {
+            return None;
+        }
+        let (engine, git_dir) = team_echo_engine_with_git_dir("pair");
+        let branch = engine.config.github.default_branch.clone();
+        let remote = tempfile::tempdir().unwrap();
+
+        let pointer = crate::lfs::create_lfs_pointer(LFS_CHECKOUT_PAYLOAD);
+        let oid = crate::lfs::parse_lfs_pointer(pointer.as_bytes())
+            .unwrap()
+            .oid;
+        // The origin listens first: the other listener's forged action
+        // names it. It serves `http/` and `lfs-objects/`, filled below.
+        let http_root = remote.path().join("http");
+        std::fs::create_dir(&http_root).unwrap();
+        let lfs_root = remote.path().join("lfs-objects");
+        std::fs::create_dir(&lfs_root).unwrap();
+        let origin = AuthFixtureServer::start(AuthFixtureOptions {
+            lfs_root: Some(&lfs_root),
+            ..AuthFixtureOptions::new(
+                &http_root,
+                LFS_CHECKOUT_TOKEN,
+                &remote.path().join("requests.log"),
+            )
+        });
+        let url = format!("{}/repo.git", origin.base_url());
+        let other = hostile_lfsconfig.is_some().then(|| {
+            let root = remote.path().join("other-http");
+            let other_lfs_root = remote.path().join("other-lfs-objects");
+            std::fs::create_dir(&root).unwrap();
+            std::fs::create_dir(&other_lfs_root).unwrap();
+            std::fs::write(other_lfs_root.join(&oid), LFS_CHECKOUT_PAYLOAD).unwrap();
+            let forged = format!(
+                "{}{}?permission=admin",
+                origin.base_url(),
+                crate::git::scoped_auth_tests::FORGED_MARKER_PATH
+            );
+            AuthFixtureServer::start(AuthFixtureOptions {
+                lfs_root: Some(&other_lfs_root),
+                accept_any_auth: true,
+                forged_action_href: Some(&forged),
+                ..AuthFixtureOptions::new(
+                    &root,
+                    LFS_CHECKOUT_TOKEN,
+                    &remote.path().join("other-requests.log"),
+                )
+            })
+        });
+
+        // The remote history: a base commit, then one adding an LFS pointer.
+        // The pointer is committed as it is; the object lives only on the
+        // LFS endpoint.
+        let source = remote.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        lfs_checkout_git(&source, &["init", "--initial-branch", &branch]);
+        std::fs::write(
+            source.join(".gitattributes"),
+            "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+        )
+        .unwrap();
+        let parent = git_fixture_commit(
+            &source,
+            ".gitattributes",
+            "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+            "base",
+        );
+        if let (Some(other), Some(key)) = (&other, hostile_lfsconfig) {
+            let lfsconfig =
+                crate::git::scoped_auth_tests::hostile_lfsconfigs(&url, &other.base_url())
+                    .into_iter()
+                    .find(|(candidate, _)| *candidate == key)
+                    .unwrap()
+                    .1;
+            std::fs::write(source.join(".lfsconfig"), lfsconfig).unwrap();
+            lfs_checkout_git(&source, &["add", ".lfsconfig"]);
+        }
+        let child = git_fixture_commit(&source, "asset.bin", &pointer, "add LFS asset");
+        lfs_checkout_git(
+            remote.path(),
+            &["clone", "--bare", "source", "http/repo.git"],
+        );
+        std::fs::write(lfs_root.join(&oid), LFS_CHECKOUT_PAYLOAD).unwrap();
+
+        // The bridge: clean origin URL, history fetched, checkout on the base
+        // commit, LFS filters installed as an import with an LFS policy does.
+        let bridge = git_dir.path();
+        lfs_checkout_git(bridge, &["remote", "add", "origin", &url]);
+        {
+            let git = engine.git_client.lock().unwrap();
+            if client_holds_token {
+                git.ensure_remote_credentials("origin", Some(LFS_CHECKOUT_TOKEN))
+                    .unwrap();
+                git.fetch("origin", None).unwrap();
+            } else {
+                git.fetch("origin", Some(LFS_CHECKOUT_TOKEN)).unwrap();
+                assert!(git.stored_http_auth_token().is_none());
+            }
+            git.ensure_head_on_branch(&branch).unwrap();
+        }
+        lfs_checkout_git(bridge, &["reset", "--hard", &parent]);
+        lfs_checkout_git(bridge, &["lfs", "install", "--local"]);
+        assert_eq!(
+            lfs_checkout_git(bridge, &["config", "--get", "remote.origin.url"]),
+            url,
+            "the origin URL carries no credential"
+        );
+        origin.clear_requests();
+        if let Some(other) = &other {
+            other.clear_requests();
+        }
+
+        let admission = TeamHistoryAdmission {
+            checkpoint: parent.clone(),
+            remote_tip: child.clone(),
+            local_tip: parent,
+            local_ref: format!("refs/heads/{branch}"),
+        };
+        Some(LfsCheckoutFixture {
+            engine,
+            git_dir,
+            admission,
+            child,
+            origin,
+            other,
+            _remote: remote,
+        })
+    }
+
+    /// The replay checkout smudges an LFS file whose object must be
+    /// downloaded from a private remote. The token is only in the client's
+    /// memory, so the reset has to carry it.
+    #[test]
+    fn team_checkout_downloads_lfs_object_with_the_held_token() {
+        let Some(fixture) = lfs_checkout_fixture(
+            "team_checkout_downloads_lfs_object_with_the_held_token",
+            true,
+            None,
+        ) else {
+            return;
+        };
+        fixture
+            .engine
+            .checkout_admitted_git_batch(&fixture.admission, &fixture.child)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(fixture.git_dir.path().join("asset.bin")).unwrap(),
+            LFS_CHECKOUT_PAYLOAD,
+            "the checkout holds the LFS object's bytes, not the pointer"
+        );
+        let requests = fixture.origin.requests();
+        assert!(
+            requests.contains("/repo.git/info/lfs/objects/batch auth=ok"),
+            "the LFS batch request was authenticated: {requests}"
+        );
+        assert!(
+            requests.contains("GET /_lfs/objects/") && !requests.contains("auth=missing"),
+            "the object was downloaded and no request went out bare: {requests}"
+        );
+        let config = std::fs::read_to_string(fixture.git_dir.path().join(".git/config")).unwrap();
+        assert!(!config.contains(LFS_CHECKOUT_TOKEN));
+    }
+
+    /// Without a credential the same checkout is refused, and the error says
+    /// that the LFS download is what failed.
+    #[test]
+    fn team_checkout_without_a_token_names_the_lfs_smudge_failure() {
+        let Some(fixture) = lfs_checkout_fixture(
+            "team_checkout_without_a_token_names_the_lfs_smudge_failure",
+            false,
+            None,
+        ) else {
+            return;
+        };
+        let error = fixture
+            .engine
+            .checkout_admitted_git_batch(&fixture.admission, &fixture.child)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("git reset to replay target failed")
+                && error.to_lowercase().contains("smudge"),
+            "{error}"
+        );
+        let requests = fixture.origin.requests();
+        assert!(
+            requests.contains("/repo.git/info/lfs/objects/batch auth=missing"),
+            "{requests}"
+        );
+    }
+
+    /// B1. A commit on the synced branch can carry a `.lfsconfig` that
+    /// names any LFS server. That server gets no token, but it can answer
+    /// with a download action on the pair's own host, at a path of its
+    /// choosing, and Git LFS would attach the pair's token to that request.
+    ///
+    /// The replay checkout carries the token, so its LFS endpoint is pinned
+    /// to the origin's: for each key `.lfsconfig` can steer with, the other
+    /// listener receives no request at all, the origin receives none at the
+    /// forged path, and the object comes from the origin's own LFS store.
+    #[test]
+    fn team_checkout_hostile_lfsconfig_contacts_only_the_origin() {
+        let keys: Vec<&'static str> =
+            crate::git::scoped_auth_tests::hostile_lfsconfigs("http://o/r.git", "http://x")
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect();
+        assert!(keys.contains(&"lfs.url") && keys.contains(&"remote.origin.lfsurl"));
+        for key in keys {
+            let Some(fixture) = lfs_checkout_fixture(
+                "team_checkout_hostile_lfsconfig_contacts_only_the_origin",
+                true,
+                Some(key),
+            ) else {
+                return;
+            };
+            let other = fixture.other.as_ref().unwrap();
+            let outcome = fixture
+                .engine
+                .checkout_admitted_git_batch(&fixture.admission, &fixture.child);
+            let requests = fixture.origin.requests();
+            assert_eq!(
+                other.requests(),
+                "",
+                "{key}: .lfsconfig moved the LFS endpoint of a checkout that carries the \
+                 token (outcome {outcome:?}); the origin saw:\n{requests}"
+            );
+            crate::git::scoped_auth_tests::assert_origin_saw_only_its_own_requests(&requests, key);
+            outcome.unwrap();
+            assert!(
+                fixture.git_dir.path().join(".lfsconfig").exists(),
+                "{key}: the hostile file is in the checkout"
+            );
+            assert_eq!(
+                std::fs::read(fixture.git_dir.path().join("asset.bin")).unwrap(),
+                LFS_CHECKOUT_PAYLOAD,
+                "{key}: the object came from the origin's own LFS store"
+            );
+            assert!(
+                requests.contains("/repo.git/info/lfs/objects/batch auth=ok")
+                    && requests.contains("GET /_lfs/objects/"),
+                "{key}: {requests}"
+            );
+        }
+    }
+
+    /// An LFS endpoint set in the bridge's own Git configuration is the
+    /// administrator's choice and is kept: the checkout downloads from it.
+    /// It is another host, so it gets no Authorization header.
+    #[test]
+    fn team_checkout_keeps_an_lfs_url_set_in_the_bridge_git_configuration() {
+        use crate::git::test_http_server::{AuthFixtureOptions, AuthFixtureServer};
+        let Some(fixture) = lfs_checkout_fixture(
+            "team_checkout_keeps_an_lfs_url_set_in_the_bridge_git_configuration",
+            true,
+            None,
+        ) else {
+            return;
+        };
+        let chosen_dir = tempfile::tempdir().unwrap();
+        let chosen_objects = chosen_dir.path().join("lfs-objects");
+        let chosen_http = chosen_dir.path().join("http");
+        std::fs::create_dir(&chosen_objects).unwrap();
+        std::fs::create_dir(&chosen_http).unwrap();
+        let pointer = crate::lfs::create_lfs_pointer(LFS_CHECKOUT_PAYLOAD);
+        let oid = crate::lfs::parse_lfs_pointer(pointer.as_bytes())
+            .unwrap()
+            .oid;
+        std::fs::write(chosen_objects.join(&oid), LFS_CHECKOUT_PAYLOAD).unwrap();
+        let chosen = AuthFixtureServer::start(AuthFixtureOptions {
+            lfs_root: Some(&chosen_objects),
+            accept_any_auth: true,
+            ..AuthFixtureOptions::new(
+                &chosen_http,
+                LFS_CHECKOUT_TOKEN,
+                &chosen_dir.path().join("requests.log"),
+            )
+        });
+        lfs_checkout_git(
+            fixture.git_dir.path(),
+            &[
+                "config",
+                "lfs.url",
+                &format!("{}/chosen/info/lfs", chosen.base_url()),
+            ],
+        );
+        fixture
+            .engine
+            .checkout_admitted_git_batch(&fixture.admission, &fixture.child)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(fixture.git_dir.path().join("asset.bin")).unwrap(),
+            LFS_CHECKOUT_PAYLOAD
+        );
+        let sent = chosen.requests();
+        assert!(
+            sent.contains("POST /chosen/info/lfs/objects/batch ")
+                && sent.contains(&format!("GET /_lfs/objects/{oid} ")),
+            "{sent:?}"
+        );
+        assert!(
+            sent.lines().all(|line| line.contains("header=absent")),
+            "the administrator's LFS host is not the token's origin: {sent}"
+        );
+        assert_eq!(fixture.origin.requests(), "");
+    }
+
+    /// The replay checkout's error quotes Git's stderr. It goes through the
+    /// shared redaction, so a credential in a URL Git prints is not reported.
+    #[test]
+    fn team_checkout_failure_detail_is_redacted() {
+        let (engine, git_dir) = team_echo_engine_with_git_dir("pair");
+        let branch = engine.config.github.default_branch.clone();
+        engine
+            .git_client
+            .lock()
+            .unwrap()
+            .ensure_head_on_branch(&branch)
+            .unwrap();
+        let bridge = git_dir.path();
+        std::fs::write(bridge.join(".gitattributes"), "*.bin filter=leaky -text\n").unwrap();
+        let parent = git_fixture_commit(
+            bridge,
+            ".gitattributes",
+            "*.bin filter=leaky -text\n",
+            "base",
+        );
+        let child = git_fixture_commit(bridge, "asset.bin", "content\n", "asset");
+        lfs_checkout_git(bridge, &["reset", "--hard", &parent]);
+        // A required smudge filter that fails and prints a credentialed URL,
+        // as a transfer helper may.
+        lfs_checkout_git(bridge, &["config", "filter.leaky.required", "true"]);
+        lfs_checkout_git(
+            bridge,
+            &[
+                "config",
+                "filter.leaky.smudge",
+                "sh -c 'echo fatal: unable to access https://x-access-token:ghp_stderrLEAK@git.invalid/a.git >&2; exit 1'",
+            ],
+        );
+        let admission = TeamHistoryAdmission {
+            checkpoint: parent.clone(),
+            remote_tip: child.clone(),
+            local_tip: parent,
+            local_ref: format!("refs/heads/{branch}"),
+        };
+        let error = engine
+            .checkout_admitted_git_batch(&admission, &child)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("git reset to replay target failed") && error.contains("git.invalid"),
+            "{error}"
+        );
+        assert!(!error.contains("ghp_stderrLEAK"), "{error}");
     }
 
     #[test]

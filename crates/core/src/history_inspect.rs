@@ -222,7 +222,12 @@ pub(crate) fn inspect_fetched_history_with_refresh_baseline(
             }
             _ => (),
         }
-        crate::git::subprocess_auth::git_cli_output(path, args, http_auth_token)
+        crate::git::subprocess_auth::git_cli_output(
+            path,
+            args,
+            crate::git::subprocess_auth::GitHttpAuth::for_workdir_origin(path, http_auth_token)
+                .as_ref(),
+        )
     };
     let mut o: Option<String> = None;
     let mut r: Option<String> = None;

@@ -2495,7 +2495,10 @@ pub async fn fresh_import_remote_ref(
     inspect
         .args(["ls-remote", "--exit-code", "origin", reference])
         .current_dir(workdir);
-    crate::git::subprocess_auth::apply_git_http_auth_tokio_optional(&mut inspect, push_token);
+    crate::git::subprocess_auth::apply_git_http_auth_tokio_optional(
+        &mut inspect,
+        crate::git::subprocess_auth::GitHttpAuth::for_workdir_origin(workdir, push_token).as_ref(),
+    );
     let output = crate::process::run(inspect, Duration::from_secs(60), None)
         .await
         .map_err(|_| "remote inspection failed or timed out")?;
@@ -2791,7 +2794,13 @@ async fn publish_checked(
         push.arg(format!("--force-with-lease=refs/heads/{branch}:"));
     }
     push.arg(remote).arg(branch).current_dir(workdir);
-    crate::git::subprocess_auth::apply_git_http_auth_tokio_optional(&mut push, push_token);
+    crate::git::subprocess_auth::apply_git_http_auth_tokio_optional(
+        &mut push,
+        crate::git::subprocess_auth::GitHttpAuth::for_workdir_push_remote(
+            workdir, remote, push_token,
+        )
+        .as_ref(),
+    );
     let output = crate::process::run(push, Duration::from_secs(300), cancel)
         .await
         .map_err(|e| format!("Git push outcome uncertain: {e}"))?;
@@ -2827,7 +2836,11 @@ async fn publish_checked(
             &format!("refs/heads/{branch}"),
         ])
         .current_dir(workdir);
-    crate::git::subprocess_auth::apply_git_http_auth_tokio_optional(&mut inspect, push_token);
+    crate::git::subprocess_auth::apply_git_http_auth_tokio_optional(
+        &mut inspect,
+        crate::git::subprocess_auth::GitHttpAuth::for_workdir_remote(workdir, remote, push_token)
+            .as_ref(),
+    );
     let observed = crate::process::run(inspect, Duration::from_secs(60), None)
         .await
         .map_err(|e| format!("published ref could not be verified: {e}"))?;
@@ -2943,7 +2956,11 @@ pub async fn verify_legacy_import_publication_tip(
     inspect
         .args(["ls-remote", "--exit-code", "--", remote, &reference])
         .current_dir(workdir);
-    crate::git::subprocess_auth::apply_git_http_auth_tokio_optional(&mut inspect, token);
+    crate::git::subprocess_auth::apply_git_http_auth_tokio_optional(
+        &mut inspect,
+        crate::git::subprocess_auth::GitHttpAuth::for_workdir_remote(workdir, remote, token)
+            .as_ref(),
+    );
     let observed = crate::process::run(inspect, Duration::from_secs(60), None)
         .await
         .context("legacy import publication could not be verified; writer window retained")?;
@@ -4228,7 +4245,12 @@ pub async fn run_full_import(
                         cmd.args(&args).current_dir(&rp);
                         crate::git::subprocess_auth::apply_git_http_auth_optional(
                             &mut cmd,
-                            push_token.as_deref(),
+                            crate::git::subprocess_auth::GitHttpAuth::for_workdir_push_remote(
+                                &rp,
+                                &remote,
+                                push_token.as_deref(),
+                            )
+                            .as_ref(),
                         );
                         let output = cmd.output();
 
@@ -4455,13 +4477,18 @@ pub async fn run_full_import(
                     if force {
                         args.push("--force".to_string());
                     }
+                    let auth = crate::git::subprocess_auth::GitHttpAuth::for_workdir_push_remote(
+                        &rp,
+                        &remote,
+                        push_token.as_deref(),
+                    );
                     args.push(remote);
                     args.push(branch);
                     let mut cmd = std::process::Command::new("git");
                     cmd.args(&args).current_dir(&rp);
                     crate::git::subprocess_auth::apply_git_http_auth_optional(
                         &mut cmd,
-                        push_token.as_deref(),
+                        auth.as_ref(),
                     );
                     let output = cmd.output();
                     match output {
@@ -4670,7 +4697,13 @@ async fn async_git_push(
         .current_dir(repo_path)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    crate::git::subprocess_auth::apply_git_http_auth_tokio_optional(&mut child, push_token);
+    crate::git::subprocess_auth::apply_git_http_auth_tokio_optional(
+        &mut child,
+        crate::git::subprocess_auth::GitHttpAuth::for_workdir_push_remote(
+            repo_path, remote, push_token,
+        )
+        .as_ref(),
+    );
     let mut child = child.spawn().context("failed to spawn git push")?;
 
     // Stream stderr (where git push progress goes) into the import log

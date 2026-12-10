@@ -115,7 +115,12 @@ pub struct LatePairRequest {
 }
 
 fn git(workdir: &Path, args: &[&str], http_auth_token: Option<&str>) -> std::io::Result<Output> {
-    crate::git::subprocess_auth::git_cli_output(workdir, args, http_auth_token)
+    crate::git::subprocess_auth::git_cli_output(
+        workdir,
+        args,
+        crate::git::subprocess_auth::GitHttpAuth::for_workdir_origin(workdir, http_auth_token)
+            .as_ref(),
+    )
 }
 
 fn stdout_trim(output: &Output) -> String {
@@ -1432,6 +1437,30 @@ pub mod reconciliation {
         Ok(registered)
     }
 
+    /// Take the token out of a legacy workdir's origin URL before the remote
+    /// is verified.
+    ///
+    /// An older daemon wrote the pair's token into `remote.origin.url`, and
+    /// [`verify_git_remote`] refuses such a URL. The scheduler heals a workdir
+    /// at the start of a sync cycle, but a disabled parent has no cycle, so
+    /// reviewed pairing would refuse it for good. When a token resolves for
+    /// the parent the URL is made clean here and the token is kept in process
+    /// memory, exactly as the scheduler does. Without a resolved token the
+    /// workdir is left as it is: the URL may hold its only credential.
+    pub(crate) fn heal_legacy_git_remote(
+        db: &crate::db::Database,
+        parent: &crate::models::Repository,
+        workdir: &std::path::Path,
+    ) -> Result<()> {
+        let state = db.resolve_credential_chain_state(&parent.id, "secret_git_token");
+        if state.explicitly_revoked || state.value.is_none() {
+            return Ok(());
+        }
+        let git = crate::git::GitClient::new(workdir)?;
+        crate::git::apply_git_credential_chain_state_for_sync(&git, "origin", &state)?;
+        Ok(())
+    }
+
     pub(crate) fn require_registered_parent(
         db: &crate::db::Database,
         parent: &crate::models::Repository,
@@ -1686,6 +1715,9 @@ pub mod reconciliation {
         let generation = parent_generation(db, &parent.id)?;
         let parent_scope_uuid =
             crate::db::repo_scope_identity::repository_scope_uuid(&db.conn(), &parent.id)?;
+        // Local only: a legacy origin URL loses its userinfo. Nothing remote
+        // is written.
+        heal_legacy_git_remote(db, parent, git_workdir)?;
         let git_remote_url = verify_git_remote(git_workdir, parent)?;
         let baseline = admission
             .verified_baseline
@@ -2295,6 +2327,134 @@ pub mod reconciliation {
             assert!(!missing_target(&crate::errors::SvnError::XmlParseError(
                 "incomplete info".into()
             )));
+        }
+
+        fn reviewed_pairing_parent() -> crate::models::Repository {
+            let now = chrono::Utc::now().to_rfc3339();
+            crate::models::Repository {
+                id: "parent".into(),
+                name: "widget".into(),
+                svn_url: "https://svn.invalid/svn/widget".into(),
+                svn_branch: "trunk".into(),
+                svn_username: "fixture".into(),
+                git_provider: "gitea".into(),
+                git_api_url: "https://gitea.invalid:3000/api/v1".into(),
+                git_repo: "lab/widget".into(),
+                git_branch: "main".into(),
+                sync_mode: "direct".into(),
+                poll_interval_secs: 30,
+                lfs_threshold_mb: 0,
+                auto_merge: false,
+                enabled: true,
+                created_by: None,
+                parent_id: None,
+                created_at: now.clone(),
+                updated_at: now,
+                last_svn_rev: 0,
+                last_git_sha: String::new(),
+                last_sync_at: None,
+                sync_status: "idle".into(),
+                total_syncs: 0,
+                total_errors: 0,
+                allowed_paths: None,
+                blocked_patterns: None,
+                consecutive_errors: 0,
+                teams_webhook_url: None,
+            }
+        }
+
+        /// The scheduler prepares a parent's workdir before every sync cycle.
+        /// Reviewed pairing must admit that workdir afterwards: the scheduler
+        /// once wrote the token into the origin URL, and the preview then
+        /// refused the daemon's own parent as a credential-bearing endpoint.
+        #[test]
+        fn scheduler_prepared_workdir_is_admitted_for_reviewed_pairing() {
+            use crate::db::queries::CredentialChainState;
+            let tmp = tempfile::TempDir::new().unwrap();
+            let work = tmp.path().join("git-repo");
+            let repository = git2::Repository::init(&work).unwrap();
+            repository
+                .remote("origin", "https://gitea.invalid:3000/lab/widget.git")
+                .unwrap();
+            drop(repository);
+            let parent = reviewed_pairing_parent();
+            let token = CredentialChainState::resolved("scheduler-secret".to_string());
+            let prepare = || {
+                let git = crate::git::GitClient::new(&work).unwrap();
+                crate::git::apply_git_credential_chain_state_for_sync(&git, "origin", &token)
+                    .unwrap();
+            };
+
+            prepare();
+            assert_eq!(
+                verify_git_remote(&work, &parent).unwrap(),
+                "https://gitea.invalid:3000/lab/widget.git"
+            );
+
+            // A workdir an older daemon left with the token in its origin URL
+            // is refused as it stands, and admitted once the scheduler has
+            // prepared it again.
+            git2::Repository::open(&work)
+                .unwrap()
+                .remote_set_url(
+                    "origin",
+                    "https://x-access-token:scheduler-secret@gitea.invalid:3000/lab/widget.git",
+                )
+                .unwrap();
+            let refused = verify_git_remote(&work, &parent).unwrap_err();
+            assert!(refused.to_string().contains("credential-bearing"));
+            prepare();
+            verify_git_remote(&work, &parent).unwrap();
+            assert!(!std::fs::read_to_string(work.join(".git/config"))
+                .unwrap()
+                .contains("scheduler-secret"));
+        }
+
+        /// A parent that is disabled gets no scheduler cycle, so nothing else
+        /// would take the token an older daemon left in its origin URL out
+        /// again. Reviewed pairing heals the workdir itself when a token
+        /// resolves, before it verifies the remote.
+        #[test]
+        fn legacy_workdir_is_healed_before_reviewed_pairing_verifies_it() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let work = tmp.path().join("git-repo");
+            let legacy =
+                "https://x-access-token:old-daemon-secret@gitea.invalid:3000/lab/widget.git";
+            git2::Repository::init(&work)
+                .unwrap()
+                .remote("origin", legacy)
+                .unwrap();
+            let parent = reviewed_pairing_parent();
+            let db = crate::db::Database::in_memory().unwrap();
+            db.initialize().unwrap();
+            let origin = || {
+                git2::Repository::open(&work)
+                    .unwrap()
+                    .find_remote("origin")
+                    .unwrap()
+                    .url()
+                    .unwrap()
+                    .to_string()
+            };
+
+            // No token resolves: the workdir is left alone and stays refused.
+            heal_legacy_git_remote(&db, &parent, &work).unwrap();
+            assert_eq!(origin(), legacy);
+            let refused = verify_git_remote(&work, &parent).unwrap_err();
+            assert!(refused.to_string().contains("credential-bearing"));
+
+            // A token resolves: the URL is made clean and the remote admitted.
+            db.set_state("secret_git_token_parent", "current-secret")
+                .unwrap();
+            heal_legacy_git_remote(&db, &parent, &work).unwrap();
+            assert_eq!(origin(), "https://gitea.invalid:3000/lab/widget.git");
+            assert_eq!(
+                verify_git_remote(&work, &parent).unwrap(),
+                "https://gitea.invalid:3000/lab/widget.git"
+            );
+            let config = std::fs::read_to_string(work.join(".git/config")).unwrap();
+            assert!(!config.contains("old-daemon-secret"));
+            assert!(!config.contains("current-secret"));
         }
     }
 }

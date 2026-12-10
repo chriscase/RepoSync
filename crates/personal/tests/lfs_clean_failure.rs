@@ -32,7 +32,9 @@ fn failing_clean_filter_does_not_advance_the_watermark() {
     .unwrap();
     let real_lfs = real_lfs.trim();
     if real_lfs.is_empty() {
-        eprintln!("SKIP: git-lfs not available");
+        // Fails where CI is set; otherwise prints SKIPPED.
+        let _ = reposync_core::lfs::git_lfs_available_for_test("lfs_clean_failure");
+        eprintln!("SKIPPED: lfs_clean_failure: no git-lfs binary on PATH");
         return;
     }
 

@@ -697,11 +697,23 @@ fn read_local_lfs_object(repo_root: &Path, oid: &str) -> Result<Vec<u8>, String>
     })
 }
 
-fn smudge_lfs_pointer(repo_root: &Path, pointer_content: &[u8]) -> Result<Vec<u8>, String> {
-    let mut command = Command::new("git");
+fn smudge_lfs_pointer(
+    repo_root: &Path,
+    pointer_content: &[u8],
+    http_auth_token: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    // The smudge downloads the object from the remote, so it carries the
+    // credential a fetch uses; the origin URL holds none. The header is
+    // limited to the origin of the checkout's `origin` remote, and the LFS
+    // endpoint is pinned to the one the checkout's Git configuration gives
+    // (by default the origin's own): a committed `.lfsconfig` cannot move it.
+    let mut command = crate::git::subprocess_auth::build_git_cli_command(
+        repo_root,
+        &["lfs", "smudge"],
+        crate::git::subprocess_auth::GitHttpAuth::for_workdir_origin(repo_root, http_auth_token)
+            .as_ref(),
+    );
     command
-        .args(["lfs", "smudge"])
-        .current_dir(repo_root)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -738,8 +750,15 @@ fn smudge_lfs_pointer(repo_root: &Path, pointer_content: &[u8]) -> Result<Vec<u8
 /// Prefers a locally cached object in `.git/lfs/objects`. Otherwise shells out
 /// to `git lfs smudge` with `GIT_LFS_SKIP_SMUDGE` removed so smudge can run.
 ///
+/// `http_auth_token` is the HTTP(S) Git token held for this checkout, if any;
+/// the download is refused by a private remote without it.
+///
 /// Returns `Ok(content_bytes)` on success, `Err(message)` on failure.
-pub fn resolve_lfs_pointer(repo_root: &Path, pointer_content: &[u8]) -> Result<Vec<u8>, String> {
+pub fn resolve_lfs_pointer(
+    repo_root: &Path,
+    pointer_content: &[u8],
+    http_auth_token: Option<&str>,
+) -> Result<Vec<u8>, String> {
     let pointer = parse_lfs_pointer(pointer_content)
         .ok_or_else(|| "content is not a valid LFS pointer".to_string())?;
 
@@ -747,7 +766,7 @@ pub fn resolve_lfs_pointer(repo_root: &Path, pointer_content: &[u8]) -> Result<V
         return read_local_lfs_object(repo_root, &pointer.oid);
     }
 
-    let smudged = smudge_lfs_pointer(repo_root, pointer_content)?;
+    let smudged = smudge_lfs_pointer(repo_root, pointer_content, http_auth_token)?;
 
     if smudged == pointer_content && !local_lfs_object_available(repo_root, &pointer.oid) {
         return Err(
@@ -757,6 +776,31 @@ pub fn resolve_lfs_pointer(repo_root: &Path, pointer_content: &[u8]) -> Result<V
     }
 
     Ok(smudged)
+}
+
+/// For tests that need the `git lfs` command: whether it is installed.
+///
+/// Without it the test is skipped, loudly: `SKIPPED` is printed and `false`
+/// returned. Where the `CI` environment variable is set the test fails
+/// instead, because CI installs git-lfs and a skip there would hide a test
+/// that is meant to run.
+#[doc(hidden)]
+pub fn git_lfs_available_for_test(test: &str) -> bool {
+    let installed = Command::new("git")
+        .args(["lfs", "version"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if installed {
+        return true;
+    }
+    if std::env::var_os("CI").is_some_and(|value| !value.is_empty()) {
+        panic!(
+            "{test}: `git lfs` is not installed, and CI is set. This test must run in CI: \
+             install git-lfs (.github/workflows/ci.yml does) instead of skipping it."
+        );
+    }
+    eprintln!("SKIPPED: {test}: `git lfs` is not installed, so the test cannot be run");
+    false
 }
 
 /// Run `git lfs install` in a repository to set up the LFS hooks.
@@ -1300,7 +1344,7 @@ mod tests {
             .status()
             .expect("git init");
         let pointer = b"version https://git-lfs.github.com/spec/v1\noid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\nsize 12345\n";
-        let result = resolve_lfs_pointer(dir.path(), pointer);
+        let result = resolve_lfs_pointer(dir.path(), pointer, None);
         assert!(
             result.is_err(),
             "unresolved smudge passthrough must not count as success: {:?}",

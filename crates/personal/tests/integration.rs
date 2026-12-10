@@ -2853,7 +2853,7 @@ fn test_lfs_pointer_text_never_reaches_svn() {
     // (the fix ensures this failure skips the file instead of writing pointer
     // text as-is).
     let tmp = TempDir::new().unwrap();
-    let result = reposync_core::lfs::resolve_lfs_pointer(tmp.path(), pointer_text);
+    let result = reposync_core::lfs::resolve_lfs_pointer(tmp.path(), pointer_text, None);
     assert!(
         result.is_err(),
         "LFS pointer resolution must fail without a real LFS repo — \
@@ -3793,7 +3793,8 @@ fn test_resolve_lfs_pointer_reads_local_object_with_skip_smudge() {
     std::fs::create_dir_all(object_path.parent().unwrap()).unwrap();
     std::fs::write(&object_path, payload).unwrap();
 
-    let resolved = reposync_core::lfs::resolve_lfs_pointer(tmp.path(), pointer.as_bytes()).unwrap();
+    let resolved =
+        reposync_core::lfs::resolve_lfs_pointer(tmp.path(), pointer.as_bytes(), None).unwrap();
 
     assert_eq!(resolved, payload);
 }
@@ -4173,7 +4174,7 @@ fn test_resolve_lfs_pointer_accepts_pointer_shaped_payload() {
         b"version https://git-lfs.github.com/spec/v1\noid sha256:deadbeef\nsize 12\n";
     let pointer = reposync_core::lfs::store_lfs_object(tmp.path(), pointer_shaped_payload)
         .expect("store pointer-shaped payload as LFS object");
-    let resolved = reposync_core::lfs::resolve_lfs_pointer(tmp.path(), &pointer)
+    let resolved = reposync_core::lfs::resolve_lfs_pointer(tmp.path(), &pointer, None)
         .expect("pointer-shaped payload must resolve when real bytes are available");
     assert_eq!(resolved, pointer_shaped_payload);
 }

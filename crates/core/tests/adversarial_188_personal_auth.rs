@@ -51,16 +51,13 @@ fn authenticated_personal_clone_must_remain_usable_by_history_gate() {
     git(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
     let checkpoint = git(&seed, &["rev-parse", "HEAD"]);
 
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
     let script =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/git_http_auth_server.py");
     let mut server = ServerGuard(
         Command::new("python3")
             .arg(script)
             .env("GIT_PROJECT_ROOT", tmp.path())
-            .env("GIT_HTTP_PORT", port.to_string())
+            .env_remove("GIT_HTTP_PORT")
             .env("GIT_TEST_TOKEN", TOKEN)
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -74,10 +71,15 @@ fn authenticated_personal_clone_must_remain_usable_by_history_gate() {
         let _ = BufReader::new(stdout).read_line(&mut line);
         let _ = tx.send(line);
     });
-    assert!(rx
-        .recv_timeout(Duration::from_secs(10))
-        .unwrap()
-        .contains("listening"));
+    // The server binds a free port itself and reports it.
+    let listening = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(listening.contains("listening"), "{listening}");
+    let port: u16 = listening
+        .split("127.0.0.1:")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|port| port.parse().ok())
+        .expect("the server reports the port it bound");
 
     // This is the personal startup clone path, with a real authenticated HTTP origin.
     let url = format!("http://127.0.0.1:{port}/repo.git");

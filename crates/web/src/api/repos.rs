@@ -1965,13 +1965,15 @@ async fn start_repo_import(
             .arg("--")
             .arg(&clone_url)
             .arg(&git_repo_path);
-        if let Some(token) = git_token.as_deref().filter(|t| !t.is_empty()) {
-            for (key, value) in reposync_core::git::subprocess_auth::git_http_auth_env(token) {
-                clone.env(key, value);
-            }
-        } else {
-            clone.env("GIT_TERMINAL_PROMPT", "0");
-        }
+        // The token is sent to the clone URL's own origin only.
+        reposync_core::git::subprocess_auth::apply_git_http_auth_tokio_optional(
+            &mut clone,
+            reposync_core::git::GitHttpAuth::for_remote_url_optional(
+                git_token.as_deref(),
+                &clone_url,
+            )
+            .as_ref(),
+        );
         let signal = progress.read().await.cancel_signal.clone();
         let output =
             reposync_core::process::run(clone, std::time::Duration::from_secs(300), Some(&signal))
@@ -2013,7 +2015,9 @@ async fn start_repo_import(
             .current_dir(&git_repo_path);
         reposync_core::git::subprocess_auth::apply_git_http_auth_tokio_optional(
             &mut inspect,
-            git_token_state.value.as_deref().filter(|t| !t.is_empty()),
+            git_client
+                .http_auth_for_remote("origin", git_token_state.value.as_deref())
+                .as_ref(),
         );
         let signal = progress.read().await.cancel_signal.clone();
         let remote =
@@ -3070,6 +3074,11 @@ async fn reconcile_git_push(
         .join("git-repo");
     let git = GitClient::new(&workdir)
         .map_err(|e| AppError::Internal(format!("git workdir unavailable: {e}")))?;
+    // The origin URL carries no token; the remote observation authenticates
+    // through this client's in-memory token.
+    let git_token = db.resolve_credential_chain_state(&id, "secret_git_token");
+    reposync_core::git::apply_git_credential_chain_state_for_sync(&git, "origin", &git_token)
+        .map_err(|e| AppError::Internal(format!("git credentials unavailable: {e}")))?;
     let reconciled =
         reposync_core::git_push::apply_git_push_reconciliation(db, &id, &operation_id, &git)
             .map_err(import_write_error)?;

@@ -659,16 +659,70 @@ fi
       if (new URL(response.url()).pathname !== endpoint || response.request().method() !== "POST") return false;
       return response.request().postDataJSON()?.action === action;
     });
-    const previewResponse = reply("preview");
-    await dialog.getByRole("button", {name: "Preview Pair", exact: true}).click();
-    const preview = await previewResponse; const plan = await preview.json();
+    // The parent keeps syncing while the page is open. A preview that
+    // overlaps one of its cycles is refused with this exact message, and the
+    // person presses Preview again. Any other refusal fails at once, and so
+    // does a parent that never holds still for three tries.
+    //
+    // The same message is the refusal for a credential generation change. So
+    // the parent's row is read through the API before each try and again
+    // after a refusal, and the retry's observation records whether its
+    // cursors moved in between: that is the evidence that the refusal was the
+    // parent syncing. A retry whose cursors did not move is still made (the
+    // row can change in a column the API does not show), and the observation
+    // says so.
+    const PARENT_MOVED = "parent or credential generation changed during preview";
+    const parentCursors = async () => {
+      const response = await this.api("GET", `/api/repos/${parent.id}`);
+      const row = (response.json ?? {}) as Record<string, unknown>;
+      return {
+        status: response.status,
+        last_svn_rev: row.last_svn_rev ?? null,
+        last_git_sha: row.last_git_sha ?? null,
+        last_sync_at: row.last_sync_at ?? null,
+        updated_at: row.updated_at ?? null,
+      };
+    };
+    // Publishing takes the parent's busy slot. When the scheduler holds it for
+    // one of the parent's cycles, the publish is refused with this exact
+    // message and nothing is written; the person previews again and publishes
+    // that review. Each such round is recorded, and three rounds are the limit.
+    const PARENT_BUSY = "parent repository is busy";
+    let preview, plan: any, published, result: any;
+    for (let round = 1; ; round++) {
+    for (let attempt = 1; ; attempt++) {
+      const parentBeforeTry = await parentCursors();
+      const previewResponse = reply("preview");
+      await dialog.getByRole("button", {name: "Preview Pair", exact: true}).click();
+      preview = await previewResponse; plan = await preview.json();
+      if (preview.status() !== 400 || plan?.error !== PARENT_MOVED || attempt === 3) break;
+      const parentAfterRefusal = await parentCursors();
+      this.observation(`${parent.name}-page-pair-preview-retried-${attempt}`, {
+        status: preview.status(),
+        plan,
+        parent_before_try: parentBeforeTry,
+        parent_after_refusal: parentAfterRefusal,
+        parent_cursors_changed: JSON.stringify(parentBeforeTry) !== JSON.stringify(parentAfterRefusal),
+      });
+      await new Promise(resolve => setTimeout(resolve, 2000));
+    }
     if (preview.status() !== 200 || !plan.admitted || !plan.review_pin || plan.conflicts?.length || plan.git_branch !== branch || plan.svn_branch !== `branches/${branch}`) {
       this.observation(`${parent.name}-page-pair-preview-refused`, {status: preview.status(), plan});
       throw new Error(`the page's pair preview did not admit ${branch} (${preview.status()}): ${JSON.stringify(plan).slice(0, 300)}`);
     }
     const publishResponse = reply("publish");
     await dialog.getByRole("button", {name: "Publish reviewed result", exact: true}).click();
-    const published = await publishResponse; let result = await published.json();
+    published = await publishResponse; result = await published.json();
+    if (published.status() === 400 && result?.error === PARENT_BUSY && round < 3) {
+      this.observation(`${parent.name}-page-pair-publish-busy-${round}`, {status: published.status(), result, review_pin: plan.review_pin});
+      if ((await this.repos()).some(row => row.parent_id === parent.id && row.git_branch === branch)) {
+        throw new Error("a publish refused as busy still registered the pair");
+      }
+      await new Promise(resolve => setTimeout(resolve, 3000));
+      continue;
+    }
+    break;
+    }
     if (published.status() !== 200 || result.review_pin !== plan.review_pin || !result.operation_id) {
       this.observation(`${parent.name}-page-pair-publish-refused`, {status: published.status(), result});
       throw new Error(`the page's publish did not keep the reviewed operation (${published.status()}): ${JSON.stringify(result).slice(0, 300)}`);
@@ -1082,6 +1136,17 @@ git -C ${dir} show ${commit}:${rel}
       },
       body,
     });
+    // The daemon answers 200 with triggered=false for a push that matched no
+    // pair. Callers judge the status only, so the answer goes into the
+    // evidence, where a mis-scoped event can be seen.
+    let triggered: unknown = null;
+    let message: unknown = null;
+    try {
+      const answer = JSON.parse(await response.text()) as {triggered?: unknown; message?: unknown} | null;
+      triggered = answer?.triggered ?? null;
+      message = answer?.message ?? null;
+    } catch { /* Not JSON: recorded as triggered=null. */ }
+    this.observation(`git-webhook-${repo.replaceAll("/", "-")}`, {repo, branch, forced, status: response.status, triggered, message});
     return response.status;
   }
 

@@ -188,6 +188,9 @@ pub mod reviewed {
     }
 
     fn git_client(db: &Database, parent: &Repository, workdir: &Path) -> Result<GitClient> {
+        // Heal first: a disabled parent has no scheduler cycle to take a
+        // legacy token out of the origin URL, and the check below refuses it.
+        model::heal_legacy_git_remote(db, parent, workdir)?;
         model::verify_git_remote(workdir, parent)?;
         let git = GitClient::new(workdir)?;
         let state = db.resolve_credential_chain_state(&parent.id, "secret_git_token");
@@ -706,7 +709,12 @@ pub mod reviewed {
                 let output = crate::git::subprocess_auth::git_cli_output(
                     workdir,
                     &["push", &lease, "origin", &refspec],
-                    token.as_deref(),
+                    crate::git::subprocess_auth::GitHttpAuth::for_workdir_push_remote(
+                        workdir,
+                        "origin",
+                        token.as_deref(),
+                    )
+                    .as_ref(),
                 )?;
                 if !output.status.success() {
                     db.hold_svn_to_git_reconciliation(
@@ -1388,6 +1396,8 @@ fn ensure_child_git_workdir(
             plan: None,
         }
     })?;
+    // The token is sent to the origin of the child workdir's `origin` only.
+    let auth = git_client.http_auth_for_remote("origin", token);
     let fetch = crate::git::subprocess_auth::git_cli_output(
         &git_repo_path,
         &[
@@ -1396,7 +1406,7 @@ fn ensure_child_git_workdir(
             "origin",
             &format!("refs/heads/{git_branch}:refs/heads/{git_branch}"),
         ],
-        token,
+        auth.as_ref(),
     )
     .map_err(|e| LatePairPublishRefusal {
         reason: "git_workdir_failed".into(),
@@ -1413,7 +1423,8 @@ fn ensure_child_git_workdir(
     let checkout = crate::git::subprocess_auth::git_cli_output(
         &git_repo_path,
         &["checkout", "-B", git_branch, git_branch],
-        None,
+        // The checkout smudges LFS files and may have to download them.
+        auth.as_ref(),
     )
     .map_err(|e| LatePairPublishRefusal {
         reason: "git_workdir_failed".into(),
@@ -1590,8 +1601,18 @@ async fn replay_pending_git(
         detail: e.to_string(),
         plan: None,
     })?;
-    crate::git::sync_git_http_auth_from_resolution(&git_client, git_workdir, db, &child.id, None)
-        .ok();
+    // The replay holds the pair's resolved token or none: nothing stands in
+    // for it after a read failure or a miss.
+    crate::git::sync_team_git_http_auth_fail_closed(&git_client, db, &child.id).map_err(|e| {
+        LatePairPublishRefusal {
+            reason: "git_workdir_failed".into(),
+            detail: format!(
+                "failed to apply git credentials to child workdir: {}",
+                redact_vcs_error_detail(&e.to_string())
+            ),
+            plan: None,
+        }
+    })?;
     let mut repo_config = app_config.for_pair(child);
     repo_config.svn.url = child.svn_url.clone();
 
