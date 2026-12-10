@@ -63,6 +63,14 @@ RepoSync runs Git with `http.followRedirects=false` and refuses the redirect.
 A pair whose registered URL used to work through a redirect stops with this
 error after an upgrade.
 
+The first clone of a pair refuses a redirect to another host even when the
+pair has no token; that refusal reads `cannot redirect from '...' to '...'`
+and has the same fix.
+
+Git hooks in the bridge checkout do not run on the commands that carry the
+token (fetch, checkout, reset and the like). The pre-push hook that uploads
+Git LFS objects still runs on push.
+
 **Fix**: Register the URL the server redirects to. The usual cases:
 
 - The URL is `http://` and the server redirects to `https://`. Register the
