@@ -980,7 +980,11 @@ async fn an_svn_revision_converts_a_file_git_stored_whole_under_an_lfs_rule_only
             make_git_compare(&pair, "sprite.bin");
         }
         cycle(&pair, 1, 0, &step).await;
-        assert_eq!(paths_changed_by_remote_tip(&pair), [name.clone()], "{step}");
+        assert_eq!(
+            paths_changed_by_remote_tip(&pair),
+            [name.as_str()],
+            "{step}"
+        );
         assert_eq!(remote_blob_id(&pair, "sprite.bin"), whole, "{step}");
         assert_eq!(remote_blob(&pair, "sprite.bin"), bytes, "{step}");
         assert_eq!(get_head_sha(&pair.bridge), remote_tip(&pair), "{step}");
@@ -1894,7 +1898,11 @@ async fn a_held_padded_pointer_is_not_rewritten_by_svn_revisions_carried_meanwhi
         );
         // The SVN revision was carried, as a commit of its own path alone.
         assert_eq!(remote_blob(&pair, &name), content.as_bytes(), "{step}");
-        assert_eq!(paths_changed_by_remote_tip(&pair), [name.clone()], "{step}");
+        assert_eq!(
+            paths_changed_by_remote_tip(&pair),
+            [name.as_str()],
+            "{step}"
+        );
         assert_eq!(svn_youngest(&pair.svn_repo_root), revision, "{step}");
         assert_untouched(&step);
         // A cycle with nothing new from SVN holds again and changes nothing.
@@ -1915,7 +1923,11 @@ async fn a_held_padded_pointer_is_not_rewritten_by_svn_revisions_carried_meanwhi
         commit(&pair, &step);
         make_git_compare(&pair, "padded.bin");
         cycle(&pair, 1, 0, &step).await;
-        assert_eq!(paths_changed_by_remote_tip(&pair), [name], "{step}");
+        assert_eq!(
+            paths_changed_by_remote_tip(&pair),
+            [name.as_str()],
+            "{step}"
+        );
         assert_untouched(&step);
         assert_quiet(&pair, &step).await;
         assert_untouched(&format!("{step}, repeat"));
