@@ -25,6 +25,12 @@
 //! it cannot read or compare, leaves the PID rule above unchanged. A holder
 //! recorded in another PID namespace cannot be proved dead from here: a second
 //! container with the same host name may still be running it.
+//!
+//! A binary that predates the record renews the lease without knowing the
+//! record exists, and on the same PID number (PID 1 in a container) it keeps
+//! the epoch and `acquired_at`. The record is therefore also bound to the
+//! lease row's `updated_at` column, which every such binary sets to the
+//! current time on every lease write: see [`HOLDER_START_STAMP`].
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -253,10 +259,11 @@ struct NativeLease {
 /// The holder's process start time, written by an ordinary claim of a new epoch
 /// and removed by the ordinary release.
 ///
-/// Nothing else touches the row: not a renewal, not authenticated recovery,
+/// Nothing else writes the row: not a renewal, not authenticated recovery,
 /// and not a binary that predates it. It therefore counts only while it names
-/// the current lease's exact acquisition. A row that does not parse, has
-/// another version or carries unknown fields is treated as absent.
+/// the current lease's exact acquisition and is no older than the lease row
+/// (see [`HOLDER_START_STAMP`]). A row that does not parse, has another
+/// version or carries unknown fields is treated as absent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HolderStart {
@@ -272,6 +279,21 @@ struct HolderStart {
 
 const HOLDER_START_VERSION: u8 = 1;
 
+/// The `updated_at` a recording holder gives both the lease row and its start
+/// record, in place of the current time.
+///
+/// A start record is used only while the lease row's `updated_at` is not later
+/// than the record row's. A holder that records its start writes this fixed
+/// value, earlier than any clock reading, to both rows in the transaction that
+/// takes the epoch, and its renewals keep the lease row's `updated_at` as it
+/// was. Every writer that does not maintain the record (each binary older than
+/// the record, authenticated recovery, and a process the record does not
+/// describe) stamps the lease row with the current time, which is later than
+/// this value whatever the clock did in between. Its first lease write thus
+/// makes the record unusable, even when it keeps the epoch, PID, host and
+/// `acquired_at`, and the plain PID rule applies again.
+const HOLDER_START_STAMP: &str = "0001-01-01T00:00:00+00:00";
+
 type OwnStart = (crate::pair_refresh::native_owner::ProcessStartDomain, u64);
 
 /// This process's own start identity, read once. `None` when it cannot be
@@ -286,6 +308,24 @@ fn own_start() -> Option<&'static OwnStart> {
         ))
     })
     .as_ref()
+}
+
+fn row_updated_at(conn: &Connection, key: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT updated_at FROM kv_state WHERE key=?1",
+        [key],
+        |row| row.get(0),
+    )
+    .optional()
+    .ok()?
+}
+
+fn set_lease_row_updated_at(conn: &Connection, updated_at: &str) -> Result<(), DatabaseError> {
+    conn.execute(
+        "UPDATE kv_state SET updated_at=?2 WHERE key=?1",
+        rusqlite::params![LEASE_KEY, updated_at],
+    )?;
+    Ok(())
 }
 
 fn delete_holder_start(conn: &Connection) -> Result<(), DatabaseError> {
@@ -307,8 +347,8 @@ fn delete_lease_and_its_holder_start(
     Ok(())
 }
 
-/// Record this process's start identity for a lease it has just acquired, or
-/// drop an older record when there is nothing sound to record.
+/// Record this process's start identity for a lease it has just acquired and
+/// written, or drop an older record when there is nothing sound to record.
 fn store_holder_start(conn: &Connection, lease: &WriterLease) -> Result<(), DatabaseError> {
     let own = (lease.holder_pid == std::process::id())
         .then(own_start)
@@ -330,33 +370,56 @@ fn store_holder_start(conn: &Connection, lease: &WriterLease) -> Result<(), Data
     conn.execute(
         "INSERT INTO kv_state(key,value,updated_at) VALUES(?1,?2,?3)
          ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
-        rusqlite::params![HOLDER_START_KEY, raw, Utc::now().to_rfc3339()],
+        rusqlite::params![HOLDER_START_KEY, raw, HOLDER_START_STAMP],
     )?;
-    Ok(())
+    set_lease_row_updated_at(conn, HOLDER_START_STAMP)
 }
 
-/// A renewal by the same host and PID keeps the acquisition, so the record
-/// stays bound to the lease. When the renewing process is not the one the
-/// record describes (the same PID number in a later container, which nothing
-/// here can tell apart), the record must not go on describing the lease.
-fn drop_holder_start_of_another_process(
-    conn: &Connection,
-    lease: &WriterLease,
-) -> Result<(), DatabaseError> {
-    if lease.holder_pid != std::process::id() {
-        return Ok(());
+/// The stored lease row's `updated_at`, when the usable start record for the
+/// stored `lease` describes this very process. Never consulted for a lease
+/// held by authenticated recovery.
+fn own_holder_start_binding(conn: &Connection, lease: &WriterLease) -> Option<String> {
+    if lease.holder_pid != std::process::id()
+        || lease.holder_host.starts_with("pair-refresh-native-")
+    {
+        return None;
     }
-    let Some(record) = read_holder_start(conn, lease) else {
-        return Ok(());
-    };
+    let record = read_holder_start(conn, lease)?;
     if own_start() != Some(&(record.domain, record.start_ticks)) {
-        delete_holder_start(conn)?;
+        return None;
     }
-    Ok(())
+    row_updated_at(conn, LEASE_KEY)
 }
 
-/// The start identity recorded for exactly this lease acquisition, if any.
+/// Renew the stored lease `held` as `renewed` (same epoch, holder and
+/// acquisition). Returns whether the start record still describes the holder.
+///
+/// When the record describes this process, the lease row keeps its
+/// `updated_at`, so the record stays bound to the lease and no other row
+/// changes. Otherwise the lease row gets the current time like any write by a
+/// binary without the record, which leaves any record unusable.
+fn renew_stored_lease(
+    conn: &Connection,
+    held: &WriterLease,
+    renewed: &WriterLease,
+) -> Result<bool, DatabaseError> {
+    let binding = own_holder_start_binding(conn, held);
+    write_lease(conn, renewed)?;
+    if let Some(updated_at) = &binding {
+        set_lease_row_updated_at(conn, updated_at)?;
+    }
+    Ok(binding.is_some())
+}
+
+/// The start identity recorded for exactly this stored lease, if any: the
+/// same acquisition, and a record row no older than the lease row.
 fn read_holder_start(conn: &Connection, lease: &WriterLease) -> Option<HolderStart> {
+    let parse = chrono::DateTime::parse_from_rfc3339;
+    let lease_written = parse(&row_updated_at(conn, LEASE_KEY)?).ok()?;
+    let record_written = parse(&row_updated_at(conn, HOLDER_START_KEY)?).ok()?;
+    if lease_written > record_written {
+        return None;
+    }
     let raw: String = conn
         .query_row(
             "SELECT value FROM kv_state WHERE key=?1",
@@ -643,8 +706,9 @@ fn holder_liveness(conn: &Connection, lease: &WriterLease) -> HolderLiveness {
 }
 
 fn renew_lease_tx(tx: &Connection, lease: &WriterLease) -> Result<(), DatabaseError> {
-    write_lease(
+    renew_stored_lease(
         tx,
+        lease,
         &WriterLease {
             version: 1,
             epoch: lease.epoch,
@@ -654,6 +718,7 @@ fn renew_lease_tx(tx: &Connection, lease: &WriterLease) -> Result<(), DatabaseEr
             renewed_at: Utc::now().to_rfc3339(),
         },
     )
+    .map(|_| ())
 }
 
 fn in_use_message(lease: &WriterLease) -> String {
@@ -813,11 +878,15 @@ fn claim_lease_tx(tx: &Connection, host: &str, pid: u32) -> Result<u64, Database
                 epoch: lease.epoch,
                 holder_pid: pid,
                 holder_host: host.into(),
-                acquired_at: lease.acquired_at,
+                acquired_at: lease.acquired_at.clone(),
                 renewed_at: now,
             };
-            write_lease(tx, &renewed)?;
-            drop_holder_start_of_another_process(tx, &renewed)?;
+            // A record that does not describe this process (another PID
+            // namespace, or one a binary without the record has renewed past)
+            // must not come to describe the lease this process now holds.
+            if !renew_stored_lease(tx, &lease, &renewed)? {
+                delete_holder_start(tx)?;
+            }
             return Ok(lease.epoch);
         }
         match liveness {
@@ -1749,6 +1818,322 @@ mod holder_start_tests {
         assert_eq!(stored_record(&ctx.db), before);
         // It names the superseded acquisition, so it says nothing about this lease.
         assert_eq!(read_holder_start(&ctx.db.conn(), &recovery), None);
+        std::mem::forget(guard);
+        clear_process_identity();
+    }
+
+    // ---- The record against a binary that does not know it ----
+
+    fn row_stamp(db: &Database, key: &str) -> Option<String> {
+        row_updated_at(&db.conn(), key)
+    }
+
+    /// The rows exactly as a recording holder with `pid` leaves them when it
+    /// is killed: lease and record carry the fixed stamp.
+    fn leave_recorded_lease(db: &Database, pid: u32, start_ticks: u64) -> WriterLease {
+        let lease = leave_lease(db, pid);
+        put_record(db, &start_record(&lease, start_ticks));
+        db.conn()
+            .execute(
+                "UPDATE kv_state SET updated_at=?1 WHERE key IN (?2,?3)",
+                rusqlite::params![HOLDER_START_STAMP, LEASE_KEY, HOLDER_START_KEY],
+            )
+            .unwrap();
+        lease
+    }
+
+    /// The lease write of every binary older than the start record, as in
+    /// its `write_lease`: the lease value, stamped with that binary's clock.
+    /// It knows no other row.
+    fn write_lease_as_older_binary(db: &Database, lease: &WriterLease, clock: &str) {
+        db.conn()
+            .execute(
+                "INSERT INTO kv_state(key,value,updated_at) VALUES(?1,?2,?3)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                rusqlite::params![LEASE_KEY, serde_json::to_string(lease).unwrap(), clock],
+            )
+            .unwrap();
+    }
+
+    /// Its same-host same-PID renewal: same epoch, same `acquired_at`.
+    fn renew_as_older_binary(db: &Database, clock: &str) -> WriterLease {
+        let held = read_lease(&db.conn()).unwrap().unwrap();
+        let renewed = WriterLease {
+            renewed_at: clock.into(),
+            ..held
+        };
+        write_lease_as_older_binary(db, &renewed, clock);
+        renewed
+    }
+
+    /// The reviewed sequence: a recording holder is killed; a binary without
+    /// the record starts with the same PID number and renews the lease; a
+    /// third process then claims. The older binary is alive, and its start
+    /// time is not the recorded one. That must not read as "PID reused".
+    #[test]
+    fn lease_renewed_by_a_binary_without_the_record_is_refused_while_that_pid_lives() {
+        // Whatever that binary's clock reads: later, earlier than the
+        // acquisition (a clock set back), or the same instant as the last
+        // renewal it replaces.
+        for clock in [
+            Utc::now().to_rfc3339(),
+            "2026-12-01T00:00:06+00:00".to_string(),
+            "2026-12-01T00:00:05+00:00".to_string(),
+            "2026-11-30T23:00:00+00:00".to_string(),
+            "1970-01-01T00:00:00+00:00".to_string(),
+        ] {
+            let ctx = ctx();
+            let mut older = Child::spawn();
+            let earlier_holder_start = process_start_ticks(older.pid()).unwrap() + 1;
+            let left = leave_recorded_lease(&ctx.db, older.pid(), earlier_holder_start);
+            // Until the older binary writes, this is the reused-PID case.
+            assert_eq!(holder_start_matches(&ctx.db.conn(), &left), Some(false));
+            let record = stored_record(&ctx.db);
+
+            let renewed = renew_as_older_binary(&ctx.db, &clock);
+            assert_eq!(renewed.epoch, left.epoch);
+            assert_eq!(renewed.acquired_at, left.acquired_at);
+            // The record row is as it was and names every acquisition field
+            // of the lease, yet it no longer counts.
+            assert_eq!(stored_record(&ctx.db), record, "{clock}");
+            assert_eq!(read_holder_start(&ctx.db.conn(), &renewed), None, "{clock}");
+            assert_refused(&ctx, &renewed);
+            // A further renewal by that binary changes nothing.
+            let again = renew_as_older_binary(&ctx.db, &Utc::now().to_rfc3339());
+            assert_refused(&ctx, &again);
+
+            // The old PID rule: stale once the PID is free.
+            older.stop();
+            let _guard = assert_taken_over(&ctx);
+        }
+    }
+
+    /// The same sequence, with the third process being a recording binary on
+    /// that same PID number: it renews as before and must not bring the
+    /// earlier process's record back into use.
+    #[test]
+    fn same_pid_renewal_after_a_binary_without_the_record_drops_the_stale_record() {
+        let ctx = ctx();
+        let own = process_start_ticks(std::process::id()).unwrap();
+        leave_recorded_lease(&ctx.db, std::process::id(), own + 1);
+        renew_as_older_binary(&ctx.db, &Utc::now().to_rfc3339());
+        let guard = claim_here(&ctx).unwrap();
+        assert_eq!(guard.epoch(), HELD_EPOCH, "a renewal, as before");
+        assert_eq!(stored_record(&ctx.db), None);
+        ctx.db.transaction(require_current).unwrap();
+        assert_eq!(stored_record(&ctx.db), None);
+        assert_ne!(
+            row_stamp(&ctx.db, LEASE_KEY).as_deref(),
+            Some(HOLDER_START_STAMP)
+        );
+        drop(guard);
+        assert!(read_lease(&ctx.db.conn()).unwrap().is_none());
+    }
+
+    #[test]
+    fn new_epoch_taken_by_a_binary_without_the_record_leaves_the_record_ignored() {
+        let ctx = ctx();
+        let mut older = Child::spawn();
+        let earlier_holder_start = process_start_ticks(older.pid()).unwrap() + 1;
+        let left = leave_recorded_lease(&ctx.db, older.pid(), earlier_holder_start);
+        let now = Utc::now().to_rfc3339();
+        for (epoch, acquired_at) in [
+            (left.epoch + 1, now.clone()),
+            // An epoch number can come round again after a clean release.
+            (left.epoch, now.clone()),
+            // Not even the same acquisition instant makes the record count.
+            (left.epoch, left.acquired_at.clone()),
+        ] {
+            let taken = WriterLease {
+                epoch,
+                acquired_at,
+                renewed_at: now.clone(),
+                ..left.clone()
+            };
+            write_lease_as_older_binary(&ctx.db, &taken, &now);
+            assert_eq!(read_holder_start(&ctx.db.conn(), &taken), None);
+            assert_refused(&ctx, &taken);
+        }
+        older.stop();
+        startup_check(&ctx.db).unwrap();
+        let guard = claim_here(&ctx).unwrap();
+        // The next recording holder replaces the left-over record with its own.
+        let current = read_lease(&ctx.db.conn()).unwrap().unwrap();
+        assert_eq!(
+            read_holder_start(&ctx.db.conn(), &current).map(|record| record.start_ticks),
+            process_start_ticks(std::process::id())
+        );
+        drop(guard);
+    }
+
+    fn all_rows(db: &Database) -> Vec<(String, String, String)> {
+        db.conn()
+            .prepare("SELECT key,value,updated_at FROM kv_state ORDER BY key")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// The recording holder's own renewals (heartbeats and a repeated claim)
+    /// keep the record bound to the lease without rewriting it.
+    #[test]
+    fn own_renewals_keep_the_record_usable_and_change_only_the_lease_clock() {
+        let ctx = ctx();
+        let own = process_start_ticks(std::process::id()).unwrap();
+        let guard = claim_here(&ctx).unwrap();
+        let epoch = guard.epoch();
+        let acquired = read_lease(&ctx.db.conn()).unwrap().unwrap();
+        let record = stored_record(&ctx.db).unwrap();
+        assert_eq!(record.1, HOLDER_START_STAMP);
+        assert_eq!(
+            row_stamp(&ctx.db, LEASE_KEY).as_deref(),
+            Some(HOLDER_START_STAMP)
+        );
+        let mut last = acquired.renewed_at.clone();
+        for round in 0..6 {
+            let before = all_rows(&ctx.db);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            if round % 3 == 2 {
+                let again = claim_here(&ctx).unwrap();
+                assert_eq!(again.epoch(), epoch);
+                std::mem::forget(again);
+            } else {
+                ctx.db.transaction(require_current).unwrap();
+            }
+            let lease = read_lease(&ctx.db.conn()).unwrap().unwrap();
+            assert_ne!(lease.renewed_at, last, "round {round} renewed the lease");
+            last = lease.renewed_at.clone();
+            assert!(same_lease_acquisition(&acquired, &lease));
+            // Nothing but the lease value changed: not the record, not the
+            // native row, not the lease row's stamp.
+            let expected: Vec<_> = before
+                .into_iter()
+                .map(|(key, value, updated_at)| {
+                    if key == LEASE_KEY {
+                        (key, serde_json::to_string(&lease).unwrap(), updated_at)
+                    } else {
+                        (key, value, updated_at)
+                    }
+                })
+                .collect();
+            assert_eq!(all_rows(&ctx.db), expected, "round {round}");
+            assert_eq!(
+                read_holder_start(&ctx.db.conn(), &lease).map(|record| record.start_ticks),
+                Some(own)
+            );
+            assert_eq!(holder_start_matches(&ctx.db.conn(), &lease), Some(true));
+        }
+        assert_eq!(stored_record(&ctx.db), Some(record));
+
+        // A genuine live holder is still refused after all those renewals.
+        assert!(matches!(
+            startup_check(&ctx.db).unwrap_err(),
+            DatabaseError::DataDirInUse(_)
+        ));
+        // The holder is killed, and its PID number goes to a process that
+        // started at another time: the record still proves it, so the
+        // claimant takes a new epoch.
+        std::mem::forget(guard);
+        clear_process_identity();
+        ctx.db
+            .conn()
+            .execute(
+                "UPDATE kv_state SET value=json_set(value,'$.start_ticks',?1) WHERE key=?2",
+                rusqlite::params![(own + 1) as i64, HOLDER_START_KEY],
+            )
+            .unwrap();
+        startup_check(&ctx.db).unwrap();
+        let next = claim_here(&ctx).unwrap();
+        assert_eq!(next.epoch(), epoch + 1);
+        drop(next);
+        assert_eq!(stored_record(&ctx.db), None);
+    }
+
+    /// The same for a holder that is another live process: the rows after
+    /// its renewals (lease value renewed, stamps kept) still decide both ways.
+    #[test]
+    fn renewed_recorded_lease_still_tells_a_reused_pid_from_the_live_holder() {
+        let renew_as_recording_holder = |db: &Database| {
+            for second in 6..12 {
+                db.conn()
+                    .execute(
+                        "UPDATE kv_state SET value=json_set(value,'$.renewed_at',?1) WHERE key=?2",
+                        rusqlite::params![format!("2026-12-01T00:00:{second:02}+00:00"), LEASE_KEY],
+                    )
+                    .unwrap();
+            }
+            read_lease(&db.conn()).unwrap().unwrap()
+        };
+        let ctx = ctx();
+        let mut holder = Child::spawn();
+        let actual = process_start_ticks(holder.pid()).unwrap();
+        leave_recorded_lease(&ctx.db, holder.pid(), actual);
+        let lease = renew_as_recording_holder(&ctx.db);
+        assert_refused(&ctx, &lease);
+        leave_recorded_lease(&ctx.db, holder.pid(), actual + 1);
+        renew_as_recording_holder(&ctx.db);
+        let _guard = assert_taken_over(&ctx);
+        holder.stop();
+    }
+
+    #[test]
+    fn record_is_removed_on_ordinary_release_after_renewals() {
+        let ctx = ctx();
+        let guard = claim_here(&ctx).unwrap();
+        for _ in 0..3 {
+            ctx.db.transaction(require_current).unwrap();
+        }
+        assert!(stored_record(&ctx.db).is_some());
+        drop(guard);
+        assert_eq!(stored_record(&ctx.db), None);
+        assert!(read_lease(&ctx.db.conn()).unwrap().is_none());
+        assert!(ctx.db.get_state(NATIVE_LEASE_KEY).unwrap().is_none());
+    }
+
+    /// Authenticated recovery stamps its lease with the clock like a binary
+    /// without the record, and its heartbeat never consults the record.
+    #[test]
+    fn recovery_lease_and_its_heartbeat_leave_no_record_matching() {
+        let ctx = ctx();
+        let guard = claim_here(&ctx).unwrap();
+        let held = read_lease(&ctx.db.conn()).unwrap().unwrap();
+        let record = stored_record(&ctx.db);
+        let native = crate::pair_refresh::native_owner::NativeProcessOwner::capture()
+            .expect("standard Linux native identity");
+        // Even a recovery lease that kept every field the record names.
+        let recovery = WriterLease {
+            epoch: held.epoch + 1,
+            holder_host: "pair-refresh-native-fixture".into(),
+            ..held.clone()
+        };
+        ctx.db
+            .immediate_transaction(|tx| write_lease_requiring_owner(tx, &recovery, Some(&native)))
+            .unwrap();
+        assert_ne!(
+            row_stamp(&ctx.db, LEASE_KEY).as_deref(),
+            Some(HOLDER_START_STAMP)
+        );
+        let mut forged: serde_json::Value = serde_json::from_str(&record.unwrap().0).unwrap();
+        forged["epoch"] = recovery.epoch.into();
+        forged["holder_host"] = recovery.holder_host.clone().into();
+        ctx.db
+            .conn()
+            .execute(
+                "UPDATE kv_state SET value=?1 WHERE key=?2",
+                rusqlite::params![forged.to_string(), HOLDER_START_KEY],
+            )
+            .unwrap();
+        assert_eq!(read_holder_start(&ctx.db.conn(), &recovery), None);
+        let before = stored_record(&ctx.db);
+        ctx.db
+            .immediate_transaction(|tx| renew_lease_tx(tx, &recovery))
+            .unwrap();
+        assert_eq!(stored_record(&ctx.db), before);
+        let renewed = read_lease(&ctx.db.conn()).unwrap().unwrap();
+        assert_eq!(read_holder_start(&ctx.db.conn(), &renewed), None);
+        assert_eq!(own_holder_start_binding(&ctx.db.conn(), &renewed), None);
         std::mem::forget(guard);
         clear_process_identity();
     }
