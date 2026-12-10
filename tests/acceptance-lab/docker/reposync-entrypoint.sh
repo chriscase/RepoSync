@@ -79,8 +79,15 @@ export SVN_CONFIG_DIR=/var/lib/reposync/svn-config
 export TMPDIR=/tmp/reposync-tmp
 
 cd /var/lib/reposync
-exec runuser -u reposync -- env \
+# setpriv replaces this shell with the daemon, so the container's stop signal
+# reaches the daemon itself and it has the whole stop timeout to release the
+# data directory. runuser stays in between as the parent: on SIGTERM it passes
+# the signal on and kills its child with SIGKILL two seconds later, which is
+# less than the daemon needs to stop.
+exec setpriv --reuid=reposync --regid=reposync --init-groups -- env \
   HOME="$HOME" \
+  USER=reposync \
+  LOGNAME=reposync \
   GIT_CONFIG_GLOBAL="$GIT_CONFIG_GLOBAL" \
   GIT_CONFIG_SYSTEM=/dev/null \
   GIT_CONFIG_NOSYSTEM=1 \

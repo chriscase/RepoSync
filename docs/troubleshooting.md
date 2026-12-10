@@ -17,6 +17,71 @@ journalctl -u reposync -n 50 --no-pager
 - Port already in use → check `ss -tlnp | grep 8080`
 - Database permissions → verify `reposync` user owns data directory
 
+### Daemon refuses to start: "Another RepoSync writer holds the data directory"
+
+**Symptom**: the daemon (or a `reposync` command that writes) exits at once with
+
+```
+Another RepoSync writer holds the data directory (host <name>, PID <n>, epoch <e>). ...
+```
+
+**What it means**: only one RepoSync process may write to a data directory. The
+process that writes records its host name, PID and start time in the database
+and removes that record when it stops cleanly (`systemctl stop`, `docker stop`,
+SIGTERM or Ctrl+C). After a crash, a power loss, `kill -9`, or a stop that ran
+out of time, the record stays. The next start reads it and must decide whether
+that process is still running.
+
+**RepoSync recovers on its own** when the record names this host and either:
+
+- no process has that PID any more, or
+- the PID now belongs to a different process. RepoSync compares the start time
+  recorded by the holder with the start time of the process that has the PID
+  now (Linux; same boot and same PID namespace). The log then shows
+  `taking over stale writer fence lease: the holder's PID was reused by another process`.
+
+**RepoSync keeps refusing** whenever the recorded process may still be running:
+
+| Situation | Why it cannot be decided | What to do |
+|---|---|---|
+| The record names this host, the PID exists and has the recorded start time | That is the holder itself | A RepoSync process is running. Stop it first. |
+| The record names this host and the PID exists, but the start times cannot be compared: the record was written by an older RepoSync, on macOS, or in an earlier instance of a container (a restarted container has a new PID namespace) | Only the PID number is known, and here it belongs to some process or thread | Check that nothing else is running (below), then start again. The refusal ends once no process or thread has that PID number: on a host, when the process shown by `ps -p <n>` exits; in a container, on a start where the number is free. |
+| The record names another host | RepoSync cannot look at another machine, and never takes over from one | Stop RepoSync on that host. If the "other host" is this container under an earlier name, see the note on host names below. |
+
+**Check that nothing else is running** before you start again:
+
+```bash
+# On the host named in the message
+pgrep -a reposync
+ps -p <n> -o pid,lstart,args      # what has that PID now
+
+# Containers that mount the same data directory or volume
+docker ps --filter volume=<volume-name>
+```
+
+Also check every other machine that mounts the same storage.
+
+There is no command yet that clears the record by force. If RepoSync still
+refuses after you have confirmed that no other RepoSync process exists
+anywhere, keep the full message and ask for help (see [Getting Help](#getting-help))
+rather than editing the database.
+
+**Prevent it**:
+
+- Let the daemon stop cleanly. It releases the data directory after it has
+  finished or stopped the running sync cycle and import, which can take up to
+  about two minutes. Docker waits 10 seconds by default before it kills the
+  container: set `stop_grace_period: 2m` (Compose) or `docker stop -t 120`.
+- Make sure the stop signal reaches the daemon. Run it as the container's main
+  process, or under an init that forwards signals (`init: true`, `tini`). A
+  wrapper that stays in between can swallow or shorten the stop: `runuser` and
+  `su` kill their child two seconds after SIGTERM. Drop privileges with
+  something that replaces itself with the daemon instead, such as
+  `exec setpriv --reuid=reposync --regid=reposync --init-groups reposync-daemon ...`.
+- Give the container a fixed host name (`hostname: reposync` in Compose). A
+  recreated container otherwise gets a new random host name, and a record left
+  by the previous one then names "another host".
+
 ### SVN authentication failure
 
 **Symptom**: Logs show "SVN authentication failed"
