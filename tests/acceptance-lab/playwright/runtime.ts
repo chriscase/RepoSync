@@ -659,9 +659,20 @@ fi
       if (new URL(response.url()).pathname !== endpoint || response.request().method() !== "POST") return false;
       return response.request().postDataJSON()?.action === action;
     });
-    const previewResponse = reply("preview");
-    await dialog.getByRole("button", {name: "Preview Pair", exact: true}).click();
-    const preview = await previewResponse; const plan = await preview.json();
+    // The parent keeps syncing while the page is open. A preview that
+    // overlaps one of its cycles is refused with this exact message, and the
+    // person presses Preview again. Any other refusal fails at once, and so
+    // does a parent that never holds still for three tries.
+    const PARENT_MOVED = "parent or credential generation changed during preview";
+    let preview, plan: any;
+    for (let attempt = 1; ; attempt++) {
+      const previewResponse = reply("preview");
+      await dialog.getByRole("button", {name: "Preview Pair", exact: true}).click();
+      preview = await previewResponse; plan = await preview.json();
+      if (preview.status() !== 400 || plan?.error !== PARENT_MOVED || attempt === 3) break;
+      this.observation(`${parent.name}-page-pair-preview-retried-${attempt}`, {status: preview.status(), plan});
+      await new Promise(resolve => setTimeout(resolve, 2000));
+    }
     if (preview.status() !== 200 || !plan.admitted || !plan.review_pin || plan.conflicts?.length || plan.git_branch !== branch || plan.svn_branch !== `branches/${branch}`) {
       this.observation(`${parent.name}-page-pair-preview-refused`, {status: preview.status(), plan});
       throw new Error(`the page's pair preview did not admit ${branch} (${preview.status()}): ${JSON.stringify(plan).slice(0, 300)}`);
