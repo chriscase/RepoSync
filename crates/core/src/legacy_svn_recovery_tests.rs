@@ -220,7 +220,9 @@ async fn refuses_changed_uuid_and_same_uuid_replacement_even_with_matching_bytes
             &branch,
         ],
     );
-    assert!(f.verify().await.is_err());
+    // The origin checks are shared with the site verifier, which names this
+    // case. The single-pair command still reports its own fixed sentence.
+    assert_eq!(refusal(f.verify().await), HistoricalVerifyError::SvnHistory);
 }
 
 #[tokio::test]

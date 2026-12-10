@@ -37,6 +37,36 @@ pub(crate) enum RecoveryAction {
         )]
         attest_trusted_backup: bool,
     },
+    /// Verify every registered pair of a stopped legacy installation together, read-only.
+    SitePreview(SiteInputs),
+    /// Recheck the whole site and enroll every pair in one transaction, or none.
+    SiteApply {
+        #[command(flatten)]
+        inputs: SiteInputs,
+        /// Token copied from the reviewed site preview, including its SVN revision and SHA-256 digest.
+        #[arg(long, value_parser = RecoveryText::Digest)]
+        reviewed_digest: String,
+        /// Confirm the old service and other writers acting for this bridge are stopped.
+        #[arg(long, required = true)]
+        confirm_stopped_writers: bool,
+        /// Attest that this is the known-good old installation before replacement.
+        #[arg(long, required = true)]
+        attest_known_good_install: bool,
+    },
+}
+
+/// A whole stopped installation: every pair on one SVN repository and one Git repository.
+#[derive(Debug, Args)]
+pub(crate) struct SiteInputs {
+    /// Team reposync.db from the stopped old installation.
+    #[arg(long)]
+    pub database: PathBuf,
+    /// Complete local bare Git mirror containing every registered branch.
+    #[arg(long)]
+    pub git_mirror: PathBuf,
+    /// Private local review key used for both preview and apply when the old site has no credential review key.
+    #[arg(long)]
+    pub review_key_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -227,6 +257,55 @@ mod tests {
             [restored.as_slice(), &["--attest-known-good-install"]].concat(),
         ] {
             assert!(parse("apply", &incomplete).is_err());
+        }
+    }
+
+    #[test]
+    fn site_actions_take_no_pair_and_apply_requires_every_confirmation() {
+        let site = |action: &str, extra: &[&str]| {
+            let args = [
+                "reposync",
+                "recover-svn-lineage",
+                action,
+                "--database",
+                "reposync.db",
+                "--git-mirror",
+                "/mirror/team",
+            ];
+            Cli::try_parse_from(args.into_iter().chain(extra.iter().copied())).map(|cli| {
+                let Commands::RecoverSvnLineage { action } = cli.command else {
+                    unreachable!()
+                };
+                action
+            })
+        };
+        assert!(matches!(
+            site("site-preview", &[]).unwrap(),
+            RecoveryAction::SitePreview(_)
+        ));
+        for extra in [
+            &["--pair", PAIR][..],
+            &["--reviewed-digest", DIGEST],
+            &BACKUP,
+        ] {
+            assert!(site("site-preview", extra).is_err());
+        }
+        let complete = [APPLY.as_slice(), &["--attest-known-good-install"]].concat();
+        let RecoveryAction::SiteApply {
+            reviewed_digest, ..
+        } = site("site-apply", &complete).unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(reviewed_digest, DIGEST);
+        for incomplete in [
+            APPLY.to_vec(),
+            [&APPLY[..2], &["--attest-known-good-install"]].concat(),
+            [&APPLY[2..], &["--attest-known-good-install"]].concat(),
+            [complete.as_slice(), &BACKUP].concat(),
+            [complete.as_slice(), &["--attest-trusted-backup"]].concat(),
+        ] {
+            assert!(site("site-apply", &incomplete).is_err());
         }
     }
 

@@ -12,6 +12,7 @@ pub mod historical_review_key;
 pub mod historical_transport;
 pub mod import_operations;
 pub mod late_pair_publish_operations;
+pub mod legacy_site_enrollment;
 pub mod lineage_checkpoints;
 pub mod managed_remove;
 mod offline_snapshot;

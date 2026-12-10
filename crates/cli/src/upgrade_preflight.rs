@@ -46,6 +46,9 @@ pub(super) fn run(path: &Path) -> Result<()> {
     }
     if report.needs_review() {
         println!("Keep affected pairs paused. Identify a trusted pre-upgrade SVN backup or dump, its original repository URL and branch creation or copy history through the retained revision. A saved working copy can corroborate the URL and UUID. Match the configured Git ref and full mapped commits to that history.");
+        if report.pairs.iter().filter(|pair| pair.retained).count() > 1 {
+            println!("More than one pair has retained history. While the known-good installation is still stopped and unreplaced, `reposync recover-svn-lineage site-preview` verifies every pair together, including branch pairs whose SVN path was created by `svn copy`.");
+        }
         bail!("Historical evidence requires operator review before incremental sync");
     }
     println!("No retained history found in the inspected database records. Live SVN and Git continuity were outside this check.");

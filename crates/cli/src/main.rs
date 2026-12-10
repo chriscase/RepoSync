@@ -12,6 +12,7 @@ mod status;
 mod svn_hook;
 mod svn_recovery;
 mod svn_recovery_args;
+mod svn_site_recovery;
 mod sync_now_guard;
 mod upgrade_preflight;
 
@@ -183,7 +184,7 @@ async fn main() -> ExitCode {
         // those on stderr so the reviewed evidence remains usable on stdout.
         logging
             .with_env_filter(EnvFilter::new(
-                "warn,reposync_core::legacy_svn_recovery=info",
+                "warn,reposync_core::legacy_svn_recovery=info,reposync_core::legacy_site_recovery=info",
             ))
             .with_writer(std::io::stderr)
             .init();

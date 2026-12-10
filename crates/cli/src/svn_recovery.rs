@@ -16,7 +16,7 @@ use reposync_core::legacy_svn_recovery::{
 use crate::svn_recovery_args::{parse_review_token, RecoveryAction, RecoveryInputs};
 
 impl RecoveryInputs {
-    fn review_key(&self) -> Result<Option<ReviewSessionKey>> {
+    pub(crate) fn review_key(&self) -> Result<Option<ReviewSessionKey>> {
         let Some(path) = &self.review_key_file else {
             return Ok(None);
         };
@@ -132,6 +132,23 @@ pub(crate) async fn run(action: RecoveryAction) -> Result<()> {
             historical_review_key::create(&output)?;
             println!("Private review key created. Use the same file for preview and apply.");
             return Ok(());
+        }
+        RecoveryAction::SitePreview(inputs) => {
+            return crate::svn_site_recovery::run(inputs, None).await
+        }
+        RecoveryAction::SiteApply {
+            inputs,
+            reviewed_digest,
+            confirm_stopped_writers,
+            attest_known_good_install,
+        } => {
+            ensure!(
+                confirm_stopped_writers && attest_known_good_install,
+                "confirm the maintenance window and attest to the known-good installation before applying"
+            );
+            let (floor, sha256) = parse_review_token(&reviewed_digest)
+                .context("expected the complete revision-bound token from site-preview")?;
+            return crate::svn_site_recovery::run(inputs, Some((floor, sha256.to_owned()))).await;
         }
         RecoveryAction::Preview(inputs) => (inputs, None),
         RecoveryAction::Apply {
