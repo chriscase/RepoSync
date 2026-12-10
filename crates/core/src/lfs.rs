@@ -925,7 +925,8 @@ pub const LFS_UNAVAILABLE_ADVICE: &str = "Install git-lfs on the RepoSync host (
 /// turns the object's bytes into the pointer. Where the clean filter would
 /// rewrite the blob itself (a file stored whole under an LFS rule, or pointer
 /// text padded beyond what Git LFS reads), Git may report the untouched file
-/// as modified; [`status_is_only_unfiltered_lfs`] recognises that without
+/// as modified; [`status_is_only_stored_bytes`] recognises that, as it does
+/// for a line-ending rule over a file stored with other line endings, without
 /// running any filter.
 ///
 /// Why these three settings and not `GIT_LFS_SKIP_SMUDGE` or Git LFS's
@@ -1338,19 +1339,27 @@ pub fn checkout_filter_attributes(
 }
 
 /// Whether everything `git status --porcelain -z` reports in the checkout at
-/// `repo_root` is a file under a Git LFS rule that nobody changed.
+/// `repo_root` is a tracked file that holds exactly its committed bytes.
 ///
-/// `git status` compares through the LFS clean filter, and for some blobs the
-/// filter's output is not the blob: a file Git stores whole under an LFS rule
-/// (the rule arrived and the file was not converted in the same commit), or
-/// pointer text of a form the clean filter rewrites. Git then reports the file
-/// as modified in every checkout that has the LFS filters, although nobody
-/// changed it. Such an entry is not a local change, and this is decided
-/// without running any filter: the entry is ` M`, the path's `filter`
-/// attribute is `lfs`, and the working file is a regular file holding exactly
-/// the bytes of the committed blob with the committed executable bit. Any
-/// other entry makes this `false`.
-pub fn status_is_only_unfiltered_lfs(repo_root: &Path, status_z: &[u8]) -> bool {
+/// `git status` compares a working file with its blob through the
+/// conversions the path's attributes ask for (a Git LFS or other clean
+/// filter, a `text` or `eol` rule, `core.autocrlf`). When a rule comes into
+/// force over a file that was stored without it, the conversion's output is
+/// not the blob: a file Git stores whole under an LFS rule, pointer text of a
+/// form the clean filter rewrites, a file stored with CRLF under a later
+/// `eol=lf` rule. Git then reports the file as modified in every checkout,
+/// although nobody changed it, and whether it does so in this checkout
+/// depends on what its stat cache happens to hold (an entry written in the
+/// same second as the index is compared by content, an older one is not).
+///
+/// Such an entry is not a local change, and this is decided from the bytes
+/// alone, without running any filter and whatever the stat cache holds: the
+/// entry is ` M` (the index holds what `HEAD` holds), and the working file is
+/// a regular file holding exactly the bytes of the committed blob with the
+/// committed executable bit. A file with any other byte, another executable
+/// bit, a staged change, an untracked file, a deletion or a type change
+/// makes this `false`.
+pub fn status_is_only_stored_bytes(repo_root: &Path, status_z: &[u8]) -> bool {
     let mut paths = Vec::new();
     for entry in status_z.split(|byte| *byte == 0) {
         if entry.is_empty() {
@@ -1367,9 +1376,6 @@ pub fn status_is_only_unfiltered_lfs(repo_root: &Path, status_z: &[u8]) -> bool 
     if paths.is_empty() {
         return false;
     }
-    let Ok(filters) = checkout_filter_attributes(repo_root, &paths) else {
-        return false;
-    };
     let Ok(repo) = git2::Repository::open(repo_root) else {
         return false;
     };
@@ -1382,9 +1388,6 @@ pub fn status_is_only_unfiltered_lfs(repo_root: &Path, status_z: &[u8]) -> bool 
         .and_then(|config| config.get_bool("core.fileMode"))
         .unwrap_or(true);
     paths.iter().all(|path| {
-        if filters.get(path).map(String::as_str) != Some("lfs") {
-            return false;
-        }
         let Ok(entry) = tree.get_path(Path::new(path)) else {
             return false;
         };
@@ -2195,9 +2198,9 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_unfiltered_lfs_status_compares_bytes_and_the_executable_bit() {
+    fn test_stored_bytes_status_compares_bytes_and_the_executable_bit() {
         use std::os::unix::fs::PermissionsExt;
-        if !git_lfs_available_for_test("test_unfiltered_lfs_status") {
+        if !git_lfs_available_for_test("test_stored_bytes_status") {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -2223,7 +2226,7 @@ mod tests {
                 .stdout
         };
         assert_eq!(status(), b" M whole.bin\0");
-        assert!(status_is_only_unfiltered_lfs(repo, &status()));
+        assert!(status_is_only_stored_bytes(repo, &status()));
         // The same bytes with another executable bit are a change.
         std::fs::set_permissions(
             repo.join("whole.bin"),
@@ -2231,20 +2234,72 @@ mod tests {
         )
         .unwrap();
         assert_eq!(status(), b" M whole.bin\0");
-        assert!(!status_is_only_unfiltered_lfs(repo, &status()));
+        assert!(!status_is_only_stored_bytes(repo, &status()));
         std::fs::set_permissions(
             repo.join("whole.bin"),
             std::fs::Permissions::from_mode(0o644),
         )
         .unwrap();
-        assert!(status_is_only_unfiltered_lfs(repo, &status()));
+        assert!(status_is_only_stored_bytes(repo, &status()));
         // Other bytes, or any other entry, are local work.
         std::fs::write(repo.join("whole.bin"), b"stored whale\n").unwrap();
-        assert!(!status_is_only_unfiltered_lfs(repo, &status()));
+        assert!(!status_is_only_stored_bytes(repo, &status()));
         std::fs::write(repo.join("whole.bin"), b"stored whole\n").unwrap();
         std::fs::write(repo.join("plain.txt"), b"edited\n").unwrap();
-        assert!(!status_is_only_unfiltered_lfs(repo, &status()));
-        assert!(!status_is_only_unfiltered_lfs(repo, b""));
+        assert!(!status_is_only_stored_bytes(repo, &status()));
+        assert!(!status_is_only_stored_bytes(repo, b""));
+    }
+
+    /// A line-ending rule over a file stored with other line endings: Git
+    /// reports the untouched file as modified, and only its bytes decide.
+    #[test]
+    fn test_stored_bytes_status_under_a_line_ending_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        lfs_test_git(repo, &["init", "--quiet"]);
+        lfs_test_git(repo, &["config", "core.autocrlf", "false"]);
+        std::fs::write(repo.join("windows.txt"), b"one\r\ntwo\r\n").unwrap();
+        std::fs::write(repo.join("unix.txt"), b"one\ntwo\n").unwrap();
+        lfs_test_git(repo, &["add", "."]);
+        lfs_test_git(repo, &["commit", "--quiet", "-m", "files"]);
+        std::fs::write(repo.join(".gitattributes"), "*.txt text eol=lf\n").unwrap();
+        lfs_test_git(repo, &["add", ".gitattributes"]);
+        lfs_test_git(repo, &["commit", "--quiet", "-m", "rule"]);
+        let status = || {
+            Command::new("git")
+                .args(["status", "--porcelain", "-z", "--untracked-files=all"])
+                .current_dir(repo)
+                .output()
+                .unwrap()
+                .stdout
+        };
+        // Written again so that Git compares the content whatever its stat
+        // cache held: staged under the rule the file would lose its CRs.
+        std::fs::write(repo.join("windows.txt"), b"one\r\ntwo\r\n").unwrap();
+        assert_eq!(status(), b" M windows.txt\0");
+        assert!(status_is_only_stored_bytes(repo, &status()));
+        // The form the rule asks for is not what is committed: a change.
+        std::fs::write(repo.join("windows.txt"), b"one\ntwo\n").unwrap();
+        assert_eq!(status(), b" M windows.txt\0");
+        assert!(!status_is_only_stored_bytes(repo, &status()));
+        // An edit that keeps the length is a change too.
+        std::fs::write(repo.join("windows.txt"), b"one\r\ntwa\r\n").unwrap();
+        assert_eq!(status(), b" M windows.txt\0");
+        assert!(!status_is_only_stored_bytes(repo, &status()));
+        std::fs::write(repo.join("windows.txt"), b"one\r\ntwo\r\n").unwrap();
+        assert!(status_is_only_stored_bytes(repo, &status()));
+        // Another file really edited, a staged change, an untracked file, a
+        // deletion: each is local work beside the untouched file.
+        std::fs::write(repo.join("unix.txt"), b"one\nedited\n").unwrap();
+        assert!(!status_is_only_stored_bytes(repo, &status()));
+        lfs_test_git(repo, &["add", "unix.txt"]);
+        assert!(!status_is_only_stored_bytes(repo, &status()));
+        lfs_test_git(repo, &["reset", "--quiet", "--hard", "HEAD"]);
+        std::fs::write(repo.join("stray.txt"), b"stray\n").unwrap();
+        assert!(!status_is_only_stored_bytes(repo, &status()));
+        std::fs::remove_file(repo.join("stray.txt")).unwrap();
+        std::fs::remove_file(repo.join("unix.txt")).unwrap();
+        assert!(!status_is_only_stored_bytes(repo, &status()));
     }
 
     #[test]

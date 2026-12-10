@@ -7111,8 +7111,7 @@ impl SyncEngine {
                 "bridge index/worktree could not be inspected",
             )
         })?;
-        if !status.is_empty()
-            && !crate::lfs::status_is_only_unfiltered_lfs(git.repo_path(), &status)
+        if !status.is_empty() && !crate::lfs::status_is_only_stored_bytes(git.repo_path(), &status)
         {
             return Err(reject(
                 "local_dirty",

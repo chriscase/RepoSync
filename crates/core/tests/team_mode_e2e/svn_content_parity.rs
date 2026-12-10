@@ -631,12 +631,13 @@ async fn a_line_ending_only_edit_under_a_git_rule_is_not_recorded_as_synced() {
     assert_eq!(no_target, 0);
 }
 
-/// A line-ending rule that arrives after a CRLF file was stored. The commit
-/// for the revision that adds the rule holds that revision's paths only, so
-/// the engine does not renormalise the CRLF file: Git then reports the file as
-/// changed and the revision is refused, with Git left as it was. The team
-/// stores the file with the rule's line endings by a commit of its own, which
-/// syncs, and the revision then crosses.
+/// A line-ending rule that arrives from SVN after a CRLF file was stored. The
+/// commit for the revision that adds the rule holds that revision's paths
+/// only, so the engine does not renormalise the CRLF file. Git reports that
+/// file as changed, or not, as its stat cache has it; the file holds its
+/// committed bytes, which are SVN's, so the revision crosses either way and
+/// the pair keeps running. The team stores the file with the rule's line
+/// endings by a commit of its own, which syncs.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_line_ending_rule_added_later_does_not_renormalise_a_stored_file() {
     let pair = pair("content-eol-later").await;
@@ -647,57 +648,76 @@ async fn a_line_ending_rule_added_later_does_not_renormalise_a_stored_file() {
     let stored = git_output(&pair.bare, &["rev-parse", "refs/heads/main:windows.txt"]);
 
     put(&pair, ".gitattributes", b"*.txt text eol=lf\n");
-    let revision = commit(&pair, "a line-ending rule over the stored file");
-    let tip = git_output(&pair.bare, &["rev-parse", "refs/heads/main"]);
-    for attempt in ["first", "second"] {
-        let error = pair.engine.run_sync_cycle().await.unwrap_err();
-        assert!(
-            matches!(&error, SyncError::GitError(reposync_core::errors::GitError::ApplyFailed(detail))
-                if detail.contains(&format!("r{revision}"))
-                    && detail.contains("Git would not hold SVN's content")
-                    && detail.contains("the Git checkout differs from the new commit")
-                    && detail.contains("windows.txt")),
-            "{attempt} cycle: unexpected error: {error:?}"
-        );
-        assert_eq!(
-            git_output(&pair.bare, &["rev-parse", "refs/heads/main"]),
-            tip,
-            "{attempt} cycle"
-        );
-        assert_eq!(get_head_sha(&pair.bridge), tip, "{attempt} cycle");
-        assert_eq!(
-            git_output(&pair.bridge, &["status", "--porcelain"]),
-            "",
-            "{attempt} cycle"
-        );
-    }
+    commit(&pair, "a line-ending rule over the stored file");
+    let stats = pair
+        .engine
+        .run_sync_cycle()
+        .await
+        .expect("the rule crosses to Git");
+    assert_eq!((stats.svn_to_git_count, stats.git_to_svn_count), (1, 0));
+    assert_eq!(
+        git_output(
+            &pair.bare,
+            &[
+                "diff-tree",
+                "--no-commit-id",
+                "--name-only",
+                "-r",
+                "refs/heads/main"
+            ]
+        ),
+        ".gitattributes",
+        "the commit holds the revision's path only"
+    );
     assert_eq!(
         git_output(&pair.bare, &["rev-parse", "refs/heads/main:windows.txt"]),
         stored,
         "the stored file was not renormalised"
     );
+    assert_remote_equals_svn(&pair, "rule from SVN");
+    assert_quiet(&pair, "rule from SVN").await;
+    assert_quiet(&pair, "rule from SVN, again").await;
 
     // The team's own commit stores the file as the rule wants it.
     developer_pull(&pair);
-    std::fs::write(pair.developer.join("windows.txt"), "one\ntwo\n").unwrap();
-    git_cli(&pair.developer, &["add", "windows.txt"]);
+    git_cli(&pair.developer, &["add", "--renormalize", "."]);
     git_cli(
         &pair.developer,
         &["commit", "--quiet", "-m", "store LF line endings"],
     );
     developer_push(&pair);
-    let stats = pair
-        .engine
-        .run_sync_cycle()
-        .await
-        .expect("the rule and the normalised file cross");
-    assert_eq!((stats.svn_to_git_count, stats.git_to_svn_count), (1, 1));
-    assert_sides_equal(&pair, "normalised in Git");
+    sync_to_svn(&pair, 1, "normalised in Git").await;
     assert_eq!(
         svn_content_at(&pair, svn_youngest(&pair.svn_repo_root))["windows.txt"],
         b"one\ntwo\n"
     );
     assert_quiet(&pair, "normalised in Git").await;
+}
+
+/// SVN's head and the tip of the Git remote hold the same files, and the
+/// engine's checkout is at that tip. Unlike [`assert_sides_equal`] this does
+/// not ask Git whether the checkout is clean: a file stored before a rule that
+/// converts it may be reported as modified while it holds its committed bytes.
+fn assert_remote_equals_svn(pair: &QualifiedPair, step: &str) {
+    let head = svn_youngest(&pair.svn_repo_root);
+    assert_eq!(
+        svn_content_at(pair, head),
+        tracked_tree_at(&pair.bare, "refs/heads/main"),
+        "after {step}, SVN r{head} and the Git remote differ"
+    );
+    assert_eq!(
+        get_head_sha(&pair.bridge),
+        git_output(&pair.bare, &["rev-parse", "refs/heads/main"]),
+        "after {step}, the engine checkout is not at the remote tip"
+    );
+    // Every tracked file of the checkout holds its committed bytes.
+    for (name, bytes) in tracked_tree_at(&pair.bridge, "HEAD") {
+        assert_eq!(
+            std::fs::read(pair.bridge.join(&name)).unwrap(),
+            bytes,
+            "after {step}, '{name}' in the engine checkout"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2769,4 +2789,120 @@ async fn an_svn_link_named_like_a_git_rules_file_stops_the_pair() {
             "{name}: the checkout is as it was"
         );
     }
+}
+
+/// A line-ending rule that a developer commits in Git after a CRLF file was
+/// stored, without renormalising the file. Git then reports the stored file
+/// as modified in every checkout although nobody changed it: its bytes are
+/// the committed bytes. That is not unpublished local work, so the pair keeps
+/// running: the rule reaches SVN, a later SVN edit of another file crosses
+/// with a commit that holds that file only, and the team's own renormalising
+/// commit crosses to SVN, which then holds LF.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_ending_rule_committed_in_git_over_a_stored_file_does_not_stop_the_pair() {
+    let pair = pair("content-eol-git-rule").await;
+    put(&pair, "windows.txt", b"one\r\ntwo\r\n");
+    put(&pair, "other.md", b"one\n");
+    commit(&pair, "a CRLF file");
+    sync_to_git(&pair, 1, "CRLF file").await;
+    let stored = git_output(&pair.bare, &["rev-parse", "refs/heads/main:windows.txt"]);
+
+    // The rule alone: the stored file is not renormalised.
+    developer_pull(&pair);
+    std::fs::write(pair.developer.join(".gitattributes"), "*.txt text eol=lf\n").unwrap();
+    git_cli(&pair.developer, &["add", ".gitattributes"]);
+    git_cli(
+        &pair.developer,
+        &["commit", "--quiet", "-m", "a line-ending rule"],
+    );
+    developer_push(&pair);
+    let stats = pair
+        .engine
+        .run_sync_cycle()
+        .await
+        .expect("the rule reaches SVN");
+    assert_eq!((stats.svn_to_git_count, stats.git_to_svn_count), (0, 1));
+    assert_remote_equals_svn(&pair, "rule from Git");
+    for attempt in ["first", "second"] {
+        let stats = pair
+            .engine
+            .run_sync_cycle()
+            .await
+            .unwrap_or_else(|error| panic!("{attempt} cycle after the rule: {error}"));
+        assert_eq!(
+            (stats.svn_to_git_count, stats.git_to_svn_count),
+            (0, 0),
+            "{attempt} cycle after the rule"
+        );
+    }
+    let head = svn_youngest(&pair.svn_repo_root);
+    assert_eq!(
+        svn_content_at(&pair, head)["windows.txt"],
+        b"one\r\ntwo\r\n"
+    );
+    assert_eq!(
+        svn_content_at(&pair, head)[".gitattributes"],
+        b"*.txt text eol=lf\n"
+    );
+
+    // An SVN edit of another file crosses, in a commit that holds it alone.
+    svn(&pair, &["update", "--quiet"]);
+    put(&pair, "other.md", b"one\ntwo\n");
+    commit(&pair, "edit the other file");
+    let stats = pair
+        .engine
+        .run_sync_cycle()
+        .await
+        .expect("the SVN edit crosses");
+    assert_eq!((stats.svn_to_git_count, stats.git_to_svn_count), (1, 0));
+    assert_eq!(
+        git_output(
+            &pair.bare,
+            &[
+                "diff-tree",
+                "--no-commit-id",
+                "--name-only",
+                "-r",
+                "refs/heads/main"
+            ]
+        ),
+        "other.md"
+    );
+    assert_eq!(
+        git_output(&pair.bare, &["rev-parse", "refs/heads/main:windows.txt"]),
+        stored,
+        "the stored file was not renormalised by the engine"
+    );
+    assert_remote_equals_svn(&pair, "SVN edit under the rule");
+    let head = svn_youngest(&pair.svn_repo_root);
+    assert_eq!(
+        svn_content_at(&pair, head)["windows.txt"],
+        b"one\r\ntwo\r\n"
+    );
+    assert_quiet(&pair, "SVN edit under the rule").await;
+
+    // A genuine change in the engine checkout is still unpublished local work.
+    std::fs::write(pair.bridge.join("windows.txt"), "one\r\nchanged\r\n").unwrap();
+    let error = pair.engine.run_sync_cycle().await.unwrap_err();
+    assert!(
+        matches!(&error, SyncError::HistoryBlocked { reason, .. } if reason == "local_dirty"),
+        "a modified file must be held: {error:?}"
+    );
+    std::fs::write(pair.bridge.join("windows.txt"), "one\r\ntwo\r\n").unwrap();
+    assert_quiet(&pair, "the checkout holds the committed bytes again").await;
+
+    // The team's renormalising commit crosses to SVN, which then holds LF.
+    developer_pull(&pair);
+    git_cli(&pair.developer, &["add", "--renormalize", "."]);
+    git_cli(
+        &pair.developer,
+        &["commit", "--quiet", "-m", "store LF line endings"],
+    );
+    developer_push(&pair);
+    sync_to_svn(&pair, 1, "renormalised in Git").await;
+    assert_eq!(
+        svn_content_at(&pair, svn_youngest(&pair.svn_repo_root))["windows.txt"],
+        b"one\ntwo\n"
+    );
+    assert_quiet(&pair, "renormalised in Git").await;
 }

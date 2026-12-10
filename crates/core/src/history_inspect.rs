@@ -274,10 +274,11 @@ pub(crate) fn inspect_fetched_history_with_refresh_baseline(
             "bridge index/worktree could not be inspected"
         ),
     };
-    // A file Git stores whole under a Git LFS rule shows as modified without
-    // anyone having changed it; that is the remote's own history, not local work.
-    if !status.stdout.is_empty() && !crate::lfs::status_is_only_unfiltered_lfs(path, &status.stdout)
-    {
+    // A file that holds exactly its committed bytes can show as modified
+    // without anyone having changed it: stored whole under a Git LFS rule, or
+    // with other line endings than a later rule asks for. That is the
+    // remote's own history, not local work.
+    if !status.stdout.is_empty() && !crate::lfs::status_is_only_stored_bytes(path, &status.stdout) {
         blocked!(
             "local_dirty",
             "bridge index or worktree has unpublished changes"

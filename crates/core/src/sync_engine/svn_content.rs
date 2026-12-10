@@ -1219,9 +1219,11 @@ pub(super) fn commit_difference(
 /// other path must be in the commit exactly as in its parent, whatever the working
 /// tree holds.
 ///
-/// A file under a Git LFS rule that the commit did not change may show as modified
-/// without anyone having changed it ([`crate::lfs::status_is_only_unfiltered_lfs`]):
-/// that is tolerated for a path outside the revision, and never for one of its own.
+/// A file the commit did not change may show as modified without anyone having
+/// changed it: one under a Git LFS rule, or under a line-ending rule, that was
+/// stored before the rule ([`crate::lfs::status_is_only_stored_bytes`]). That is
+/// tolerated for a path outside the revision, which holds its committed bytes on
+/// both sides, and never for one of the revision's own.
 pub(super) fn verify_revision_commit(
     repo_path: &Path,
     commit: &str,
@@ -1257,8 +1259,9 @@ pub(super) fn verify_revision_commit(
     checkout_equals_commit(repo_path, &expected)
 }
 
-/// Git reports the checkout equal to its commit, but for files under a Git LFS
-/// rule outside `expected` that nobody changed.
+/// Git reports the checkout equal to its commit, but for files outside
+/// `expected` that hold exactly their committed bytes (Git reports such a file
+/// when a rule that converts it came into force after it was stored).
 fn checkout_equals_commit(repo_path: &Path, expected: &BTreeSet<&str>) -> Result<(), String> {
     let status = git_output(
         repo_path,
@@ -1279,7 +1282,7 @@ fn checkout_equals_commit(repo_path: &Path, expected: &BTreeSet<&str>) -> Result
             .and_then(|path| std::str::from_utf8(path).ok())
             .is_some_and(|path| !expected.contains(path))
     });
-    if outside_revision && crate::lfs::status_is_only_unfiltered_lfs(repo_path, &status) {
+    if outside_revision && crate::lfs::status_is_only_stored_bytes(repo_path, &status) {
         return Ok(());
     }
     Err(format!(
