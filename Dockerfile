@@ -36,6 +36,7 @@ FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     subversion \
     git \
+    git-lfs \
     ca-certificates \
     curl \
     libssl3 \
