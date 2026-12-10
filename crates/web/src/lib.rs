@@ -335,9 +335,7 @@ impl WebServer {
                 listener,
                 app.into_make_service_with_connect_info::<SocketAddr>(),
             )
-            .with_graceful_shutdown(async {
-                tokio::signal::ctrl_c().await.ok();
-            })
+            .with_graceful_shutdown(shutdown_signal())
             .await;
             service.shutdown().await;
             result?;
@@ -431,14 +429,84 @@ impl WebServer {
             listener,
             app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
-        .with_graceful_shutdown(async {
-            // Wait until the process receives a shutdown signal.
-            // The daemon's main.rs drops the web_handle or signals shutdown.
-            tokio::signal::ctrl_c().await.ok();
-        })
+        .with_graceful_shutdown(shutdown_signal())
         .await?;
 
         Ok(())
+    }
+}
+
+/// Resolves when the process is asked to stop: SIGINT (Ctrl+C) or, on Unix,
+/// SIGTERM, which is what `systemctl stop` and `docker stop` send.
+///
+/// The listeners are registered before this returns, so a signal that arrives
+/// before the server first polls the future is not lost. A server that only
+/// listened for SIGINT kept serving after SIGTERM, and the daemon then spent
+/// its whole wait for the web task before it could release the data directory.
+fn shutdown_signal() -> impl std::future::Future<Output = ()> + Send + 'static {
+    #[cfg(unix)]
+    let terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    #[cfg(unix)]
+    let interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+    async move {
+        #[cfg(unix)]
+        {
+            let terminate = async {
+                match terminate {
+                    Some(mut stream) => {
+                        stream.recv().await;
+                    }
+                    None => std::future::pending().await,
+                }
+            };
+            let interrupt = async {
+                match interrupt {
+                    Some(mut stream) => {
+                        stream.recv().await;
+                    }
+                    None => {
+                        tokio::signal::ctrl_c().await.ok();
+                    }
+                }
+            };
+            tokio::select! {
+                _ = terminate => {}
+                _ = interrupt => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::signal::ctrl_c().await.ok();
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod shutdown_signal_tests {
+    /// Sent to this test process itself. Tokio's handler for the signal is
+    /// installed by `shutdown_signal()` first and stays installed, so the
+    /// signal cannot end the test binary.
+    async fn stops_on(signal: libc::c_int) {
+        let stop = super::shutdown_signal();
+        tokio::pin!(stop);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), &mut stop)
+                .await
+                .is_err(),
+            "no signal was sent yet"
+        );
+        // SAFETY: a handler for this signal is installed; kill only queues it.
+        assert_eq!(unsafe { libc::kill(libc::getpid(), signal) }, 0);
+        tokio::time::timeout(std::time::Duration::from_secs(10), &mut stop)
+            .await
+            .expect("the web server's shutdown future resolves on this signal");
+    }
+
+    /// One test, in sequence: each listener also sees the other's signal.
+    #[tokio::test]
+    async fn web_server_shutdown_resolves_on_sigterm_and_on_sigint() {
+        stops_on(libc::SIGTERM).await;
+        stops_on(libc::SIGINT).await;
     }
 }
 

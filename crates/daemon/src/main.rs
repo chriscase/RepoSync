@@ -1018,8 +1018,9 @@ async fn main() -> Result<()> {
         error!("scheduler join unresolved; sync/import registries remain owned, not drained");
     }
 
-    // The web server uses with_graceful_shutdown and will drain connections
-    // when the Tokio runtime shuts down. Give it a moment to finish.
+    // The web server stops accepting on the same SIGTERM/SIGINT and drains its
+    // connections. Give it a moment to finish; a connection that stays open
+    // (a WebSocket) must not hold up release of the data directory.
     match tokio::time::timeout(std::time::Duration::from_secs(5), web_handle).await {
         Ok(Ok(())) => info!("web server stopped gracefully"),
         Ok(Err(e)) => warn!("web server task error: {}", e),
