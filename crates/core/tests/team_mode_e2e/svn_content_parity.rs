@@ -764,17 +764,56 @@ fn enable_lfs(pair: &mut QualifiedPair) {
 /// With Git LFS on, Git's root attributes file is SVN's plus the engine's tracking
 /// lines. Every other path must still equal SVN byte for byte once LFS pointers
 /// are resolved.
+///
+/// The Git side is what the engine published: the tree at the tip of the remote
+/// branch, with each Git LFS pointer replaced by the object the remote's LFS
+/// store holds for it, proven against the pointer's `oid`. It is not read from
+/// the engine's checkout, whose file under an LFS rule may hold either the
+/// object's bytes (after an SVN revision was written there) or the pointer's
+/// (after a reset, which never smudges). That the checkout holds one of the two
+/// is checked for every path as well.
 fn assert_sides_equal_through_lfs(pair: &QualifiedPair, step: &str) -> String {
     let head = svn_youngest(&pair.svn_repo_root);
     let mut svn_side = svn_content_at(pair, head);
     let mut git_side = BTreeMap::new();
-    let names = git_output(&pair.bridge, &["ls-tree", "-r", "--name-only", "HEAD"]);
-    for name in names.lines() {
-        // The checkout holds the real bytes of a file Git stores as a pointer.
-        git_side.insert(
-            name.to_string(),
-            std::fs::read(pair.bridge.join(name)).unwrap(),
+    for (name, blob) in tracked_tree_at(&pair.bare, "refs/heads/main") {
+        let resolved = match reposync_core::lfs::canonical_lfs_pointer(&blob) {
+            Some(pointer) => {
+                let stored = pair
+                    .bare
+                    .join("lfs/objects")
+                    .join(&pointer.oid[..2])
+                    .join(&pointer.oid[2..4])
+                    .join(&pointer.oid);
+                let object = std::fs::read(&stored).unwrap_or_else(|error| {
+                    panic!("after {step}, the Git remote has no LFS object for '{name}': {error}")
+                });
+                assert_eq!(
+                    hex::encode(sha2::Sha256::digest(&object)),
+                    pointer.oid,
+                    "after {step}, the LFS object for '{name}' is not the one its pointer names"
+                );
+                assert_eq!(
+                    object.len() as u64,
+                    pointer.size,
+                    "after {step}, the LFS object for '{name}' has another size than its pointer says"
+                );
+                object
+            }
+            None => {
+                assert!(
+                    !reposync_core::lfs::begins_like_lfs_pointer(&blob),
+                    "after {step}, '{name}' on the Git remote is pointer text Git LFS does not write"
+                );
+                blob.clone()
+            }
+        };
+        let in_checkout = std::fs::read(pair.bridge.join(&name)).unwrap();
+        assert!(
+            in_checkout == resolved || in_checkout == blob,
+            "after {step}, '{name}' in the engine checkout holds neither its content nor its blob"
         );
+        git_side.insert(name, resolved);
     }
     let attributes = String::from_utf8(git_side.remove(".gitattributes").unwrap()).unwrap();
     let from_svn = svn_side
@@ -787,11 +826,33 @@ fn assert_sides_equal_through_lfs(pair: &QualifiedPair, step: &str) -> String {
             "after {step}, SVN's attribute line {line:?} is missing from Git: {attributes}"
         );
     }
-    assert!(svn_side == git_side, "after {step}, the sides differ");
-    assert_eq!(git_output(&pair.bridge, &["status", "--porcelain"]), "");
+    let names: std::collections::BTreeSet<&String> =
+        svn_side.keys().chain(git_side.keys()).collect();
+    let different: Vec<String> = names
+        .into_iter()
+        .filter(|name| svn_side.get(*name) != git_side.get(*name))
+        .map(|name| {
+            format!(
+                "{name}: SVN {} / Git {}",
+                describe(svn_side.get(name)),
+                describe(git_side.get(name))
+            )
+        })
+        .collect();
+    assert!(
+        different.is_empty(),
+        "after {step}, SVN r{head} and the Git remote (through LFS) differ:\n{}",
+        different.join("\n")
+    );
+    assert_eq!(
+        git_output(&pair.bridge, &["status", "--porcelain"]),
+        "",
+        "after {step}, the engine checkout is not clean"
+    );
     assert_eq!(
         get_head_sha(&pair.bridge),
-        git_output(&pair.bare, &["rev-parse", "refs/heads/main"])
+        git_output(&pair.bare, &["rev-parse", "refs/heads/main"]),
+        "after {step}, the engine checkout is not at the remote tip"
     );
     attributes
 }
