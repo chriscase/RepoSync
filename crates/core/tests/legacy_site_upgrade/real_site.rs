@@ -879,7 +879,7 @@ fn pruned_import_records(site: &Site) -> (i64, i64) {
         .unwrap()
 }
 
-const PAIRS: [&str; 4] = ["main", "rel-a", "rel-b", "fix-a"];
+const PAIRS: [&str; 5] = ["main", "rel-a", "rel-b", "fix-a", "ff"];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_trunk_imported_from_years_of_ordinary_history_upgrades_with_its_branches() {
@@ -904,6 +904,25 @@ async fn a_trunk_imported_from_years_of_ordinary_history_upgrades_with_its_branc
         site.svn_commit("main", "b.txt", &format!("after {name}\n"));
         site.legacy_cycle("main");
     }
+    // One more branch, with no work of its own, is fast-forwarded to trunk
+    // in Git while the company merges trunk into it in SVN. Its fork stays
+    // the commit it was created from, behind newer commits it shares with
+    // trunk.
+    site.create_branch_pair("main", "ff");
+    let ff_fork = site.git_tip("ff");
+    site.svn_commit("main", "m1.txt", "trunk work\n");
+    site.legacy_cycle("main");
+    let clone = &site.pair("main").clone;
+    run(
+        "git",
+        Some(clone),
+        &["pull", "-q", "--ff-only", "origin", "main"],
+    );
+    run("git", Some(clone), &["push", "-q", "origin", "main:ff"]);
+    site.svn_work("ff", "merge trunk", |wc| {
+        svn(wc, &["merge", "-q", "^/trunk"]);
+    });
+    site.legacy_cycle("ff");
     // The old service deleted every sync record of that time. The import's
     // mappings stay: one for each of the six imported revisions.
     site.age(120);
@@ -982,6 +1001,10 @@ async fn a_trunk_imported_from_years_of_ordinary_history_upgrades_with_its_branc
             &["src/ver.txt"]
         };
         assert_eq!(proof.fork_keyword_expanded.sample, expected, "{name}");
+        if name == "ff" {
+            assert_eq!(proof.fork_git_sha.as_deref(), Some(ff_fork.as_str()));
+            assert_eq!(proof.git_commits.shared_with_parent, 1);
+        }
         let import = &proof.provenance["import"];
         if name == "main" {
             assert_eq!(import["mapping_count"], 6);
