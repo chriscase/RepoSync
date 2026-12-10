@@ -61,6 +61,15 @@ sn: Missing
 uid: nomail
 userPassword: @@NOMAIL_PASSWORD@@
 
+dn: uid=twomail,ou=people,dc=lab,dc=invalid
+objectClass: inetOrgPerson
+cn: Two Mail
+sn: Mail
+uid: twomail
+mail: twomail.b@lab.invalid
+mail: twomail.a@lab.invalid
+userPassword: @@TWOMAIL_PASSWORD@@
+
 dn: uid=dupmail-a,ou=people,dc=lab,dc=invalid
 objectClass: inetOrgPerson
 cn: Dup A
