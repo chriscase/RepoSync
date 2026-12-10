@@ -20,7 +20,8 @@
 
 use super::svn_content_parity::{
     assert_quiet, assert_sides_equal, binary, commit, developer_commit_all, developer_pull,
-    developer_push, git_mode, pair, put, svn, sync_to_git, sync_to_svn,
+    developer_push, git_mode, mark_svn_revision_handled, pair, put, svn, svn_tree_at, sync_to_git,
+    sync_to_svn,
 };
 use super::*;
 
@@ -861,18 +862,36 @@ async fn svn_externals_on_the_pair_root_and_on_a_new_directory_hold_the_pair() {
         ],
     );
     let revision = commit_ignoring_externals(&pair, "an external on the root");
+    // A Git commit is waiting as well.
+    developer_pull(&pair);
+    pair.developer_commit(
+        "git-side.txt",
+        "written in Git\n",
+        "Git change during the hold",
+    );
+    developer_push(&pair);
     let tip = git_tip(&pair);
     let error = pair.engine.run_sync_cycle().await.unwrap_err();
     assert_held_on_externals(&error, revision, ".");
     assert_eq!(git_tip(&pair), tip);
     assert_eq!(svn_position(&pair), revision - 1);
-
     // Git changes do not cross either while the pair is held: SVN history stays in order.
+    assert_eq!(
+        svn_youngest(&pair.svn_repo_root),
+        revision,
+        "the waiting Git commit was written to SVN during the hold"
+    );
+
     svn(&pair, &["propdel", "--quiet", "svn:externals", "."]);
     commit_ignoring_externals(&pair, "drop the external");
-    let stats = pair.engine.run_sync_cycle().await.unwrap();
-    assert_eq!((stats.svn_to_git_count, stats.git_to_svn_count), (0, 0));
-    assert_sides_equal(&pair, "root external removed");
+    // Released: the waiting Git commit crosses now, after the SVN revisions.
+    sync_to_svn(&pair, 1, "root external removed").await;
+    assert_eq!(
+        svn_tree_at(&pair, svn_youngest(&pair.svn_repo_root))["git-side.txt"].0,
+        b"written in Git\n"
+    );
+    assert_quiet(&pair, "root external removed").await;
+    svn(&pair, &["update", "--quiet"]);
 
     // On a directory added in the same revision, nested below another new directory.
     put(&pair, "vendor/inner/file.txt", b"inner\n");
@@ -906,6 +925,290 @@ async fn svn_externals_on_the_pair_root_and_on_a_new_directory_hold_the_pair() {
     );
 
     keeps_syncing(&pair, "externals-root").await;
+}
+
+/// The error of a cycle whose Git commit SVN's working copy refuses to take.
+fn assert_git_to_svn_refused_on_externals(error: &SyncError) {
+    let text = error.to_string();
+    assert!(
+        text.contains("unsupported SVN external or special node"),
+        "unexpected error: {error:?}"
+    );
+    assert!(!text.contains("svn_externals"), "{text}");
+}
+
+fn externals_held_rows(pair: &QualifiedPair) -> i64 {
+    pair.engine
+        .db()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM audit_log
+             WHERE repo_id = ?1 AND action = 'svn_to_git_externals_held'",
+            rusqlite::params![&pair.repo_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_external_that_is_already_there_holds_only_when_it_changes() {
+    let pair = seeded("op-externals-older").await;
+    svn_remote(&[
+        "mkdir",
+        "--quiet",
+        "--parents",
+        "-m",
+        "a shared library elsewhere",
+        &url(&pair, "shared/lib"),
+    ]);
+    let shared = svn_youngest(&pair.svn_repo_root);
+    sync_nothing_for_git(&pair, shared, Nothing::OutsideThePath, "shared library").await;
+    let feature = branched(&pair).await;
+
+    // The pair's root and one directory below it carry an external from a revision
+    // the engine is told it has already handled: a pair that passed the revision
+    // before the engine looked for externals.
+    svn(&pair, &["update", "--quiet"]);
+    for directory in [".", "src"] {
+        svn(
+            &pair,
+            &[
+                "propset",
+                "--quiet",
+                "svn:externals",
+                "^/shared/lib ext",
+                directory,
+            ],
+        );
+    }
+    let set = commit(&pair, "externals from before");
+    mark_svn_revision_handled(&pair, set);
+    assert_sides_equal(&pair, "older externals");
+
+    // Another property of the same directories changes: alone, then with an edit.
+    svn(&pair, &["propset", "--quiet", "svn:ignore", "*.o", "."]);
+    svn(&pair, &["propset", "--quiet", "svn:ignore", "*.tmp", "src"]);
+    let ignored = commit(&pair, "ignore build output");
+    sync_nothing_for_git(
+        &pair,
+        ignored,
+        Nothing::InsideThePath,
+        "svn:ignore beside an older external",
+    )
+    .await;
+    svn(
+        &pair,
+        &["propset", "--quiet", "svn:ignore", "*.o\n*.a", "."],
+    );
+    put(&pair, "readme.txt", b"edited beside an older external\n");
+    commit(&pair, "ignore more, and an edit");
+    sync_to_git(&pair, 1, "svn:ignore and an edit beside an older external").await;
+
+    // A merge changes svn:mergeinfo on the root, which carries the external.
+    write_in(&feature, "src/feature.c", b"void feature(void) {}\n");
+    let first = commit_in(&feature, "feature work");
+    write_in(&feature, "src/more.c", b"void more(void) {}\n");
+    let second = commit_in(&feature, "more feature work");
+    sync_nothing_for_git(&pair, second, Nothing::OutsideThePath, "branch commits").await;
+    svn(&pair, &["update", "--quiet"]);
+    svn(
+        &pair,
+        &[
+            "merge",
+            "--quiet",
+            "-c",
+            &first.to_string(),
+            "^/branches/feature",
+        ],
+    );
+    commit(&pair, "merge one feature revision");
+    sync_to_git(&pair, 1, "merge beside an older external").await;
+    assert!(has_mergeinfo(&pair));
+    assert_eq!(
+        git_file(&pair, "src/feature.c").unwrap(),
+        b"void feature(void) {}\n"
+    );
+    svn(&pair, &["update", "--quiet"]);
+    svn(
+        &pair,
+        &[
+            "merge",
+            "--quiet",
+            "--record-only",
+            "-c",
+            &second.to_string(),
+            "^/branches/feature",
+        ],
+    );
+    let recorded = commit(&pair, "record a merge");
+    sync_nothing_for_git(
+        &pair,
+        recorded,
+        Nothing::InsideThePath,
+        "merge record beside an older external",
+    )
+    .await;
+    assert_eq!(externals_held_rows(&pair), 0, "nothing was held so far");
+
+    // Git to SVN is refused for as long as the path holds an external.
+    developer_pull(&pair);
+    pair.developer_commit("git-side.txt", "written in Git\n", "a Git change");
+    developer_push(&pair);
+    let head = svn_youngest(&pair.svn_repo_root);
+    let error = pair.engine.run_sync_cycle().await.unwrap_err();
+    assert_git_to_svn_refused_on_externals(&error);
+    assert_eq!(svn_youngest(&pair.svn_repo_root), head);
+    assert_eq!(externals_held_rows(&pair), 0);
+
+    // A revision that changes the value of an external is held, and named.
+    svn(&pair, &["update", "--quiet"]);
+    svn(
+        &pair,
+        &[
+            "propset",
+            "--quiet",
+            "svn:externals",
+            "^/shared/lib other",
+            "src",
+        ],
+    );
+    put(&pair, "readme.txt", b"edited with the changed external\n");
+    let changed = commit(&pair, "point the external elsewhere");
+    let tip = git_tip(&pair);
+    let position = svn_position(&pair);
+    for attempt in ["first", "second"] {
+        let error = pair.engine.run_sync_cycle().await.unwrap_err();
+        assert_held_on_externals(&error, changed, "src");
+        assert!(
+            error
+                .to_string()
+                .contains("sets svn:externals on 'src'. An external"),
+            "only the directory whose external changed is named: {error}"
+        );
+        assert_eq!(git_tip(&pair), tip, "{attempt} cycle: nothing is pushed");
+        assert_eq!(svn_position(&pair), position);
+        assert_eq!(svn_youngest(&pair.svn_repo_root), changed);
+    }
+
+    // Emptying the properties lets SVN to Git continue, but the properties are
+    // still there, so Git to SVN is still refused.
+    for directory in [".", "src"] {
+        svn(
+            &pair,
+            &["propset", "--quiet", "svn:externals", "", directory],
+        );
+    }
+    let _ = std::fs::remove_dir_all(pair.wc.join("ext"));
+    let _ = std::fs::remove_dir_all(pair.wc.join("src/ext"));
+    let _ = std::fs::remove_dir_all(pair.wc.join("src/other"));
+    let emptied = commit(&pair, "empty the externals");
+    let error = pair.engine.run_sync_cycle().await.unwrap_err();
+    assert_git_to_svn_refused_on_externals(&error);
+    assert_eq!(svn_position(&pair), emptied);
+    assert_eq!(svn_youngest(&pair.svn_repo_root), emptied);
+    assert_eq!(
+        git_file(&pair, "readme.txt").unwrap(),
+        b"edited with the changed external\n"
+    );
+
+    // Removing them releases the pair in both directions.
+    for directory in [".", "src"] {
+        svn(&pair, &["propdel", "--quiet", "svn:externals", directory]);
+    }
+    commit(&pair, "drop the externals");
+    sync_to_svn(&pair, 1, "externals removed").await;
+    assert_eq!(
+        svn_tree_at(&pair, svn_youngest(&pair.svn_repo_root))["git-side.txt"].0,
+        b"written in Git\n"
+    );
+    assert_quiet(&pair, "externals removed").await;
+
+    keeps_syncing(&pair, "older-externals").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copied_or_replaced_directory_with_an_external_holds_the_pair() {
+    let pair = seeded("op-externals-copied").await;
+    svn_remote(&[
+        "mkdir",
+        "--quiet",
+        "--parents",
+        "-m",
+        "a shared library elsewhere",
+        &url(&pair, "shared/lib"),
+    ]);
+    let shared = svn_youngest(&pair.svn_repo_root);
+    sync_nothing_for_git(&pair, shared, Nothing::OutsideThePath, "shared library").await;
+    let older_external = |pair: &QualifiedPair| {
+        svn(pair, &["update", "--quiet"]);
+        svn(
+            pair,
+            &[
+                "propset",
+                "--quiet",
+                "svn:externals",
+                "^/shared/lib ext",
+                "src",
+            ],
+        );
+        let set = commit(pair, "an external from before");
+        mark_svn_revision_handled(pair, set);
+        set
+    };
+    let drop_externals = |pair: &QualifiedPair, directories: &[&str]| {
+        svn(pair, &["update", "--quiet"]);
+        for directory in directories {
+            svn(pair, &["propdel", "--quiet", "svn:externals", directory]);
+            let _ = std::fs::remove_dir_all(pair.wc.join(directory).join("ext"));
+        }
+        commit(pair, "drop the externals")
+    };
+
+    // A copy of the directory is a new directory that declares the external.
+    older_external(&pair);
+    svn(&pair, &["cp", "--quiet", "src", "copy"]);
+    let copied = commit(&pair, "copy a directory that has an external");
+    let tip = git_tip(&pair);
+    let error = pair.engine.run_sync_cycle().await.unwrap_err();
+    assert_held_on_externals(&error, copied, "copy");
+    assert_eq!(git_tip(&pair), tip);
+    let dropped = drop_externals(&pair, &["src", "copy"]);
+    pair.engine.run_sync_cycle().await.unwrap();
+    assert_eq!(svn_position(&pair), dropped);
+    assert_sides_equal(&pair, "copy released");
+    assert_eq!(
+        git_file(&pair, "copy/main.c").unwrap(),
+        b"int main(void) { return 0; }\n"
+    );
+    assert_quiet(&pair, "copy released").await;
+
+    // A directory put in the place of itself, with the same external, is new too.
+    let set = older_external(&pair);
+    // One revision deletes the directory and copies it back from the revision before:
+    // no file and no property differs, and only the SVN log shows the replacement.
+    let source = format!("{}/src", pair.svn_url);
+    let output = Command::new("svnmucc")
+        .args(["--non-interactive", "--username", "fixture", "-m"])
+        .args(["replace the directory with itself", "rm", &source])
+        .args(["cp", &set.to_string(), &source, &source])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "svnmucc: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let restored = svn_youngest(&pair.svn_repo_root);
+    let tip = git_tip(&pair);
+    let error = pair.engine.run_sync_cycle().await.unwrap_err();
+    assert_held_on_externals(&error, restored, "src");
+    assert_eq!(git_tip(&pair), tip);
+    drop_externals(&pair, &["src"]);
+    pair.engine.run_sync_cycle().await.unwrap();
+    assert_sides_equal(&pair, "restored directory released");
+    assert_quiet(&pair, "restored directory released").await;
+
+    keeps_syncing(&pair, "copied-externals").await;
 }
 
 // ---------------------------------------------------------------------------

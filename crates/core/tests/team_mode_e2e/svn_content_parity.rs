@@ -1080,7 +1080,7 @@ async fn a_git_edit_without_a_mode_change_leaves_svns_executable_bit() {
     );
 }
 
-fn mark_svn_revision_handled(pair: &QualifiedPair, revision: i64) {
+pub(super) fn mark_svn_revision_handled(pair: &QualifiedPair, revision: i64) {
     pair.engine
         .db()
         .advance_svn_watermark(&pair.repo_id, revision)

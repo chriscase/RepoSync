@@ -1020,18 +1020,30 @@ impl SyncEngine {
     }
 
     /// Stop at a revision that sets `svn:externals` on a directory in the pair's
-    /// path, with the named hold `svn_externals`. The hold lifts once no directory
-    /// in the path declares an external any more: the revision then carries only
-    /// its file changes, like any other.
+    /// path, with the named hold `svn_externals`: the revision adds the property,
+    /// changes its value, or adds a directory that declares one. A revision that
+    /// changes another property of a directory already carrying an external is
+    /// not held. The hold lifts once no directory in the path declares an
+    /// external any more: the revision then carries only its file changes, like
+    /// any other.
     async fn hold_on_svn_externals(
         &self,
         svn: &SvnClient,
         change: &SvnChangeSet,
         changes: &crate::svn::client::SvnRevisionChanges,
     ) -> Result<(), SyncError> {
-        let declared = svn_content::externals_set_by_revision(svn, change.revision, changes)
-            .await
-            .map_err(SyncError::SvnError)?;
+        // The log names a directory the revision put in the place of another; the
+        // content difference shows that as changed properties, or not at all.
+        let new_nodes: std::collections::BTreeSet<&str> = change
+            .changed_files
+            .iter()
+            .filter(|file| file.action == "R" || file.action == "A")
+            .map(|file| file.path.as_str())
+            .collect();
+        let declared =
+            svn_content::externals_set_by_revision(svn, change.revision, changes, &new_nodes)
+                .await
+                .map_err(SyncError::SvnError)?;
         if declared.is_empty() {
             return Ok(());
         }

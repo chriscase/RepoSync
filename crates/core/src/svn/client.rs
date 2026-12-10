@@ -69,9 +69,12 @@ pub struct SvnRevisionChanges {
 }
 
 /// Parse `svn propget svn:externals --xml` into the directories, relative to
-/// `base_url`, that declare a definition. A property that is empty or holds only
-/// comment lines declares nothing.
-pub(crate) fn parse_externals_declared(base_url: &str, xml: &str) -> Result<Vec<String>, SvnError> {
+/// `base_url`, that declare a definition, each with the property's value. A
+/// property that is empty or holds only comment lines declares nothing.
+pub(crate) fn parse_externals_values(
+    base_url: &str,
+    xml: &str,
+) -> Result<Vec<(String, String)>, SvnError> {
     let document =
         roxmltree::Document::parse(xml).map_err(|e| SvnError::XmlParseError(e.to_string()))?;
     if !document.root_element().has_tag_name("properties") {
@@ -80,27 +83,36 @@ pub(crate) fn parse_externals_declared(base_url: &str, xml: &str) -> Result<Vec<
     let base = decoded_url_segments(base_url)?;
     let mut declared = Vec::new();
     for target in document.descendants().filter(|n| n.has_tag_name("target")) {
-        let declares = target
+        let value = target
             .children()
             .filter(|n| n.has_tag_name("property") && n.attribute("name") == Some("svn:externals"))
-            .any(|property| {
-                property.text().unwrap_or("").lines().any(|line| {
+            .map(|property| property.text().unwrap_or(""))
+            .find(|value| {
+                value.lines().any(|line| {
                     let line = line.trim();
                     !line.is_empty() && !line.starts_with('#')
                 })
             });
-        if !declares {
+        let Some(value) = value else {
             continue;
-        }
+        };
         let segments = decoded_url_segments(target.attribute("path").unwrap_or(""))?;
         if segments.len() < base.len() || segments[..base.len()] != base[..] {
             return Err(SvnError::XmlParseError(
                 "SVN property target is outside the synced URL".into(),
             ));
         }
-        declared.push(segments[base.len()..].join("/"));
+        declared.push((segments[base.len()..].join("/"), value.to_string()));
     }
     Ok(declared)
+}
+
+/// The directories of [`parse_externals_values`], without the values.
+pub(crate) fn parse_externals_declared(base_url: &str, xml: &str) -> Result<Vec<String>, SvnError> {
+    Ok(parse_externals_values(base_url, xml)?
+        .into_iter()
+        .map(|(directory, _)| directory)
+        .collect())
 }
 
 /// Parse `svn diff --summarize --xml` for `base_url` into relative entries.
@@ -637,6 +649,45 @@ impl SvnClient {
         args.extend(["--", &peg_url]);
         let output = self.run_svn(&args).await?;
         parse_externals_declared(&self.url, &output)
+    }
+
+    /// The `svn:externals` value the directory `path` (relative to this client's
+    /// URL, `""` for the URL itself) holds at `rev`. `None` when the directory
+    /// declares no external there, or does not exist at that revision.
+    #[instrument(skip(self, path), fields(url = %diagnostic_url(&self.url), rev))]
+    pub async fn externals_value(&self, path: &str, rev: i64) -> Result<Option<String>, SvnError> {
+        let target = repository_url(&self.url, path)?;
+        let peg_url = literal_url(&target, Some(rev))?;
+        let rev_text = rev.to_string();
+        let output = match self
+            .run_svn(&[
+                "proplist",
+                "--verbose",
+                "--xml",
+                "--depth",
+                "empty",
+                "-r",
+                &rev_text,
+                "--",
+                &peg_url,
+            ])
+            .await
+        {
+            Ok(output) => output,
+            // The directory is not there at this revision.
+            Err(SvnError::CommandFailed { stderr, .. })
+                if ["E145000", "E160013", "E200009"]
+                    .iter()
+                    .any(|code| stderr.contains(code)) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(parse_externals_values(&self.url, &output)?
+            .into_iter()
+            .next()
+            .map(|(_, value)| value))
     }
 
     /// Export one file or directory exactly as the repository stores it at
@@ -1662,6 +1713,16 @@ mod tests {
         );
         let outside = r#"<properties><target path="file:///srv/repo/other">
 <property name="svn:externals">x y</property></target></properties>"#;
+        assert_eq!(
+            parse_externals_values("file:///srv/repo one/trunk", xml).unwrap(),
+            [
+                (String::new(), "^/shared/lib ext\n".to_string()),
+                (
+                    "vendor".to_string(),
+                    "-r 5 https://svn.example.invalid/x x".to_string()
+                ),
+            ]
+        );
         assert!(parse_externals_declared("file:///srv/repo/trunk", outside).is_err());
         assert!(parse_externals_declared("file:///srv/repo/trunk", "<diff/>").is_err());
     }

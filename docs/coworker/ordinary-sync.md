@@ -97,7 +97,7 @@ every file, in the form SVN stores them.
 | A file or folder replaced in one SVN revision (deleted and added again) | Git gets the new content. |
 | `svn merge` (a whole branch, one revision, or a reverse merge) | Git gets one ordinary commit with the file changes the merge made. `svn:mergeinfo` stays in SVN only. A revision that records a merge and changes no file makes no Git commit. |
 | An SVN tag or branch copy, or any other revision outside the pair's SVN path | Nothing is written to Git. The audit log gets one `svn_to_git_no_target` row naming the revisions, and the pair goes on syncing. |
-| `svn:externals` | Not carried. A revision that sets `svn:externals` on a folder in the pair's SVN path holds the pair with `svn_externals` until the property is removed in SVN. The import refuses them. |
+| `svn:externals` | Not carried. A revision that sets `svn:externals` on a folder in the pair's SVN path (adds it, changes its value, or adds a folder that has one) holds the pair with `svn_externals` until every such property is removed in SVN with `svn propdel`. While any folder in the path has the property, even an empty one or one from before RepoSync checked, Git commits are not written to SVN (`unsupported SVN external or special node`); SVN revisions that leave the externals alone still cross to Git. The import refuses them. |
 | A link named `.gitignore`, `.gitattributes` or `.gitmodules` | Refused. |
 
 A Git `.gitattributes` rule or a `core.autocrlf` setting that rewrites line
