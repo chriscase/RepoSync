@@ -146,6 +146,14 @@ async fn login(
         };
 
         if let Some(ref ldap_config) = ldap_result {
+            // The stored account is read first, without regard to case, so
+            // the attribute choice can keep what is stored and case variants
+            // of one name reach one row.
+            let (local_user, attribute_context) = ldap_attribute_context(
+                &state.db,
+                username,
+                state.config.identity.email_domain.as_deref(),
+            )?;
             tracing::debug!("login: before LDAP authenticate for '{}'", username);
             tracing::info!(
                 "Attempting LDAP auth for '{}' against {}",
@@ -157,7 +165,7 @@ async fn login(
             // tokio runtime when the LDAP server is slow or unreachable.
             let ldap_auth_result = match tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                ldap_config.authenticate(username, &body.password),
+                ldap_config.authenticate(username, &body.password, &attribute_context),
             )
             .await
             {
@@ -179,48 +187,7 @@ async fn login(
                     let (token, expires_at, user_info) = {
                         let db = &state.db;
 
-                        let local_user = db
-                            .get_user_by_username(username)
-                            .map_err(|e| AppError::Internal(format!("database error: {}", e)))?;
-
-                        let user = if let Some(existing) = local_user {
-                            // Update display_name and email from LDAP
-                            let _ = db.update_user(
-                                &existing.id,
-                                &ldap_user.display_name,
-                                &ldap_user.email,
-                                &existing.role,
-                                existing.enabled,
-                            );
-                            db.get_user(&existing.id)
-                                .map_err(|e| AppError::Internal(format!("database error: {}", e)))?
-                                .unwrap_or(existing)
-                        } else {
-                            // Auto-provision new user from LDAP attributes
-                            let random_hash =
-                                reposync_core::crypto::hash_password(&Uuid::new_v4().to_string())
-                                    .map_err(|e| {
-                                    AppError::Internal(format!("password hashing error: {}", e))
-                                })?;
-
-                            let now = Utc::now().to_rfc3339();
-                            let new_user = reposync_core::models::User {
-                                id: Uuid::new_v4().to_string(),
-                                username: ldap_user.username.clone(),
-                                display_name: ldap_user.display_name.clone(),
-                                email: ldap_user.email.clone(),
-                                password_hash: random_hash,
-                                role: "user".to_string(),
-                                enabled: true,
-                                created_at: now.clone(),
-                                updated_at: now,
-                            };
-
-                            db.insert_user(&new_user).map_err(|e| {
-                                AppError::Internal(format!("database error: {}", e))
-                            })?;
-                            new_user
-                        };
+                        let user = provision_ldap_user(db, local_user, &ldap_user)?;
 
                         if !user.enabled {
                             return Err(AppError::Unauthorized("account is disabled".into()));
@@ -395,6 +362,121 @@ async fn login(
             user: None,
         }))
     }
+}
+
+/// Read the local account for an LDAP login and describe it to the attribute
+/// selection: what is stored, and the identity email domain.
+///
+/// The account is looked up without regard to case. A new account will be
+/// stored under the lower-cased name.
+pub fn ldap_attribute_context(
+    db: &reposync_core::db::Database,
+    username: &str,
+    email_domain: Option<&str>,
+) -> Result<
+    (
+        Option<reposync_core::models::User>,
+        reposync_core::ldap_auth::AttributeContext,
+    ),
+    AppError,
+> {
+    let local_user = db
+        .get_user_by_username_ignore_case(username)
+        .map_err(|e| AppError::Internal(format!("database error: {}", e)))?;
+    let context = reposync_core::ldap_auth::AttributeContext {
+        local_username: local_user
+            .as_ref()
+            .map(|u| u.username.clone())
+            .unwrap_or_else(|| username.to_lowercase()),
+        stored_email: local_user.as_ref().map(|u| u.email.clone()),
+        stored_display_name: local_user.as_ref().map(|u| u.display_name.clone()),
+        email_domain: email_domain.map(str::to_string),
+    };
+    Ok((local_user, context))
+}
+
+/// Create or update the one local account of an authenticated LDAP user and
+/// record every attribute choice in the audit log.
+///
+/// `local_user` is the row [`ldap_attribute_context`] found. An existing row
+/// keeps its name, role and enabled flag. A new row is stored under the
+/// lower-cased login name with role `user`.
+pub fn provision_ldap_user(
+    db: &reposync_core::db::Database,
+    local_user: Option<reposync_core::models::User>,
+    ldap_user: &reposync_core::ldap_auth::LdapUser,
+) -> Result<reposync_core::models::User, AppError> {
+    let database_error = |e| AppError::Internal(format!("database error: {}", e));
+    let update = |existing: reposync_core::models::User| {
+        // Update display_name and email from LDAP
+        let _ = db.update_user(
+            &existing.id,
+            &ldap_user.display_name,
+            &ldap_user.email,
+            &existing.role,
+            existing.enabled,
+        );
+        db.get_user(&existing.id)
+            .map(|found| found.unwrap_or(existing))
+    };
+
+    let user = if let Some(existing) = local_user {
+        update(existing).map_err(database_error)?
+    } else {
+        // Auto-provision new user from LDAP attributes
+        let random_hash = reposync_core::crypto::hash_password(&Uuid::new_v4().to_string())
+            .map_err(|e| AppError::Internal(format!("password hashing error: {}", e)))?;
+
+        let now = Utc::now().to_rfc3339();
+        let new_user = reposync_core::models::User {
+            id: Uuid::new_v4().to_string(),
+            username: ldap_user.username.to_lowercase(),
+            display_name: ldap_user.display_name.clone(),
+            email: ldap_user.email.clone(),
+            password_hash: random_hash,
+            role: "user".to_string(),
+            enabled: true,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+
+        match db.insert_user(&new_user) {
+            Ok(()) => new_user,
+            Err(insert_error) => {
+                // Another login of the same person created the row first.
+                match db
+                    .get_user_by_username_ignore_case(&ldap_user.username)
+                    .map_err(database_error)?
+                {
+                    Some(existing) => update(existing).map_err(database_error)?,
+                    None => return Err(database_error(insert_error)),
+                }
+            }
+        }
+    };
+
+    for choice in &ldap_user.choices {
+        let details = serde_json::json!({
+            "attribute": choice.attribute,
+            "values": choice.values,
+            "chosen": choice.chosen,
+            "reason": choice.reason.as_str(),
+        })
+        .to_string();
+        if let Err(e) = db.insert_audit_log(
+            "ldap_attribute_choice",
+            None,
+            None,
+            None,
+            Some(&user.username),
+            Some(&details),
+            true,
+        ) {
+            tracing::warn!("could not record LDAP attribute choice: {}", e);
+        }
+    }
+
+    Ok(user)
 }
 
 async fn logout(

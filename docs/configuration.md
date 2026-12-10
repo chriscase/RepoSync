@@ -38,11 +38,35 @@ RepoSync is configured via a TOML file, typically at `/etc/reposync/config.toml`
 | Key | Type | Required | Description |
 |-----|------|----------|-------------|
 | `mapping_file` | string | no | Path to the author mapping file, if used. Settings > Identity mappings and the setup wizard write this file (or `identity-mappings.toml` beside the configuration file when it is unset, which the mapper does not read). A running sync picks up a saved change on its next lookup. Saving from the server rewrites the file in its own format, so comments in it are not kept. If the file is deleted, running syncs keep the mappings they loaded until restart. |
-| `email_domain` | string | no | Fallback domain for unmapped users |
+| `email_domain` | string | no | Fallback domain for unmapped users. Also the email of a web account whose LDAP entry has no mail: `username@<email_domain>`. |
 | `ldap_url` | string | no | LDAP server URL for automatic lookup |
 | `ldap_base_dn` | string | no | LDAP base DN for searches |
 | `ldap_bind_dn` | string | no | LDAP bind DN for authentication |
 | `ldap_bind_password_env` | string | no | Environment variable with LDAP bind password |
+
+### LDAP entries with several values, or none
+
+These rules apply to commit identity and to web login with LDAP (configured in
+Settings, not in this file). Details are in
+[identity-mapping.md](identity-mapping.md#entries-with-several-values-or-none).
+
+- Several `mail` values: the lowest value, compared without regard to case. A
+  web account keeps the email it already stores while the directory still
+  lists it. The order the server returns the values in does not matter.
+- No `mail`: web login still succeeds and the email is
+  `username@<email_domain>`, the address commit attribution falls back to.
+  Without `email_domain` the stored email is kept and a new account has an
+  empty email. It is the same whether or not a bind account is configured.
+- Several display names follow the same rule. No display name means the
+  username. No groups means an empty list, and a new account has the role
+  `user`.
+- Web login treats `Alice` and `alice` as one account and stores new accounts
+  lower-cased. Accounts that already differ only by case are both kept: the
+  one spelled as typed is used, otherwise the oldest.
+- When several directory entries carry one email, a Git commit with that
+  email is not attributed to any of them through LDAP.
+- Each choice or fallback at web login is written to the audit log as
+  `ldap_attribute_choice`.
 
 ## [web]
 

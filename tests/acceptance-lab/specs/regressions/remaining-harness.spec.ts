@@ -6,6 +6,7 @@ import {test, expect} from "@playwright/test";
 import {linearReceiptEvidence} from "../../playwright/oracles.ts";
 import {assertCompletedPublishRefusal, assertReplayEndpoints, Lab, loginError, type Pair, type Snap} from "../../playwright/runtime.ts";
 import {labPairKey, requireMergeDagPublished, requireRepeatIdle, runCase} from "../../playwright/handlers.ts";
+import catalog from "../../catalog/operations.json" with {type: "json"};
 
 const initial: Snap = {svn: "1", git: "a".repeat(40), maps: "1", records: "1", watermark: "1", gitWatermark: "a".repeat(40), gitColumn: "a".repeat(40)};
 const pair: Pair = {id: "fixture", name: "fixture", svnUrl: "https://unused/svn/fixture", gitRepo: "lab/fixture"};
@@ -196,6 +197,115 @@ for (const fault of ["none", "schema", "auth", "role", "login"]) {
     else {await expect(run).rejects.toThrow(); expect(disposition).toBe("");}
   });
 }
+
+for (const fault of ["none", "second-user", "flip", "foreign", "role", "case-row", "case-refused", "nomail-refused", "nomail-empty", "nomail-synthesized",
+  "lookup-twomail", "lookup-nomail", "no-audit", "audit-chosen", "late-second-user"]) {
+  test(`duplicate or missing LDAP attributes pass only with one user, one stable email and an agreeing identity: ${fault}`, async () => {
+    let passed = false, enabled = false, reads = 0;
+    const observed: Array<{name: string; data: any}> = [];
+    const users = new Map<string, Array<{id: string; username: string; email: string; role: string}>>();
+    const audit = new Map<string, Array<Record<string, unknown>>>();
+    const typed: string[] = [];
+    const mail = (name: string, attempt: number): string => {
+      if (name === "nomail") return fault === "nomail-empty" ? "" : fault === "nomail-synthesized" ? "nomail@other.invalid" : "nomail@lab.invalid";
+      if (fault === "foreign") return "twomail@other.invalid";
+      return fault === "flip" && attempt === 2 ? "twomail.b@lab.invalid" : "twomail.a@lab.invalid";
+    };
+    const fake: any = {
+      twomailPassword: "synthetic-twomail", nomailPassword: "synthetic-nomail",
+      enableLdap: async () => {enabled = true;},
+      login: async (username: string, password: string) => {
+        expect(enabled).toBe(true);
+        typed.push(username);
+        const name = username.toLowerCase();
+        expect(password).toBe(name === "twomail" ? "synthetic-twomail" : "synthetic-nomail");
+        if (fault === "nomail-refused" && name === "nomail") return {status: 401, json: {error: "fixture refusal"}};
+        if (fault === "case-refused" && username === "TWOMAIL") return {status: 401, json: {error: "fixture refusal"}};
+        const rows = users.get(name) || [];
+        const attempt = typed.filter(item => item.toLowerCase() === name).length;
+        const email = mail(name, attempt);
+        const split = fault === "case-row" && username !== name;
+        let row = split ? undefined : rows[0];
+        if (!row) {
+          row = {id: `id-${username}`, username: split ? username : name, email, role: fault === "role" ? "admin" : "user"};
+          rows.push(row);
+        } else row.email = email;
+        if (fault === "second-user" && attempt === 2) rows.push({id: "id-extra", username: "TwoMail", email, role: "user"});
+        users.set(name, rows);
+        const entries = audit.get(name) || [];
+        if (fault !== "no-audit") {
+          entries.push(name === "nomail"
+            ? {attribute: "email", values: 0, chosen: email, reason: "email_domain_fallback"}
+            : {attribute: "email", values: 2, chosen: fault === "audit-chosen" ? "twomail.b@lab.invalid" : email, reason: attempt === 1 ? "lowest_value" : "kept_stored"});
+        }
+        audit.set(name, entries);
+        return {status: 200, json: {token: `synthetic-token-${typed.length}`, user: {...row}}};
+      },
+      sqlRows: async (sql: string) => {
+        const name = /='(twomail|nomail)'/.exec(sql)?.[1];
+        if (!name) throw new Error(`unexpected query ${sql}`);
+        if (sql.includes("FROM users")) {
+          expect(sql).toContain(`lower(username)='${name}'`);
+          reads++;
+          const rows = (users.get(name) || []).map(row => ({...row}));
+          // The last two reads are the closing count of both names.
+          if (fault === "late-second-user" && name === "twomail" && reads > 4) rows.push({id: "id-late", username: "Twomail", email: "", role: "user"});
+          return rows;
+        }
+        expect(sql).toContain("action='ldap_attribute_choice'");
+        expect(sql).toContain(`author='${name}'`);
+        return (audit.get(name) || []).map(entry => ({details: JSON.stringify(entry)}));
+      },
+      sh: async (service: string, script: string, user: string) => {
+        expect([service, user]).toEqual(["reposync", "reposync"]);
+        const name = /identity lookup (twomail|nomail)$/.exec(script)?.[1];
+        if (!name) throw new Error(`unexpected command ${script}`);
+        const email = fault === `lookup-${name}` ? "someone.else@lab.invalid" : name === "nomail" ? "nomail@lab.invalid" : "twomail.a@lab.invalid";
+        return `SVN user: ${name}\nGit name: ${name}\nGit email: ${email}\n`;
+      },
+      observation: (name: string, data: unknown) => {observed.push({name, data});},
+      pass: () => {passed = true;},
+      gap: () => {throw new Error("the row must not end in a gap");},
+      mark: () => {throw new Error("the row must pass or fail");},
+    };
+    const run = runCase(fake, {id: "LDAP-DUP-OR-MISSING-ATTR", title: "fixture", suite: "full", contract: "SUPPORTED"});
+    if (fault === "none") {
+      await run;
+      expect(passed).toBe(true);
+      expect(typed).toEqual(["twomail", "twomail", "TWOMAIL", "nomail"]);
+      expect(observed).toHaveLength(1);
+      expect(observed[0].name).toBe("ldap-dup-or-missing-attr");
+      expect(observed[0].data.twomail.chosen_email).toBe("twomail.a@lab.invalid");
+      expect(observed[0].data.nomail.chosen_email).toBe("nomail@lab.invalid");
+    } else {
+      await expect(run).rejects.toThrow();
+      expect(passed).toBe(false);
+      expect(observed).toHaveLength(0);
+    }
+  });
+}
+
+test("the fallthrough row still ends in its declared gap after the attribute row was split from it", async () => {
+  let reason = "";
+  const fake: any = {
+    enableLdap: async () => {},
+    sh: async (_service: string, script: string) => {
+      expect(script).toContain("identity lookup nomail");
+      expect(script).toContain("identity lookup dupmail-a");
+      return "No mapping";
+    },
+    gap: (text: string) => {reason = text; throw new Error(text);},
+    pass: () => {throw new Error("fallthrough must not PASS");},
+  };
+  await expect(runCase(fake, {id: "LDAP-FALLTHROUGH", title: "fixture", suite: "full"})).rejects.toThrow("product decision");
+  expect(reason).toContain("Observed: No mapping");
+});
+
+test("the catalog states the decided contract of the duplicate or missing LDAP attribute row", () => {
+  const rows = (catalog as {operations: Array<{id: string; contract: string; supports_workflow: boolean}>}).operations;
+  expect(rows.find(row => row.id === "LDAP-DUP-OR-MISSING-ATTR")).toMatchObject({contract: "SUPPORTED", supports_workflow: true});
+  expect(rows.find(row => row.id === "LDAP-FALLTHROUGH")).toMatchObject({contract: "NEEDS_PRODUCT_DECISION", supports_workflow: false});
+});
 
 for (const fault of ["none", "login", "fresh", "logout", "reuse"]) {
   test(`logout sends the issued token and proves revocation without qualifying expiry: ${fault}`, async () => {

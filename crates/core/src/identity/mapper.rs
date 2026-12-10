@@ -37,6 +37,10 @@ pub struct IdentityMapper {
     mapping_file_path: Option<PathBuf>,
     /// Default email domain for fallback mapping.
     email_domain: Option<String>,
+    /// Email -> SVN username learned from LDAP forward lookups. `None` marks
+    /// an email that two usernames resolved to: it names no one. Kept apart
+    /// from `reverse_cache` so it never replaces a mapping-file entry.
+    ldap_reverse: RwLock<HashMap<String, Option<String>>>,
     /// LDAP resolver (if configured).
     ldap: Option<Arc<RwLock<LdapResolver>>>,
     /// The mapping file version last loaded or attempted, so a lookup can
@@ -113,6 +117,7 @@ impl IdentityMapper {
             reverse_cache: Arc::new(RwLock::new(reverse)),
             mapping_file_path: config.mapping_file.clone(),
             email_domain: config.email_domain.clone(),
+            ldap_reverse: RwLock::new(HashMap::new()),
             ldap,
             loaded_stamp: std::sync::Mutex::new(stamp),
         })
@@ -215,7 +220,16 @@ impl IdentityMapper {
             }
         }
 
-        // 2. Try LDAP reverse lookup.
+        // 2. An email already seen in an LDAP forward lookup, unless two
+        //    usernames resolved to it.
+        if let Ok(learned) = self.ldap_reverse.read() {
+            if let Some(Some(username)) = learned.get(git_email) {
+                debug!(git_email, svn_username = %username, "found in LDAP forward results");
+                return Ok(username.clone());
+            }
+        }
+
+        // 2b. Try LDAP reverse lookup.
         if let Some(ref ldap) = self.ldap {
             let mut resolver = ldap
                 .write()
@@ -293,8 +307,28 @@ impl IdentityMapper {
                 },
             );
         }
-        if let Ok(mut reverse) = self.reverse_cache.write() {
-            reverse.insert(identity.email.clone(), svn_username.to_string());
+        self.learn_ldap_reverse(svn_username, &identity.email);
+    }
+
+    /// Remember which username an LDAP forward lookup gave an email for. A
+    /// second username with the same email makes the email ambiguous.
+    fn learn_ldap_reverse(&self, svn_username: &str, email: &str) {
+        if let Ok(mut learned) = self.ldap_reverse.write() {
+            match learned.get(email) {
+                Some(Some(existing)) if existing != svn_username => {
+                    warn!(
+                        email,
+                        user1 = %existing,
+                        user2 = svn_username,
+                        "two LDAP users share this email; it no longer names either"
+                    );
+                    learned.insert(email.to_string(), None);
+                }
+                Some(_) => {}
+                None => {
+                    learned.insert(email.to_string(), Some(svn_username.to_string()));
+                }
+            }
         }
     }
 }
@@ -400,6 +434,43 @@ email = "alice@example.com"
             .git_to_svn("Random User", "ruser@company.com")
             .unwrap();
         assert_eq!(username, "ruser");
+    }
+
+    #[test]
+    fn an_email_two_ldap_users_resolved_to_names_neither() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("authors.toml");
+        write_test_mapping(&path);
+        let mapper = IdentityMapper::new(&config_with_file(&path)).unwrap();
+
+        let shared = GitIdentity {
+            name: "Dup".into(),
+            email: "ambiguous@example.com".into(),
+        };
+        mapper.add_to_cache("dupmail-a", &shared);
+        assert_eq!(
+            mapper.git_to_svn("Dup", "ambiguous@example.com").unwrap(),
+            "dupmail-a"
+        );
+        mapper.add_to_cache("dupmail-b", &shared);
+        // Neither user is named: the local-part fallback applies.
+        assert_eq!(
+            mapper.git_to_svn("Dup", "ambiguous@example.com").unwrap(),
+            "ambiguous"
+        );
+
+        // An LDAP result never replaces a mapping-file entry for the email.
+        let clash = GitIdentity {
+            name: "Other".into(),
+            email: "john.doe@example.com".into(),
+        };
+        mapper.add_to_cache("other", &clash);
+        assert_eq!(
+            mapper
+                .git_to_svn("John Doe", "john.doe@example.com")
+                .unwrap(),
+            "jdoe"
+        );
     }
 
     #[test]

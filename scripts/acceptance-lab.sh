@@ -357,6 +357,7 @@ mapping = {
     "@@BOB_PASSWORD@@": secrets["BOB_PASSWORD"],
     "@@OBSERVER_PASSWORD@@": secrets["OBSERVER_PASSWORD"],
     "@@NOMAIL_PASSWORD@@": secrets["NOMAIL_PASSWORD"],
+    "@@TWOMAIL_PASSWORD@@": secrets["TWOMAIL_PASSWORD"],
     "@@DUP_PASSWORD@@": secrets["DUP_PASSWORD"],
     "@@SAM_PASSWORD@@": secrets["SAM_PASSWORD"],
 }
@@ -550,6 +551,7 @@ ALICE_PASSWORD=$(new_secret)
 BOB_PASSWORD=$(new_secret)
 OBSERVER_PASSWORD=$(new_secret)
 NOMAIL_PASSWORD=$(new_secret)
+TWOMAIL_PASSWORD=$(new_secret)
 DUP_PASSWORD=$(new_secret)
 SAM_PASSWORD=$(new_secret)
 GITEA_ADMIN_PASSWORD=$(new_secret)

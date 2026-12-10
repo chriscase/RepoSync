@@ -1769,9 +1769,9 @@
       "title": "Duplicate or missing mail, display name, or group attributes",
       "suite": "full",
       "disposition": "execute",
-      "supports_workflow": false,
+      "supports_workflow": true,
       "r_criteria": [],
-      "contract": "NEEDS_PRODUCT_DECISION",
+      "contract": "SUPPORTED",
       "mode": "web",
       "audit_evidence": "NOT_RUN"
     },

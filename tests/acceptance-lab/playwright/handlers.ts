@@ -17,6 +17,88 @@ export function labPairKey(id: string): string {
   return `p${head}`;
 }
 
+// The seed's `twomail` entry lists these two mail values, the higher one first.
+const TWOMAIL_VALUES = ["twomail.a@lab.invalid", "twomail.b@lab.invalid"];
+// daemon.toml.template sets [identity] email_domain = "lab.invalid". An entry
+// without mail is documented to get username@<email_domain>.
+const NOMAIL_FALLBACK = "nomail@lab.invalid";
+
+type LdapAccount = {id: string; username: string; email: string; role: string};
+
+// LDAP-DUP-OR-MISSING-ATTR: one directory entry with two mail values and one
+// with none. Passes only when every login reaches one local user with role
+// `user`, the recorded email never changes and is one of the entry's values
+// (or the documented fallback), commit identity resolves the same address,
+// and the choice is in the audit log.
+async function ldapDupOrMissingAttr(lab: Lab): Promise<void> {
+  const accounts = async (name: string): Promise<LdapAccount[]> => {
+    if (!/^[a-z]+$/.test(name)) throw new Error("invalid account name");
+    const rows = await lab.sqlRows(`SELECT id,username,email,role FROM users WHERE lower(username)='${name}' ORDER BY created_at,id;`);
+    return rows.map(row => ({id: String(row.id), username: String(row.username), email: String(row.email), role: String(row.role)}));
+  };
+  const loginOnce = async (typed: string, name: string, password: string): Promise<LdapAccount> => {
+    const result = await lab.login(typed, password);
+    assertLdapUser(result, name);
+    const user = (result.json as {user: {id?: string; username?: string; email?: string; role?: string}}).user;
+    if (!user.id || typeof user.email !== "string" || user.role !== "user") throw new Error(`${typed} login answered id=${Boolean(user.id)} email=${typeof user.email} role=${user.role}`);
+    const rows = await accounts(name);
+    if (rows.length !== 1) throw new Error(`${typed} login left ${rows.length} local users named ${name}`);
+    const [row] = rows;
+    if (row.id !== user.id || row.username !== name || row.email !== user.email || row.role !== "user") {
+      throw new Error(`${typed} login answer and stored user differ: ${JSON.stringify({answer: user, stored: row})}`);
+    }
+    return row;
+  };
+  const lookupEmail = async (name: string): Promise<string> => {
+    const output = await lab.sh("reposync", `reposync --config /etc/reposync/config.toml identity lookup ${name}`, "reposync");
+    const email = /^Git email: (.*)$/m.exec(output)?.[1]?.trim();
+    if (!email) throw new Error(`identity lookup ${name} resolved no email: ${output.replace(/\s+/g, " ").slice(0, 200)}`);
+    return email;
+  };
+  const choices = async (name: string): Promise<Array<{attribute?: string; values?: number; chosen?: string; reason?: string}>> => {
+    const rows = await lab.sqlRows(`SELECT details FROM audit_log WHERE action='ldap_attribute_choice' AND author='${name}' AND success=1 ORDER BY id;`);
+    return rows.map(row => JSON.parse(String(row.details)));
+  };
+
+  // Two mail values: twice as typed in the directory, once in another case.
+  const twomail: LdapAccount[] = [];
+  for (const typed of ["twomail", "twomail", "TWOMAIL"]) twomail.push(await loginOnce(typed, "twomail", lab.twomailPassword));
+  const chosen = twomail[0].email;
+  if (!TWOMAIL_VALUES.includes(chosen)) throw new Error(`twomail recorded ${chosen}, which is not a mail value of the entry`);
+  for (const [index, row] of twomail.entries()) {
+    if (row.id !== twomail[0].id) throw new Error(`twomail login ${index + 1} reached another local user`);
+    if (row.email !== chosen) throw new Error(`twomail email changed between logins: ${chosen} then ${row.email}`);
+  }
+  const twomailAudit = (await choices("twomail")).filter(entry => entry.attribute === "email");
+  if (twomailAudit.length < twomail.length || twomailAudit.some(entry => entry.values !== TWOMAIL_VALUES.length || entry.chosen !== chosen)) {
+    throw new Error(`twomail attribute choices in the audit log do not match ${twomail.length} logins choosing ${chosen}: ${JSON.stringify(twomailAudit)}`);
+  }
+
+  // No mail: login succeeds with the documented fallback address.
+  const nomail = await loginOnce("nomail", "nomail", lab.nomailPassword);
+  if (nomail.email !== NOMAIL_FALLBACK) throw new Error(`nomail recorded ${JSON.stringify(nomail.email)}, expected ${NOMAIL_FALLBACK}`);
+  const nomailAudit = (await choices("nomail")).filter(entry => entry.attribute === "email");
+  if (!nomailAudit.length || nomailAudit.some(entry => entry.values !== 0 || entry.chosen !== NOMAIL_FALLBACK || entry.reason !== "email_domain_fallback")) {
+    throw new Error(`nomail fallback is not in the audit log: ${JSON.stringify(nomailAudit)}`);
+  }
+
+  // Commit identity resolves the same addresses.
+  const lookups = {twomail: await lookupEmail("twomail"), nomail: await lookupEmail("nomail")};
+  if (lookups.twomail !== chosen) throw new Error(`identity lookup twomail gave ${lookups.twomail}, the stored email is ${chosen}`);
+  if (lookups.nomail !== nomail.email) throw new Error(`identity lookup nomail gave ${lookups.nomail}, the stored email is ${nomail.email}`);
+
+  // Nothing above may have added a second user for either name.
+  const after = {twomail: await accounts("twomail"), nomail: await accounts("nomail")};
+  if (after.twomail.length !== 1 || after.nomail.length !== 1) throw new Error(`local users after all logins: twomail=${after.twomail.length} nomail=${after.nomail.length}`);
+
+  lab.observation("ldap-dup-or-missing-attr", {
+    twomail: {directory_mail_values: TWOMAIL_VALUES, chosen_email: chosen, logins: ["twomail", "twomail", "TWOMAIL"], users: after.twomail, audit: twomailAudit},
+    nomail: {directory_mail_values: [], chosen_email: nomail.email, users: after.nomail, audit: nomailAudit},
+    identity_lookup: lookups,
+  });
+  lab.pass(`twomail recorded ${chosen} on three logins (one in upper case) as one user with role user; nomail logged in as one user with ${nomail.email}; identity lookup agreed for both`);
+}
+
 async function team(lab: Lab): Promise<Pair> {
   return sharedPair(lab, "team");
 }
@@ -2311,7 +2393,11 @@ cat "$output"
         lab.mark("PARTIAL", "valid logout removed a working LDAP session and reuse returned 401; 24-hour expiry and disabled-user revocation were not exercised", "UNQUALIFIED");
         return;
       }
-      if (op.id === "LDAP-DUP-OR-MISSING-ATTR" || op.id === "LDAP-FALLTHROUGH") {
+      if (op.id === "LDAP-DUP-OR-MISSING-ATTR") {
+        await ldapDupOrMissingAttr(lab);
+        return;
+      }
+      if (op.id === "LDAP-FALLTHROUGH") {
         const lookup = await lab.sh("reposync", "reposync --config /etc/reposync/config.toml identity lookup nomail; reposync --config /etc/reposync/config.toml identity lookup dupmail-a", "reposync");
         lab.gap(`ambiguous or missing attributes need a product decision. Observed: ${lookup.replace(/\s+/g, " ").slice(0, 300)}`);
         return;
