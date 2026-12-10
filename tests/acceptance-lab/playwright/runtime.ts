@@ -1533,6 +1533,23 @@ git rev-parse HEAD
     return this.snap(pair);
   }
 
+  // What the daemon said about this pair lately, for a checkpoint that never
+  // came: the job log then names the hold instead of only the timeout.
+  async recentDaemonNotes(pair: Pair): Promise<string> {
+    try {
+      const logs = await exec("docker", ["compose", "-p", this.project, "-f", this.composeFile,
+        "logs", "--no-color", "--since", "3m", "reposync"], {timeout: 10_000, maxBuffer: 8_000_000});
+      const lines = `${logs.stdout}\n${logs.stderr}`.split("\n")
+        .filter(line => /WARN|ERROR|held|hold|refus/i.test(line) || line.includes(pair.id))
+        .slice(-12)
+        .map(line => line.replace(/\u001b\[[0-9;]*m/g, "").slice(0, 500));
+      const audit = await this.sqlRows(`SELECT action,direction,success,substr(details,1,300) AS details FROM audit_log WHERE repo_id='${safe(pair.id, "repo id")}' ORDER BY rowid DESC LIMIT 4;`);
+      return `\nrecent daemon lines:\n${lines.join("\n")}\nlatest audit rows: ${JSON.stringify(audit)}`;
+    } catch (error) {
+      return `\n(recent daemon lines unavailable: ${error})`;
+    }
+  }
+
   async syncGitChange(pair: Pair, script: string): Promise<Snap> {
     const before = await this.snap(pair);
     await this.commitGit(pair, script);
@@ -1545,7 +1562,7 @@ git rev-parse HEAD
       });
     } catch (error) {
       const now = await this.snap(pair);
-      throw new Error(`git checkpoint not observed: svn ${before.svn}->${now.svn} git ${before.git}->${now.git} maps ${before.maps}->${now.maps} records ${before.records}->${now.records} watermark ${before.watermark}->${now.watermark}; ${error}`);
+      throw new Error(`git checkpoint not observed: svn ${before.svn}->${now.svn} git ${before.git}->${now.git} maps ${before.maps}->${now.maps} records ${before.records}->${now.records} watermark ${before.watermark}->${now.watermark}; ${error}${await this.recentDaemonNotes(pair)}`);
     }
     return this.snap(pair);
   }
