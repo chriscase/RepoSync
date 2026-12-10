@@ -267,8 +267,10 @@ the path and the SVN revision or Git commit.
 
 - **"Git would not hold SVN's content"**: a Git attribute or `core.autocrlf`
   rewrites the file when it is committed, usually a `text` or `eol` rule on a
-  file with CRLF line endings. Remove the rule for that path in Git (or change
-  the file in SVN), then let the next cycle retry. Nothing was pushed.
+  file with CRLF line endings. Remove the rule for that path in Git with a team
+  commit, then let the next cycle retry. Changing the file again in SVN does
+  not release the pair, because the stopped revision is still retried first.
+  Nothing was pushed.
   - With **"the Git commit changes '<path>', a path this SVN revision did not
     change"**: the commit RepoSync made for an SVN revision must change
     exactly the paths that revision changed, and it stages only those. Here
