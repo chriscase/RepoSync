@@ -875,7 +875,9 @@ async fn prove(
             let mut first_difference = None;
             let mut below_records = false;
             let mut found = None;
-            let shared = walk.filter(|id| id.as_ref().is_ok_and(|id| parent_history.contains(id)));
+            // A commit that cannot be read is an error, not a commit to pass over.
+            let shared =
+                walk.filter(|id| id.as_ref().map_or(true, |id| parent_history.contains(id)));
             for id in direct.map(Ok).into_iter().chain(shared) {
                 let id = id?;
                 let tree = repo.find_commit(id)?.tree_id();
