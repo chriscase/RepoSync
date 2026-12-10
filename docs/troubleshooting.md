@@ -277,6 +277,28 @@ the path and the SVN revision or Git commit.
     `<data_dir>/repos/<pair id>/git-repo`. The local commit was removed and
     the checkout was put back; the next cycle retries. Do not run Git
     commands in that checkout while the service is running.
+  - With **"the Git checkout differs from the new commit"**: a `text` or `eol`
+    rule came into force over a file that Git already stores with other line
+    endings (a `.gitattributes` revision in SVN, for example, over a file
+    stored with CRLF). The commit RepoSync makes for an SVN revision holds
+    exactly the paths that revision changed, so RepoSync does not renormalise
+    the file the rule now covers; Git reports that file as changed, and the
+    pair stops instead of storing other bytes than SVN holds. The local
+    commit was removed and nothing was pushed. Either commit the file to Git
+    with the line endings the rule asks for (an ordinary team commit, which
+    syncs to SVN; the held revision then crosses on the same cycle), or take
+    the rule out. A team that adds such a rule in Git should commit the
+    normalisation with it (`git add --renormalize .`): a rule pushed without
+    it holds the pair with `local_dirty` on the next cycle.
+- **"a Git submodule"**, or **"was deleted in SVN and is still in the Git
+  commit"** at a path where Git holds a submodule: the SVN revision changes
+  or deletes a file where a Git commit that was skipped put a submodule, or
+  adds a file inside one. A commit made from SVN never adds, removes or
+  changes a submodule entry, so the revision is refused on every cycle and
+  Git is left as it is. Remove or move the submodule with a team commit in
+  Git, or undo the change in SVN. When SVN deletes a whole folder that holds
+  a submodule in Git, the revision syncs: Git loses the files SVN deleted and
+  keeps the submodule entry.
 - **"is a link in SVN; Git reads a file of that name for its own rules"**: SVN
   holds a link named `.gitignore`, `.gitattributes` or `.gitmodules`. Git
   would read the file the link points at, which may be outside the
@@ -399,6 +421,10 @@ the path and the SVN revision or Git commit.
   given when the upload fails before a resumed push (after a
   `push_outcome_uncertain` hold was reconciled): the recorded commit is then
   kept, the branch is not pushed, and the next cycle tries again.
+  When the bridge checkout does not hold the commit the remote branch was at
+  when the push was recorded, that is not an upload failure: the commit is
+  fetched first, and if it still cannot be read the pair is held with
+  `recorded_remote_tip_unavailable` and the push is not attempted.
 - **"git_submodule"**: a Git commit adds a submodule or moves its pointer. The
   message names the path, the Git commit, and the commit the submodule points
   at. Submodules do not cross to SVN and nothing was written. Skip the named

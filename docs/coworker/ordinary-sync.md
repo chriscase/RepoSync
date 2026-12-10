@@ -97,7 +97,7 @@ every file, in the form SVN stores them.
 | Pointer text under a filter other than `lfs`, or a pointer that is cut short | Held with `unsupported_git_semantics`. |
 | Under an LFS rule, a pointer in a form Git LFS accepts and does not write (an old `version` line, no final newline, Windows line endings, blank lines, a size with leading zeros, extension lines) | Held with `lfs_pointer_not_canonical`; nothing is downloaded and SVN never receives pointer text. Skipping the commit releases the pair: the file then stays in Git as it was committed and SVN does not have it, until a later Git commit stores it as an ordinary LFS pointer or a plain file, which is carried. SVN revisions carried to Git meanwhile do not touch it. |
 | Pointer text in a file that no LFS rule covers | Ordinary text, carried both ways as it is. SVN-side pointer text at a path that Git gives to LFS is held with `lfs_pointer_text_in_svn`. |
-| Git submodules | Not carried. A commit that adds a submodule or moves its pointer holds the pair until an operator skips it. |
+| Git submodules | Not carried. A commit that adds a submodule or moves its pointer holds the pair until an operator skips it. An SVN revision never adds, removes or changes a submodule entry in Git: one that changes or deletes a file at a submodule's path, or adds a file inside it, is refused. |
 | `svn copy` of a file or folder, from inside or outside the pair's SVN path | Git gets the copies as new files with the same bytes. Git does not record where they were copied from. |
 | `svn move` or rename | Git gets the old path deleted and the new path added, in one commit. |
 | A file or folder replaced in one SVN revision (deleted and added again) | Git gets the new content. |
@@ -107,7 +107,12 @@ every file, in the form SVN stores them.
 | A link named `.gitignore`, `.gitattributes` or `.gitmodules` | Refused. |
 
 A Git `.gitattributes` rule or a `core.autocrlf` setting that rewrites line
-endings stops the pair instead of syncing different bytes. Git LFS file locks
+endings stops the pair instead of syncing different bytes. The Git commit made
+for an SVN revision holds exactly the paths that revision changed, so a file
+that comes under a `text` or `eol` rule introduced later is not renormalised
+by RepoSync: the pair stops ("the Git checkout differs from the new commit")
+until the team commits the file to Git with the rule's line endings, which
+then syncs, or takes the rule out. Git LFS file locks
 are not used, and a committed `.lfsconfig` does not choose the LFS server. Pairs imported before
 this behaviour hold expanded keywords in Git, and an edit to such a file is
 held. Personal mode, snapshot import, pair refresh and late pairing still refuse
