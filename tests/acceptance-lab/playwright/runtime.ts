@@ -663,14 +663,41 @@ fi
     // overlaps one of its cycles is refused with this exact message, and the
     // person presses Preview again. Any other refusal fails at once, and so
     // does a parent that never holds still for three tries.
+    //
+    // The same message is the refusal for a credential generation change. So
+    // the parent's row is read through the API before each try and again
+    // after a refusal, and the retry's observation records whether its
+    // cursors moved in between: that is the evidence that the refusal was the
+    // parent syncing. A retry whose cursors did not move is still made (the
+    // row can change in a column the API does not show), and the observation
+    // says so.
     const PARENT_MOVED = "parent or credential generation changed during preview";
+    const parentCursors = async () => {
+      const response = await this.api("GET", `/api/repos/${parent.id}`);
+      const row = (response.json ?? {}) as Record<string, unknown>;
+      return {
+        status: response.status,
+        last_svn_rev: row.last_svn_rev ?? null,
+        last_git_sha: row.last_git_sha ?? null,
+        last_sync_at: row.last_sync_at ?? null,
+        updated_at: row.updated_at ?? null,
+      };
+    };
     let preview, plan: any;
     for (let attempt = 1; ; attempt++) {
+      const parentBeforeTry = await parentCursors();
       const previewResponse = reply("preview");
       await dialog.getByRole("button", {name: "Preview Pair", exact: true}).click();
       preview = await previewResponse; plan = await preview.json();
       if (preview.status() !== 400 || plan?.error !== PARENT_MOVED || attempt === 3) break;
-      this.observation(`${parent.name}-page-pair-preview-retried-${attempt}`, {status: preview.status(), plan});
+      const parentAfterRefusal = await parentCursors();
+      this.observation(`${parent.name}-page-pair-preview-retried-${attempt}`, {
+        status: preview.status(),
+        plan,
+        parent_before_try: parentBeforeTry,
+        parent_after_refusal: parentAfterRefusal,
+        parent_cursors_changed: JSON.stringify(parentBeforeTry) !== JSON.stringify(parentAfterRefusal),
+      });
       await new Promise(resolve => setTimeout(resolve, 2000));
     }
     if (preview.status() !== 200 || !plan.admitted || !plan.review_pin || plan.conflicts?.length || plan.git_branch !== branch || plan.svn_branch !== `branches/${branch}`) {
