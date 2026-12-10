@@ -556,42 +556,158 @@ fn git_output(repo_path: &Path, args: &[&str], stdin: Option<&[u8]>) -> std::io:
     Ok(output.stdout)
 }
 
-/// Stage the written files by their literal names, including a name an ignore rule
-/// covers: SVN holds the file, so Git must too.
-pub(super) fn stage_written_paths(
+/// Stage exactly the named paths and nothing else: `remove` leaves the index,
+/// then `add` is staged from the checkout.
+///
+/// The names are data, never patterns or options. Removals are index entries
+/// named on standard input, NUL-separated (`git update-index --force-remove`),
+/// so a name is matched whole and a path Git does not hold is left alone.
+/// Additions are literal pathspecs read the same way, and forced: an ignore
+/// rule in Git must not keep a file SVN holds out of the commit. Removals
+/// come first, so that a path that changes between a file and a directory is
+/// free before its replacement is staged.
+///
+/// No other path is looked at. Whatever else the working tree holds, and
+/// whatever Git's stat cache or a clean filter would make of it, stays out of
+/// the index.
+pub(super) fn stage_exact_paths(
     repo_path: &Path,
-    content: &RevisionContent,
+    remove: &[&str],
+    add: &[&str],
 ) -> std::io::Result<()> {
-    if content.files.is_empty() {
-        return Ok(());
+    let list = |paths: &[&str]| {
+        let mut list = Vec::new();
+        for path in paths {
+            list.extend_from_slice(path.as_bytes());
+            list.push(0);
+        }
+        list
+    };
+    if !remove.is_empty() {
+        git_output(
+            repo_path,
+            &["update-index", "--force-remove", "-z", "--stdin"],
+            Some(&list(remove)),
+        )?;
     }
-    let mut list = Vec::new();
-    for (path, _) in &content.files {
-        list.extend_from_slice(path.as_bytes());
-        list.push(0);
+    if !add.is_empty() {
+        git_output(
+            repo_path,
+            &[
+                "--literal-pathspecs",
+                "add",
+                "--force",
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+            ],
+            Some(&list(add)),
+        )?;
     }
-    git_output(
-        repo_path,
-        &[
-            "--literal-pathspecs",
-            "add",
-            "--force",
-            "--pathspec-from-file=-",
-            "--pathspec-file-nul",
-        ],
-        Some(&list),
-    )?;
     Ok(())
 }
 
-/// Whether the checkout differs from its commit, once the written files are staged.
-pub(super) fn checkout_differs(repo_path: &Path) -> std::io::Result<bool> {
+/// Whether a file or a link, and not a directory, is at `path` in the checkout.
+fn checkout_holds_file(repo_path: &Path, path: &str) -> bool {
+    std::fs::symlink_metadata(repo_path.join(path)).is_ok_and(|meta| !meta.is_dir())
+}
+
+/// Stage what the revision changed, and only that: the files it wrote, the
+/// files it deleted, and the root attributes file when the revision touched it
+/// or `attributes_edited` says the engine wrote a Git LFS rule into it for
+/// this revision. The attributes file is staged as the checkout has it, with
+/// the engine's lines, or removed when the checkout has none.
+pub(super) fn stage_revision_paths(
+    repo_path: &Path,
+    content: &RevisionContent,
+    attributes_edited: bool,
+) -> std::io::Result<()> {
+    let mut remove: Vec<&str> = content.deleted_files.iter().map(String::as_str).collect();
+    let mut add: Vec<&str> = content
+        .written_paths()
+        .filter(|path| *path != ROOT_ATTRIBUTES)
+        .collect();
+    if attributes_edited || content.touches_root_attributes() {
+        if checkout_holds_file(repo_path, ROOT_ATTRIBUTES) {
+            remove.retain(|path| *path != ROOT_ATTRIBUTES);
+            add.push(ROOT_ATTRIBUTES);
+        } else if !remove.contains(&ROOT_ATTRIBUTES) {
+            remove.push(ROOT_ATTRIBUTES);
+        }
+    }
+    stage_exact_paths(repo_path, &remove, &add)
+}
+
+/// Stage decided conflict content: each named path as the checkout now has
+/// it, or its removal where the checkout holds no file there.
+pub(super) fn stage_decided_paths(repo_path: &Path, paths: &[String]) -> std::io::Result<()> {
+    let (add, remove): (Vec<&str>, Vec<&str>) = paths
+        .iter()
+        .map(String::as_str)
+        .partition(|path| checkout_holds_file(repo_path, path));
+    stage_exact_paths(repo_path, &remove, &add)
+}
+
+/// Whether the index differs from the checkout's commit: whether what was
+/// staged leaves anything to commit. The working tree is not consulted.
+pub(super) fn index_differs(repo_path: &Path) -> std::io::Result<bool> {
     Ok(!git_output(
         repo_path,
-        &["status", "--porcelain", "--untracked-files=all"],
+        &["diff", "--cached", "--no-renames", "--name-only", "-z"],
         None,
     )?
     .is_empty())
+}
+
+/// The first path at which `commit`'s tree differs from its parent's and that
+/// is not in `expected`, in words. `None` means the commit changed nothing but
+/// expected paths: every other path holds the entry its parent holds, the same
+/// blob with the same mode.
+///
+/// Trees are compared, not the checkout or the index, and no rename is
+/// inferred: a moved file is one path gone and another one new.
+pub(super) fn unexpected_commit_change(
+    repo_path: &Path,
+    commit: &str,
+    expected: &BTreeSet<&str>,
+) -> Result<Option<String>, String> {
+    let repo = git2::Repository::open(repo_path)
+        .map_err(|error| format!("cannot open the Git checkout: {error}"))?;
+    let commit_object = git2::Oid::from_str(commit)
+        .and_then(|oid| repo.find_commit(oid))
+        .map_err(|error| format!("cannot read Git commit {commit}: {error}"))?;
+    let read = |error: git2::Error| format!("cannot read Git commit {commit}: {error}");
+    let tree = commit_object.tree().map_err(read)?;
+    let parent_tree = match commit_object.parent_count() {
+        0 => None,
+        _ => Some(
+            commit_object
+                .parent(0)
+                .and_then(|parent| parent.tree())
+                .map_err(read)?,
+        ),
+    };
+    let diff = repo
+        .diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)
+        .map_err(|error| format!("cannot compare Git commit {commit} with its parent: {error}"))?;
+    for delta in diff.deltas() {
+        for file in [delta.old_file(), delta.new_file()] {
+            let Some(bytes) = file.path_bytes() else {
+                continue;
+            };
+            let Ok(path) = std::str::from_utf8(bytes) else {
+                return Ok(Some(format!(
+                    "the Git commit changes '{}', a path this SVN revision did not change",
+                    String::from_utf8_lossy(bytes)
+                )));
+            };
+            if !expected.contains(path) {
+                return Ok(Some(format!(
+                    "the Git commit changes '{path}', a path this SVN revision did not change"
+                )));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Whether `blob` is the Git LFS pointer for exactly the exported bytes.
@@ -659,9 +775,8 @@ pub(super) enum LfsCommitRefusal {
 /// `lfs_paths`, the written files Git's attributes give to Git LFS, must be in
 /// the commit as the pointer for exactly the bytes SVN stores. And every regular
 /// file the commit changes on a path under a Git LFS rule, whoever wrote it (an
-/// SVN revision, decided conflict content, or `git add` converting a file Git
-/// still stored whole), must be a complete pointer, or empty, which Git LFS
-/// stores as it is. Each pointer's object must be in the checkout's local LFS
+/// SVN revision or decided conflict content), must be a complete pointer, or
+/// empty, which Git LFS stores as it is. Each pointer's object must be in the checkout's local LFS
 /// store at the pointer's size.
 pub(super) fn committed_lfs_objects(
     repo_path: &Path,
@@ -743,9 +858,10 @@ pub(super) fn committed_lfs_objects(
         local_object(path, &pointer)?;
         oids.insert(pointer.oid);
     }
-    // Everything else the commit changed: decided conflict content, and files
-    // that an LFS rule covers and that Git still stored whole, which `git add`
-    // converts. Their objects go to the remote with the others.
+    // Everything else the commit changed under a Git LFS rule: decided conflict
+    // content, or, for a commit read back without its SVN content (a push that
+    // is resumed), the revision's own files. Their objects go to the remote
+    // with the others.
     let parent_tree = git2::Oid::from_str(commit)
         .and_then(|oid| repo.find_commit(oid))
         .and_then(|commit| commit.parent(0))
@@ -796,6 +912,39 @@ pub(super) fn committed_lfs_objects(
             };
             local_object(&path, &pointer)?;
             oids.insert(pointer.oid);
+        }
+    }
+    Ok(oids.into_iter().collect())
+}
+
+/// The Git LFS objects of every commit that a push of `tip` publishes onto a
+/// remote branch at `published` (empty when the branch does not exist yet):
+/// the commits reachable from `tip` and not from `published`, each read with
+/// [`committed_lfs_objects`]. `Err` carries the reason in words.
+pub(super) fn unpublished_lfs_objects(
+    repo_path: &Path,
+    tip: &str,
+    published: &str,
+) -> Result<Vec<String>, String> {
+    let repo = git2::Repository::open(repo_path)
+        .map_err(|error| format!("cannot open the Git checkout: {error}"))?;
+    let walk_error = |error: git2::Error| format!("cannot list the commits to publish: {error}");
+    let mut walk = repo.revwalk().map_err(walk_error)?;
+    walk.push(git2::Oid::from_str(tip).map_err(walk_error)?)
+        .map_err(walk_error)?;
+    if !published.is_empty() {
+        walk.hide(git2::Oid::from_str(published).map_err(walk_error)?)
+            .map_err(walk_error)?;
+    }
+    let mut oids = BTreeSet::new();
+    for commit in walk {
+        let commit = commit.map_err(walk_error)?.to_string();
+        match committed_lfs_objects(repo_path, &commit, None, &[]) {
+            Ok(found) => oids.extend(found),
+            Err(
+                LfsCommitRefusal::NotPointer(reason)
+                | LfsCommitRefusal::SvnHoldsPointerText(reason),
+            ) => return Err(format!("Git commit {commit}: {reason}")),
         }
     }
     Ok(oids.into_iter().collect())
@@ -937,15 +1086,35 @@ pub(super) fn commit_difference(
 /// Read `commit` and the checkout back against the exported SVN content.
 ///
 /// Returns the first difference in words. `Ok(())` means the commit holds the revision
-/// (see [`commit_difference`]), the checkout holds SVN's bytes, and Git reports the
-/// checkout equal to the commit.
+/// (see [`commit_difference`]), the commit changes no path but the ones the revision
+/// changed (see [`unexpected_commit_change`]), the checkout holds SVN's bytes, and Git
+/// reports the checkout equal to the commit.
+///
+/// `also_changed` names what the engine itself may have changed besides the files
+/// the revision wrote or deleted: paths with decided conflict content, and the root
+/// attributes file when the engine wrote a Git LFS rule for this revision. Every
+/// other path must be in the commit exactly as in its parent, whatever the working
+/// tree holds.
+///
+/// A file under a Git LFS rule that the commit did not change may show as modified
+/// without anyone having changed it ([`crate::lfs::status_is_only_unfiltered_lfs`]):
+/// that is tolerated for a path outside the revision, and never for one of its own.
 pub(super) fn verify_revision_commit(
     repo_path: &Path,
     commit: &str,
     content: &RevisionContent,
     engine_attributes: bool,
+    also_changed: &[String],
 ) -> Result<(), String> {
     if let Some(difference) = commit_difference(repo_path, commit, content, engine_attributes)? {
+        return Err(difference);
+    }
+    let expected: BTreeSet<&str> = content
+        .written_paths()
+        .chain(content.deleted_files.iter().map(String::as_str))
+        .chain(also_changed.iter().map(String::as_str))
+        .collect();
+    if let Some(difference) = unexpected_commit_change(repo_path, commit, &expected)? {
         return Err(difference);
     }
     for (path, node) in &content.files {
@@ -962,22 +1131,38 @@ pub(super) fn verify_revision_commit(
             Err(error) => return Err(format!("'{path}' could not be read back: {error}")),
         }
     }
+    checkout_equals_commit(repo_path, &expected)
+}
+
+/// Git reports the checkout equal to its commit, but for files under a Git LFS
+/// rule outside `expected` that nobody changed.
+fn checkout_equals_commit(repo_path: &Path, expected: &BTreeSet<&str>) -> Result<(), String> {
     let status = git_output(
         repo_path,
-        &["status", "--porcelain", "--untracked-files=no"],
+        &["status", "--porcelain", "-z", "--untracked-files=no"],
         None,
     )
     .map_err(|error| format!("cannot compare the checkout with the new commit: {error}"))?;
-    if !status.is_empty() {
-        return Err(format!(
-            "the Git checkout differs from the new commit: {}",
-            String::from_utf8_lossy(&status)
-                .lines()
-                .next()
-                .unwrap_or_default()
-        ));
+    if status.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let entries: Vec<&[u8]> = status
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    let outside_revision = entries.iter().all(|entry| {
+        entry
+            .get(3..)
+            .and_then(|path| std::str::from_utf8(path).ok())
+            .is_some_and(|path| !expected.contains(path))
+    });
+    if outside_revision && crate::lfs::status_is_only_unfiltered_lfs(repo_path, &status) {
+        return Ok(());
+    }
+    Err(format!(
+        "the Git checkout differs from the new commit: {}",
+        String::from_utf8_lossy(entries.first().copied().unwrap_or_default())
+    ))
 }
 
 #[cfg(test)]
@@ -1053,11 +1238,11 @@ mod tests {
         assert!(difference.is_some(), "a mode-only change is a difference");
         let mut created = WrittenPaths::default();
         write_revision_content(repo.path(), &content, &mut created).unwrap();
-        stage_written_paths(repo.path(), &content).unwrap();
-        assert!(checkout_differs(repo.path()).unwrap());
+        stage_revision_paths(repo.path(), &content, false).unwrap();
+        assert!(index_differs(repo.path()).unwrap());
         git(repo.path(), &["commit", "-q", "-m", "from svn"]);
         let commit = git(repo.path(), &["rev-parse", "HEAD"]);
-        verify_revision_commit(repo.path(), &commit, &content, false).unwrap();
+        verify_revision_commit(repo.path(), &commit, &content, false, &[]).unwrap();
         let listing = git(repo.path(), &["ls-tree", "HEAD"]);
         assert!(listing
             .lines()
@@ -1222,10 +1407,10 @@ mod tests {
         assert!(std::fs::symlink_metadata(repo.path().join("was-link"))
             .unwrap()
             .is_file());
-        stage_written_paths(repo.path(), &content).unwrap();
+        stage_revision_paths(repo.path(), &content, false).unwrap();
         git(repo.path(), &["commit", "-q", "-m", "links"]);
         let commit = git(repo.path(), &["rev-parse", "HEAD"]);
-        verify_revision_commit(repo.path(), &commit, &content, false).unwrap();
+        verify_revision_commit(repo.path(), &commit, &content, false, &[]).unwrap();
         let listing = git(repo.path(), &["ls-tree", "-r", "HEAD"]);
         for name in ["dir/link", "absolute", "was-file"] {
             assert!(
@@ -1292,5 +1477,219 @@ mod tests {
         let mut created = WrittenPaths::default();
         assert!(write_revision_content(repo.path(), &content, &mut created).is_err());
         assert!(!outside.path().join("escaped.txt").exists());
+    }
+
+    fn tree_entry(repo: &Path, rev: &str, path: &str) -> String {
+        git(repo, &["ls-tree", rev, "--", &format!(":(literal){path}")])
+    }
+
+    /// A revision that deletes files, removes a directory and adds files with
+    /// awkward names stages exactly those paths. Everything else the checkout
+    /// holds (an edited tracked file, an untracked file, a file whose name is
+    /// a pattern that would match others) stays out of the commit.
+    #[test]
+    fn staging_takes_exactly_the_paths_the_revision_changed() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        std::fs::create_dir_all(root.join("gone dir/sub")).unwrap();
+        for (path, bytes) in [
+            ("gone dir/a.txt", "a\n"),
+            ("gone dir/sub/b.txt", "b\n"),
+            ("-old", "dash\n"),
+            ("a1.txt", "one\n"),
+            ("ab.txt", "two\n"),
+            ("bystander.txt", "as committed\n"),
+            ("was-file", "file\n"),
+        ] {
+            std::fs::write(root.join(path), bytes).unwrap();
+        }
+        git(root, &["add", "--all"]);
+        git(root, &["commit", "-q", "-m", "seed"]);
+        let parent = git(root, &["rev-parse", "HEAD"]);
+
+        // Not the revision's: a tracked file somebody edited, and a stray file.
+        std::fs::write(root.join("bystander.txt"), "edited in the checkout\n").unwrap();
+        std::fs::write(root.join("stray.txt"), "untracked\n").unwrap();
+
+        let odd = [
+            "-n",
+            "--all",
+            "a*.txt",
+            "sp ace/[x]?.txt",
+            "!bang #hash",
+            "caf\u{e9}/na\u{ef}ve \u{2603}.txt",
+            "was-file/now-inside.txt",
+        ];
+        let files: Vec<(&str, &[u8])> = odd.iter().map(|path| (*path, &b"new\n"[..])).collect();
+        let mut content = content_of(tempfile::tempdir().unwrap(), &files);
+        content.deleted_files = vec![
+            "gone dir/a.txt".to_string(),
+            "gone dir/sub/b.txt".to_string(),
+            "-old".to_string(),
+            "was-file".to_string(),
+            "never-in-git.txt".to_string(),
+        ];
+        content.deleted_dirs = vec!["gone dir/sub".to_string(), "gone dir".to_string()];
+        let mut created = WrittenPaths::default();
+        write_revision_content(root, &content, &mut created).unwrap();
+        stage_revision_paths(root, &content, false).unwrap();
+        assert!(index_differs(root).unwrap());
+        git(root, &["commit", "-q", "-m", "from svn"]);
+        let commit = git(root, &["rev-parse", "HEAD"]);
+
+        let changed = Command::new("git")
+            .current_dir(root)
+            .args([
+                "diff-tree",
+                "-r",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                &parent,
+                &commit,
+            ])
+            .output()
+            .unwrap();
+        let mut changed: Vec<String> = changed
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|name| !name.is_empty())
+            .map(|name| String::from_utf8(name.to_vec()).unwrap())
+            .collect();
+        changed.sort();
+        let mut expected: Vec<String> = odd.iter().map(|path| path.to_string()).collect();
+        expected.extend(
+            ["gone dir/a.txt", "gone dir/sub/b.txt", "-old", "was-file"].map(str::to_string),
+        );
+        expected.sort();
+        assert_eq!(changed, expected);
+        // The pattern-like name did not take the files it would match.
+        for untouched in ["a1.txt", "ab.txt", "bystander.txt"] {
+            assert_eq!(
+                tree_entry(root, &commit, untouched),
+                tree_entry(root, &parent, untouched),
+                "{untouched}"
+            );
+        }
+        assert_eq!(tree_entry(root, &commit, "stray.txt"), "");
+        assert!(!root.join("gone dir").exists());
+
+        // The commit is the revision. The edited bystander is still a local
+        // change in the checkout, which the read-back reports.
+        assert_eq!(
+            commit_difference(root, &commit, &content, false).unwrap(),
+            None
+        );
+        let expected_set: BTreeSet<&str> = expected.iter().map(String::as_str).collect();
+        assert_eq!(
+            unexpected_commit_change(root, &commit, &expected_set).unwrap(),
+            None
+        );
+        let refused = verify_revision_commit(root, &commit, &content, false, &[]).unwrap_err();
+        assert!(
+            refused.contains("differs from the new commit") && refused.contains("bystander.txt"),
+            "{refused}"
+        );
+        git(root, &["checkout", "-q", "--", "bystander.txt"]);
+        verify_revision_commit(root, &commit, &content, false, &[]).unwrap();
+    }
+
+    /// A commit that changes a path the revision did not change is refused,
+    /// whichever way the path changed: content, mode, added or removed. A path
+    /// the engine names as its own (decided content, its attributes edit) is
+    /// accepted.
+    #[test]
+    fn a_commit_that_changes_another_path_is_refused() {
+        for extra in ["edit", "mode", "add", "remove"] {
+            let repo = tempfile::tempdir().unwrap();
+            let root = repo.path();
+            git(root, &["init", "-q", "-b", "main"]);
+            std::fs::write(root.join("file.txt"), "one\n").unwrap();
+            std::fs::write(root.join("other file.bin"), "as committed\n").unwrap();
+            git(root, &["add", "--all"]);
+            git(root, &["commit", "-q", "-m", "seed"]);
+            let content = content_of(tempfile::tempdir().unwrap(), &[("file.txt", b"two\n")]);
+            let mut created = WrittenPaths::default();
+            write_revision_content(root, &content, &mut created).unwrap();
+            stage_revision_paths(root, &content, false).unwrap();
+            // Something else reaches the index between the write and the commit.
+            let changed_path = match extra {
+                "edit" => {
+                    std::fs::write(root.join("other file.bin"), "rewritten\n").unwrap();
+                    git(root, &["add", "--", "other file.bin"]);
+                    "other file.bin"
+                }
+                "mode" => {
+                    git(
+                        root,
+                        &["update-index", "--chmod=+x", "--", "other file.bin"],
+                    );
+                    "other file.bin"
+                }
+                "add" => {
+                    std::fs::write(root.join("stray.txt"), "stray\n").unwrap();
+                    git(root, &["add", "--", "stray.txt"]);
+                    "stray.txt"
+                }
+                _ => {
+                    git(root, &["rm", "-q", "--cached", "--", "other file.bin"]);
+                    "other file.bin"
+                }
+            };
+            git(root, &["commit", "-q", "-m", "from svn"]);
+            let commit = git(root, &["rev-parse", "HEAD"]);
+            let refused = verify_revision_commit(root, &commit, &content, false, &[]).unwrap_err();
+            assert_eq!(
+                refused,
+                format!(
+                    "the Git commit changes '{changed_path}', a path this SVN revision did not change"
+                ),
+                "{extra}"
+            );
+            // Named by the engine as its own, the same change is not a refusal
+            // of the tree comparison.
+            let expected: BTreeSet<&str> = ["file.txt", changed_path].into_iter().collect();
+            assert_eq!(
+                unexpected_commit_change(root, &commit, &expected).unwrap(),
+                None,
+                "{extra}"
+            );
+        }
+    }
+
+    /// The root attributes file is staged when the engine edited it for the
+    /// revision, and not otherwise.
+    #[test]
+    fn the_attributes_file_is_staged_only_when_the_engine_edited_it() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("file.txt"), "one\n").unwrap();
+        git(root, &["add", "--all"]);
+        git(root, &["commit", "-q", "-m", "seed"]);
+        let content = content_of(tempfile::tempdir().unwrap(), &[("file.txt", b"two\n")]);
+        let mut created = WrittenPaths::default();
+        write_revision_content(root, &content, &mut created).unwrap();
+        std::fs::write(root.join(ROOT_ATTRIBUTES), "/big.bin text=auto\n").unwrap();
+        stage_revision_paths(root, &content, false).unwrap();
+        assert_eq!(git(root, &["diff", "--cached", "--name-only"]), "file.txt");
+        stage_revision_paths(root, &content, true).unwrap();
+        assert_eq!(
+            git(root, &["diff", "--cached", "--name-only"]),
+            ".gitattributes\nfile.txt"
+        );
+        git(root, &["commit", "-q", "-m", "from svn"]);
+        let commit = git(root, &["rev-parse", "HEAD"]);
+        let refused = verify_revision_commit(root, &commit, &content, false, &[]).unwrap_err();
+        assert!(refused.contains("'.gitattributes'"), "{refused}");
+        verify_revision_commit(
+            root,
+            &commit,
+            &content,
+            false,
+            &[ROOT_ATTRIBUTES.to_string()],
+        )
+        .unwrap();
     }
 }

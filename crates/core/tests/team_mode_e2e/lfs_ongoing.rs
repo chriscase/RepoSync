@@ -881,12 +881,57 @@ async fn a_large_file_that_git_would_commit_whole_is_held() {
     assert_pointer_with_object(&pair, &remote, "whole.dat", "real filters");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn an_svn_revision_converts_a_file_git_stored_whole_under_an_lfs_rule() {
-    let pair = pair("lfs-unconverted").await;
+/// The id of the blob the Git remote stores for `path` at the branch tip.
+fn remote_blob_id(pair: &QualifiedPair, path: &str) -> String {
+    let literal = format!(":(literal){path}");
+    let entry = git_output(&pair.bare, &["ls-tree", "refs/heads/main", "--", &literal]);
+    entry
+        .split_whitespace()
+        .nth(2)
+        .unwrap_or_else(|| panic!("'{path}' is not at the Git remote tip: {entry:?}"))
+        .to_string()
+}
+
+/// The paths at which the commit at the Git remote's tip differs from its
+/// parent, sorted. No rename is inferred.
+fn paths_changed_by_remote_tip(pair: &QualifiedPair) -> Vec<String> {
+    let output = Command::new("git")
+        .current_dir(&pair.bare)
+        .args(["diff-tree", "-r", "--no-renames", "--name-only", "-z"])
+        .args(["refs/heads/main^", "refs/heads/main"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let mut paths: Vec<String> = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| String::from_utf8(path.to_vec()).unwrap())
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// Write `path` in the engine's checkout again with the bytes it already
+/// holds. Its timestamp is then not older than the index, so Git compares the
+/// file through the clean filter instead of trusting its cache: the state in
+/// which a `git add` of everything would take the file. What the engine
+/// commits must not depend on it, so the tests bring it about every time.
+fn make_git_compare(pair: &QualifiedPair, path: &str) {
+    let target = pair.bridge.join(path);
+    let bytes = std::fs::read(&target).unwrap();
+    std::fs::write(&target, bytes).unwrap();
+}
+
+/// A pair whose Git remote stores `sprite.bin` whole under a `*.bin` Git LFS
+/// rule: the rule arrived in a later commit and the file was not converted.
+async fn pair_with_a_file_stored_whole_under_an_lfs_rule(
+    label: &str,
+    bytes: &[u8],
+) -> (QualifiedPair, LfsRemote) {
+    let pair = pair(label).await;
     let remote = serve(&pair);
-    let bytes = binary(92, 10_000);
-    developer_write(&pair, "sprite.bin", &bytes);
+    developer_write(&pair, "sprite.bin", bytes);
     developer_commit_all(&pair, "an ordinary binary");
     developer_push(&pair);
     cycle(&pair, 0, 1, "ordinary binary").await;
@@ -899,30 +944,131 @@ async fn an_svn_revision_converts_a_file_git_stored_whole_under_an_lfs_rule() {
     developer_push(&pair);
     cycle(&pair, 0, 1, "the rule").await;
     assert_eq!(remote_blob(&pair, "sprite.bin"), bytes);
-    // That report is not local work: the pair goes on, and a repeat is idle.
+    (pair, remote)
+}
+
+/// A file Git stores whole under a Git LFS rule stays exactly as Git has it
+/// while SVN revisions that do not touch it are carried: an SVN-derived commit
+/// holds the paths its revision changed and nothing else. The file is
+/// converted when, and only when, an SVN revision writes that path.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_svn_revision_converts_a_file_git_stored_whole_under_an_lfs_rule_only_by_writing_it() {
+    let bytes = binary(92, 10_000);
+    let (pair, remote) =
+        pair_with_a_file_stored_whole_under_an_lfs_rule("lfs-unconverted", &bytes).await;
+    let whole = remote_blob_id(&pair, "sprite.bin");
+    // Git's report of the file is not local work: the pair goes on, and a
+    // repeat is idle.
     assert_quiet(&pair, "unconverted file").await;
-    // Git reports the file when it compares it, which it does whenever the
-    // file's timestamp is not older than the index. The engine's reset runs no
-    // filter and does not rewrite the file, so the file is written again here,
-    // with the same bytes, to bring that comparison about.
-    std::fs::write(pair.bridge.join("sprite.bin"), &bytes).unwrap();
+    make_git_compare(&pair, "sprite.bin");
     assert_eq!(
-        git_output(&pair.bridge, &["status", "--porcelain"]),
+        bridge_status(&pair),
         "M sprite.bin",
         "Git reports the unconverted file as modified"
     );
     assert_quiet(&pair, "unconverted file reported as modified").await;
 
-    // The next SVN revision is committed with `git add`, which converts the
-    // file as it would for any committer. Its object reaches the remote too.
+    // SVN revisions that do not touch the file: each is carried, and the file
+    // is the same blob in every new commit, whether or not Git would compare it.
     svn(&pair, &["update", "--quiet"]);
-    put(&pair, "readme.txt", b"unrelated\n");
-    commit(&pair, "an unrelated SVN change");
-    cycle(&pair, 1, 0, "unrelated SVN change").await;
-    assert_eq!(remote_blob(&pair, "sprite.bin"), pointer_for(&bytes));
+    for (round, compared) in [(1, true), (2, false), (3, true), (4, true)] {
+        let step = format!("unrelated SVN change {round}");
+        let name = format!("notes/readme-{round}.txt");
+        put(&pair, &name, format!("unrelated {round}\n").as_bytes());
+        commit(&pair, &step);
+        if compared {
+            make_git_compare(&pair, "sprite.bin");
+        }
+        cycle(&pair, 1, 0, &step).await;
+        assert_eq!(paths_changed_by_remote_tip(&pair), [name.clone()], "{step}");
+        assert_eq!(remote_blob_id(&pair, "sprite.bin"), whole, "{step}");
+        assert_eq!(remote_blob(&pair, "sprite.bin"), bytes, "{step}");
+        assert_eq!(get_head_sha(&pair.bridge), remote_tip(&pair), "{step}");
+        assert_eq!(
+            std::fs::read(pair.bridge.join("sprite.bin")).unwrap(),
+            bytes,
+            "{step}"
+        );
+        assert_quiet(&pair, &step).await;
+        assert_eq!(remote_blob_id(&pair, "sprite.bin"), whole, "{step}, repeat");
+    }
+    assert_eq!(svn_bytes(&pair, "sprite.bin"), bytes);
+
+    // An SVN revision that edits the file writes that path: it is cleaned into
+    // a pointer like any file under the rule, and its object is uploaded.
+    let edited = binary(93, 11_000);
+    put(&pair, "sprite.bin", &edited);
+    commit(&pair, "SVN edits the file");
+    cycle(&pair, 1, 0, "SVN edits the file").await;
+    assert_eq!(paths_changed_by_remote_tip(&pair), ["sprite.bin"]);
+    assert_eq!(remote_blob(&pair, "sprite.bin"), pointer_for(&edited));
     assert_pointer_with_object(&pair, &remote, "sprite.bin", "converted");
     assert_sides_equal_through_remote_lfs(&pair, &remote, "converted");
     assert_quiet(&pair, "converted").await;
+    fresh_clone(&pair, &remote, "converted");
+}
+
+/// One SVN revision deletes a file, removes a directory and adds files whose
+/// names are options, patterns and non-ASCII text, while the checkout holds an
+/// unrelated file that Git would take if everything were staged. The commit
+/// holds exactly the revision's paths.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_svn_revision_with_deletions_and_odd_names_is_staged_exactly() {
+    let bytes = binary(94, 6_000);
+    let (pair, _remote) =
+        pair_with_a_file_stored_whole_under_an_lfs_rule("lfs-exact-staging", &bytes).await;
+    svn(&pair, &["update", "--quiet"]);
+    put(&pair, "old.txt", b"to be deleted\n");
+    put(&pair, "gone dir/a.txt", b"a\n");
+    put(&pair, "gone dir/sub/b.txt", b"b\n");
+    put(&pair, "a1.txt", b"matched by a pattern-like name\n");
+    put(&pair, "kept.txt", b"kept\n");
+    commit(&pair, "files to delete later");
+    make_git_compare(&pair, "sprite.bin");
+    cycle(&pair, 1, 0, "files to delete later").await;
+    let whole = remote_blob_id(&pair, "sprite.bin");
+    let kept = remote_blob_id(&pair, "kept.txt");
+    let pattern_matched = remote_blob_id(&pair, "a1.txt");
+
+    let added = [
+        "-n",
+        "--all",
+        "a*.txt",
+        "sp ace/[x]?.txt",
+        "caf\u{e9}/na\u{ef}ve \u{2603}.txt",
+        "old.txt.d/inside.txt",
+    ];
+    svn(&pair, &["rm", "--quiet", "--", "old.txt", "gone dir"]);
+    for name in added {
+        put(&pair, name, format!("new at {name}\n").as_bytes());
+    }
+    commit(&pair, "deletions and odd names");
+    make_git_compare(&pair, "sprite.bin");
+    assert_eq!(bridge_status(&pair), "M sprite.bin");
+    cycle(&pair, 1, 0, "deletions and odd names").await;
+
+    let mut expected: Vec<String> = added.iter().map(|name| name.to_string()).collect();
+    expected.extend(["old.txt", "gone dir/a.txt", "gone dir/sub/b.txt"].map(str::to_string));
+    expected.sort();
+    assert_eq!(paths_changed_by_remote_tip(&pair), expected);
+    let tree = tracked_tree_at(&pair.bare, "refs/heads/main");
+    for name in added {
+        assert_eq!(
+            tree.get(name).map(Vec::as_slice),
+            Some(format!("new at {name}\n").as_bytes()),
+            "{name}"
+        );
+    }
+    for gone in ["old.txt", "gone dir/a.txt", "gone dir/sub/b.txt"] {
+        assert!(!tree.contains_key(gone), "{gone} is still in Git");
+    }
+    assert_eq!(remote_blob_id(&pair, "sprite.bin"), whole);
+    assert_eq!(remote_blob_id(&pair, "kept.txt"), kept);
+    assert_eq!(remote_blob_id(&pair, "a1.txt"), pattern_matched);
+    assert_eq!(get_head_sha(&pair.bridge), remote_tip(&pair));
+    assert!(!pair.bridge.join("gone dir").exists());
+    assert_quiet(&pair, "deletions and odd names").await;
+    assert_eq!(remote_blob_id(&pair, "sprite.bin"), whole);
 }
 
 // ---------------------------------------------------------------------------
@@ -1655,4 +1801,240 @@ async fn a_commit_whose_object_is_lost_can_be_skipped() {
     assert_eq!(svn_bytes(&pair, "lost.bin"), again);
     assert_sides_equal_through_remote_lfs(&pair, &remote, "the file again");
     assert_quiet(&pair, "the file again").await;
+}
+
+/// A file the pair holds on (`lfs_pointer_not_canonical`) is never rewritten in
+/// Git by the SVN revisions carried meanwhile. SVN-to-Git runs before the Git
+/// commit is replayed, so an SVN revision is carried in the cycle that raises
+/// the hold: its commit holds its own paths only, and `padded.bin` is the same
+/// blob at the remote tip in every cycle, with the hold active and after the
+/// skip. Nothing of the file is uploaded and SVN never gets it, until a later
+/// Git commit stores it through Git LFS in the usual form.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_padded_pointer_is_not_rewritten_by_svn_revisions_carried_meanwhile() {
+    let pair = pair("lfs-padded-svn").await;
+    let remote = serve(&pair);
+    git_cli(&pair.bridge, &["lfs", "install", "--local"]);
+    track_bin(&pair).await;
+    let payload = binary(141, 2_000);
+    let mut text = pointer_for(&payload);
+    text.extend(vec![b'\n'; 2_000]);
+    developer_write(&pair, "padded.bin", &text);
+    git_cli(
+        &pair.developer,
+        &[
+            "-c",
+            "filter.lfs.clean=",
+            "-c",
+            "filter.lfs.process=",
+            "-c",
+            "filter.lfs.required=false",
+            "add",
+            "--",
+            "padded.bin",
+        ],
+    );
+    git_cli(
+        &pair.developer,
+        &["commit", "--quiet", "-m", "a padded pointer"],
+    );
+    let held = get_head_sha(&pair.developer);
+    git_cli(
+        &pair.developer,
+        &["push", "--quiet", "--no-verify", "origin", "main"],
+    );
+    let padded = remote_blob_id(&pair, "padded.bin");
+    // The hold, in a cycle that must change nothing. The checkout holds the
+    // blob's bytes, which Git may report as modified; that is not asserted.
+    async fn held_and_unchanged(pair: &QualifiedPair, held: &str, step: &str) {
+        let before = observe(pair);
+        let error = pair.engine.run_sync_cycle().await.unwrap_err();
+        assert!(
+            matches!(&error, SyncError::HistoryBlocked { reason, detail }
+                if reason == "lfs_pointer_not_canonical" && detail.contains(held)),
+            "{step}: {error:?}"
+        );
+        assert_eq!(observe(pair), before, "{step}: the hold changed something");
+    }
+    held_and_unchanged(&pair, &held, "the hold alone").await;
+
+    let assert_untouched = |step: &str| {
+        assert_eq!(remote_blob_id(&pair, "padded.bin"), padded, "{step}");
+        assert_eq!(remote_blob(&pair, "padded.bin"), text, "{step}");
+        assert!(!svn_has(&pair, "padded.bin"), "{step}");
+        // Neither the padded text nor the payload was uploaded as an LFS
+        // object. (The checkout's local store is not looked at: any `git
+        // status` there runs the clean filter, which keeps what it hashes.)
+        for bytes in [&text, &payload] {
+            assert!(remote.object(&sha256(bytes)).is_none(), "{step}");
+        }
+        assert_eq!(get_head_sha(&pair.bridge), remote_tip(&pair), "{step}");
+        assert_eq!(
+            std::fs::read(pair.bridge.join("padded.bin")).unwrap(),
+            text,
+            "{step}"
+        );
+    };
+
+    // Three cycles with the hold active, an SVN revision arriving before each.
+    svn(&pair, &["update", "--quiet"]);
+    for round in 1..=3 {
+        let step = format!("held, SVN revision {round}");
+        let name = format!("notes/{round}.txt");
+        let content = format!("unrelated {round}\n");
+        put(&pair, &name, content.as_bytes());
+        let revision = commit(&pair, &step);
+        make_git_compare(&pair, "padded.bin");
+        assert_eq!(bridge_status(&pair), "M padded.bin", "{step}");
+        let error = pair.engine.run_sync_cycle().await.unwrap_err();
+        assert!(
+            matches!(&error, SyncError::HistoryBlocked { reason, detail }
+                if reason == "lfs_pointer_not_canonical" && detail.contains(&held)),
+            "{step}: {error:?}"
+        );
+        // The SVN revision was carried, as a commit of its own path alone.
+        assert_eq!(remote_blob(&pair, &name), content.as_bytes(), "{step}");
+        assert_eq!(paths_changed_by_remote_tip(&pair), [name.clone()], "{step}");
+        assert_eq!(svn_youngest(&pair.svn_repo_root), revision, "{step}");
+        assert_untouched(&step);
+        // A cycle with nothing new from SVN holds again and changes nothing.
+        make_git_compare(&pair, "padded.bin");
+        held_and_unchanged(&pair, &held, &format!("{step}, repeat")).await;
+        assert_untouched(&format!("{step}, repeat"));
+    }
+
+    // After the skip the file stays in Git as the developer committed it, also
+    // when the next SVN revisions are carried.
+    skip_held(&pair, &held);
+    cycle(&pair, 0, 0, "the skip alone").await;
+    assert_untouched("after the skip");
+    for round in 4..=5 {
+        let step = format!("skipped, SVN revision {round}");
+        let name = format!("notes/{round}.txt");
+        put(&pair, &name, b"after the skip\n");
+        commit(&pair, &step);
+        make_git_compare(&pair, "padded.bin");
+        cycle(&pair, 1, 0, &step).await;
+        assert_eq!(paths_changed_by_remote_tip(&pair), [name], "{step}");
+        assert_untouched(&step);
+        assert_quiet(&pair, &step).await;
+        assert_untouched(&format!("{step}, repeat"));
+    }
+
+    // A later Git commit that stores the file as an ordinary Git LFS pointer
+    // is carried: SVN gets the object's bytes.
+    developer_pull(&pair);
+    developer_write(&pair, "padded.bin", &payload);
+    developer_commit_all(&pair, "the file through Git LFS");
+    developer_push(&pair);
+    assert_eq!(remote_blob(&pair, "padded.bin"), pointer_for(&payload));
+    cycle(&pair, 0, 1, "the file through Git LFS").await;
+    assert_eq!(svn_bytes(&pair, "padded.bin"), payload);
+    assert_quiet(&pair, "the file through Git LFS").await;
+}
+
+/// The push that is resumed after an uncertain outcome runs no hook either,
+/// and puts the commit's Git LFS objects on the remote first.
+///
+/// The checkout has Git LFS's hooks, as an import with LFS leaves them, and
+/// the pair carries an LFS file. One SVN revision adds a file that holds
+/// pointer text on a path with no LFS rule (Git LFS's pre-push hook refuses
+/// such a push: it has no object for it) and edits the LFS file. The remote
+/// refuses the first push; its outcome is uncertain to the engine. The object
+/// uploaded by that attempt is then lost on the server. Once reconciliation
+/// authorizes the resume, the next cycle uploads the object again and
+/// publishes the recorded commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_push_runs_no_hook_and_uploads_the_objects_of_its_commit() {
+    let pair = pair("lfs-resume").await;
+    let remote = serve(&pair);
+    git_cli(&pair.bridge, &["lfs", "install", "--local"]);
+    assert!(pair.bridge.join(".git/hooks/pre-push").exists());
+    let asset = binary(150, 9_000);
+    developer_write(&pair, ".gitattributes", TRACK_BIN.as_bytes());
+    developer_write(&pair, "asset.bin", &asset);
+    developer_commit_all(&pair, "an LFS file");
+    developer_push(&pair);
+    cycle(&pair, 0, 1, "an LFS file").await;
+
+    svn(&pair, &["update", "--quiet"]);
+    let pointer_text = pointer_for(&binary(151, 7_000));
+    let edited = binary(152, 9_500);
+    put(&pair, "notes/pointer.txt", &pointer_text);
+    put(&pair, "asset.bin", &edited);
+    let revision = commit(&pair, "pointer text without a rule, and an LFS edit");
+
+    // The remote refuses the push once.
+    let hook = pair.bare.join("hooks/pre-receive");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\necho 'refused by the fixture' >&2\nexit 1\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let before = observe(&pair);
+    let error = pair.engine.run_sync_cycle().await.unwrap_err();
+    assert!(
+        matches!(&error, SyncError::GitPushHeld { reason, .. } if reason == "push_outcome_uncertain"),
+        "{error:?}"
+    );
+    assert_eq!(observe(&pair), before, "the refused push changed something");
+    std::fs::remove_file(&hook).unwrap();
+    // The first attempt uploaded the object before its push. The server loses it.
+    let object = remote.objects.join(sha256(&edited));
+    assert!(
+        object.exists(),
+        "the first attempt uploads before it pushes"
+    );
+    std::fs::remove_file(&object).unwrap();
+
+    // While the outcome is unreconciled the pair stays held and pushes nothing.
+    let error = pair.engine.run_sync_cycle().await.unwrap_err();
+    assert!(matches!(&error, SyncError::GitPushHeld { .. }), "{error:?}");
+    assert_eq!(observe(&pair), before);
+
+    let op = pair
+        .engine
+        .db()
+        .active_git_push_operation(&pair.repo_id)
+        .unwrap()
+        .unwrap();
+    let intended = op.intended_local_git_sha.clone();
+    // As the service does it: the remote is observed with the pair's token.
+    let reconciler = GitClient::new(&pair.bridge).unwrap();
+    reconciler.set_in_memory_http_auth(TOKEN);
+    let result = reposync_core::git_push::apply_git_push_reconciliation(
+        pair.engine.db(),
+        &pair.repo_id,
+        &op.id,
+        &reconciler,
+    )
+    .unwrap();
+    assert!(result.resume_authorized, "{result:?}");
+
+    // The resumed push: no hook, the object uploaded again, the recorded commit
+    // published, and nothing left to do afterwards.
+    let stats = pair
+        .engine
+        .run_sync_cycle()
+        .await
+        .unwrap_or_else(|error| panic!("the resumed push failed: {error}"));
+    assert_eq!((stats.svn_to_git_count, stats.git_to_svn_count), (1, 0));
+    assert_eq!(remote_tip(&pair), intended);
+    assert_eq!(remote_blob(&pair, "notes/pointer.txt"), pointer_text);
+    assert_pointer_with_object(&pair, &remote, "asset.bin", "resumed push");
+    assert_eq!(svn_youngest(&pair.svn_repo_root), revision);
+    assert!(pair
+        .engine
+        .db()
+        .active_git_push_operation(&pair.repo_id)
+        .unwrap()
+        .is_none());
+    assert_eq!(get_head_sha(&pair.bridge), intended);
+    assert_eq!(bridge_status(&pair), "");
+    assert_quiet(&pair, "resumed push").await;
 }

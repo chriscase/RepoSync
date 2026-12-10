@@ -567,13 +567,18 @@ impl GitClient {
         }
     }
 
-    /// [`Self::commit_via_cli`] with no local hook: `git add`, which starts
-    /// Git LFS as the clean filter, and `git commit` run with `core.hooksPath`
-    /// naming a path that holds no hooks. Git LFS writes its hooks whenever it
-    /// runs in a repository, into a shared `core.hooksPath` directory when one
-    /// is configured; with this it writes none, and no hook that exists runs.
+    /// Commit exactly what the index holds, with no local hook and without
+    /// staging anything: the caller has staged the paths the commit is to
+    /// change, by name, and nothing else in the working tree can enter it.
+    /// `git commit` runs with `core.hooksPath` naming a path that holds no
+    /// hooks. An index equal to `HEAD` is an error.
+    ///
+    /// The Team sync engine commits an SVN revision this way. `git add --all`
+    /// would stage whatever Git's stat cache and the working tree's filters
+    /// make of every other file, such as a file stored whole under a Git LFS
+    /// rule, which the clean filter rewrites into a pointer.
     #[instrument(skip(self, message))]
-    pub fn commit_via_cli_without_hooks(
+    pub fn commit_staged_without_hooks(
         &self,
         message: &str,
         author_name: &str,
@@ -588,10 +593,11 @@ impl GitClient {
             committer_name,
             committer_email,
             false,
+            false,
         )? {
             CliCommitOutcome::Created(oid) => Ok(oid),
             CliCommitOutcome::Clean => Err(GitError::Git2Error(git2::Error::from_str(
-                "nothing to commit (working tree clean)",
+                "nothing to commit (the index equals HEAD)",
             ))),
         }
     }
@@ -618,9 +624,12 @@ impl GitClient {
             committer_name,
             committer_email,
             true,
+            true,
         )
     }
 
+    /// `stage_all` runs `git add --all` first; without it the commit holds
+    /// exactly what the caller staged.
     #[allow(clippy::too_many_arguments)]
     fn stage_and_commit_with(
         &self,
@@ -630,6 +639,7 @@ impl GitClient {
         committer_name: &str,
         committer_email: &str,
         hooks: bool,
+        stage_all: bool,
     ) -> Result<CliCommitOutcome, GitError> {
         let repo_path = self.repo.workdir().unwrap_or_else(|| self.repo.path());
         let no_hooks = format!("core.hooksPath={}", super::subprocess_auth::NO_HOOKS_PATH);
@@ -660,28 +670,30 @@ impl GitClient {
             let _ = std::fs::remove_file(&lock_path);
         }
 
-        // Stage all changes using git add, which invokes LFS clean filters.
-        let add_output = self
-            .cli_command(
-                repo_path,
-                &with_hooks_choice(&["add", "--all"])
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>(),
-            )
-            .output()
-            .map_err(|e| {
-                error!(error = %e, "failed to spawn git add");
-                GitError::IoError(e)
-            })?;
+        if stage_all {
+            // Stage all changes using git add, which invokes LFS clean filters.
+            let add_output = self
+                .cli_command(
+                    repo_path,
+                    &with_hooks_choice(&["add", "--all"])
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>(),
+                )
+                .output()
+                .map_err(|e| {
+                    error!(error = %e, "failed to spawn git add");
+                    GitError::IoError(e)
+                })?;
 
-        if !add_output.status.success() {
-            let stderr = String::from_utf8_lossy(&add_output.stderr);
-            error!(stderr = %stderr, "git add --all failed");
-            return Err(GitError::Git2Error(git2::Error::from_str(&format!(
-                "git add --all failed: {}",
-                stderr.trim()
-            ))));
+            if !add_output.status.success() {
+                let stderr = String::from_utf8_lossy(&add_output.stderr);
+                error!(stderr = %stderr, "git add --all failed");
+                return Err(GitError::Git2Error(git2::Error::from_str(&format!(
+                    "git add --all failed: {}",
+                    stderr.trim()
+                ))));
+            }
         }
 
         // Check if there's anything to commit (git diff --cached --quiet).

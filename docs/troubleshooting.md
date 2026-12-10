@@ -181,7 +181,10 @@ token (fetch, checkout, reset and the like). On a syncing Team pair no hook
 runs on the branch push either: RepoSync uploads the Git LFS objects of each
 commit itself, checks them, and then pushes with hooks off, so a pre-push
 hook that an import left in the checkout, or one in a shared `core.hooksPath`
-directory, cannot refuse the push. The commands of ongoing sync that start Git
+directory, cannot refuse the push. That holds for both pushes ongoing sync
+makes: the push of a new commit, and the push that is resumed after an
+uncertain outcome (`push_outcome_uncertain`) was reconciled, which uploads the
+recorded commit's objects again first. The commands of ongoing sync that start Git
 LFS also run with hooks off, which keeps Git LFS from writing its hooks into
 the checkout or into a shared hooks directory. An import with an LFS threshold
 and the publication of a late pair still install Git LFS's hooks and upload
@@ -266,6 +269,14 @@ the path and the SVN revision or Git commit.
   rewrites the file when it is committed, usually a `text` or `eol` rule on a
   file with CRLF line endings. Remove the rule for that path in Git (or change
   the file in SVN), then let the next cycle retry. Nothing was pushed.
+  - With **"the Git commit changes '<path>', a path this SVN revision did not
+    change"**: the commit RepoSync made for an SVN revision must change
+    exactly the paths that revision changed, and it stages only those. Here
+    another path was staged in the pair's checkout as well, which means
+    something other than RepoSync wrote to the index of
+    `<data_dir>/repos/<pair id>/git-repo`. The local commit was removed and
+    the checkout was put back; the next cycle retries. Do not run Git
+    commands in that checkout while the service is running.
 - **"is a link in SVN; Git reads a file of that name for its own rules"**: SVN
   holds a link named `.gitignore`, `.gitattributes` or `.gitmodules`. Git
   would read the file the link points at, which may be outside the
@@ -348,9 +359,16 @@ the path and the SVN revision or Git commit.
   final newline, Windows line endings, blank lines, a size with leading zeros,
   or extension lines. RepoSync replaces only pointers in the usual form by
   their object and never writes pointer text to SVN, so nothing was downloaded
-  or written. Skip the named commit. A later commit that stores the file
-  through Git LFS in the usual form (`git add --renormalize <path>` in a clone
-  that has the object) is carried.
+  or written. Skip the named commit. After the skip the file stays in Git
+  exactly as the developer committed it, and SVN does not have it: RepoSync
+  does not rewrite it, upload anything for it or carry it later on its own,
+  and the SVN revisions it carries to Git leave it as it is. A later Git
+  commit that changes the file is carried like any other: one that stores it
+  as an ordinary Git LFS pointer (commit the real content in a clone with Git
+  LFS installed, or `git add --renormalize <path>` in a clone that has the
+  object) brings the object's bytes to SVN, and one that stores it as a plain
+  file (after exempting the path from the LFS rule) brings that file. While
+  the hold is active, SVN revisions still cross to Git.
 - **"lfs_pointer_text_in_svn"**: an SVN revision holds, as a file's content,
   the text of a Git LFS pointer, at a path that a `.gitattributes` rule in Git
   gives to Git LFS. Git would store that text as a pointer to an object nobody
@@ -377,7 +395,10 @@ the path and the SVN revision or Git commit.
   uploaded to the Git remote, so the branch was not pushed and the local
   commit was removed. The message carries Git LFS's own error. Check that the
   Git host serves LFS for the repository, that the pair's token may write to
-  it, and that the host's LFS size limit admits the file.
+  it, and that the host's LFS size limit admits the file. The same name is
+  given when the upload fails before a resumed push (after a
+  `push_outcome_uncertain` hold was reconciled): the recorded commit is then
+  kept, the branch is not pushed, and the next cycle tries again.
 - **"git_submodule"**: a Git commit adds a submodule or moves its pointer. The
   message names the path, the Git commit, and the commit the submodule points
   at. Submodules do not cross to SVN and nothing was written. Skip the named

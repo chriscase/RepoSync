@@ -3713,6 +3713,10 @@ impl SyncEngine {
             // nothing to commit, and a Git attribute cannot hide a difference.
             // The written files Git must store as Git LFS pointers.
             let mut lfs_paths: Vec<String> = Vec::new();
+            // Whether the engine wrote a Git LFS rule into the root attributes
+            // file for this revision: the one path the commit may change
+            // besides those the revision changed.
+            let mut attributes_edited = false;
             let (diff_applied, no_target_content) = match (&content, written) {
                 (_, false) => (false, false),
                 (None, true) => (true, false),
@@ -3734,12 +3738,19 @@ impl SyncEngine {
                             return Ok(None);
                         };
                         // LFS enforcement comes before staging so that the clean
-                        // filter sees the updated .gitattributes. The written files
-                        // are staged by name: an ignore rule in Git must not keep a
-                        // file SVN holds out of the commit.
+                        // filter sees the updated .gitattributes. Exactly the
+                        // paths this revision changed are staged, by name: an
+                        // ignore rule in Git must not keep a file SVN holds out
+                        // of the commit, and nothing else in the checkout may
+                        // enter it, whatever Git's stat cache or a clean filter
+                        // would make of a file the revision did not touch.
+                        let attributes_file = repo_path.join(svn_content::ROOT_ATTRIBUTES);
+                        let attributes_before = std::fs::read(&attributes_file).ok();
                         lfs_paths = self.track_large_files(&repo_path, fetched)?;
-                        svn_content::stage_written_paths(&repo_path, fetched)
-                            .and_then(|()| svn_content::checkout_differs(&repo_path))
+                        attributes_edited =
+                            std::fs::read(&attributes_file).ok() != attributes_before;
+                        svn_content::stage_revision_paths(&repo_path, fetched, attributes_edited)
+                            .and_then(|()| svn_content::index_differs(&repo_path))
                             .map(|differs| Some((difference, differs)))
                             .map_err(|error| SvnStageRefusal::Other(error.to_string()))
                     });
@@ -3803,7 +3814,7 @@ impl SyncEngine {
             let (diff_applied, no_target_content) = if written && !decided.is_empty() {
                 // With the decided content in place, a revision that only touched the
                 // decided path may leave Git exactly as it is.
-                let changed = tokio::task::block_in_place(|| {
+                tokio::task::block_in_place(|| {
                     self.write_conflict_overrides_to_git(&repo_path, &decided)
                 })
                 .inspect_err(|_| self.undo_svn_content_write(&head_before, &created))?;
@@ -3815,7 +3826,7 @@ impl SyncEngine {
                     .filter(|(_, content)| content.is_some())
                     .map(|(path, _)| path.clone())
                     .collect();
-                if changed && !decided_written.is_empty() {
+                if !decided_written.is_empty() {
                     let usable = tokio::task::block_in_place(|| {
                         let filters =
                             crate::lfs::checkout_filter_attributes(&repo_path, &decided_written)
@@ -3845,6 +3856,15 @@ impl SyncEngine {
                         });
                     }
                 }
+                // The decided paths are staged by name, like the revision's
+                // own. Whether there is anything to commit is read from the
+                // index: the rest of the checkout does not count.
+                let changed = tokio::task::block_in_place(|| {
+                    svn_content::stage_decided_paths(&repo_path, &decided_paths)
+                        .and_then(|()| svn_content::index_differs(&repo_path))
+                })
+                .map_err(|error| SyncError::GitError(crate::errors::GitError::IoError(error)))
+                .inspect_err(|_| self.undo_svn_content_write(&head_before, &created))?;
                 (changed, !changed)
             } else {
                 (diff_applied, no_target_content)
@@ -3919,10 +3939,11 @@ impl SyncEngine {
                                 .1,
                         )
                     };
-                    // No local hook runs on this commit, and Git LFS, which
-                    // its `git add` starts as the clean filter, writes none.
+                    // No local hook runs on this commit, and Git LFS writes none.
+                    // It holds exactly what was staged above by name; nothing
+                    // is staged here.
                     let oid = git
-                        .commit_via_cli_without_hooks(
+                        .commit_staged_without_hooks(
                             &commit_message,
                             &git_identity.name,
                             &git_identity.email,
@@ -3937,31 +3958,57 @@ impl SyncEngine {
                     // Read the commit and the checkout back against SVN's bytes
                     // before anything is published. A difference removes the
                     // local commit and stops the pair at this revision.
-                    if let Some(content) = &content {
-                        let engine_attributes = crate::lfs::engine_gitattributes_body(&repo_path)
-                            .map_err(|error| {
-                                SyncError::GitError(crate::errors::GitError::IoError(error))
-                            })?
-                            .is_some();
-                        if let Err(reason) = svn_content::verify_revision_commit(
-                            &repo_path,
-                            &local_sha,
-                            content,
-                            engine_attributes,
-                        ) {
-                            created.remove_created();
-                            if let Err(error) = restore_bridge_checkout(
+                    // The commit must also change no path but the revision's
+                    // own, the decided ones, and the root attributes file when
+                    // the engine wrote a rule into it: every other file is in
+                    // it exactly as in its parent.
+                    let mut also_changed = decided_paths.clone();
+                    if attributes_edited {
+                        also_changed.push(svn_content::ROOT_ATTRIBUTES.to_string());
+                    }
+                    let verified = match &content {
+                        Some(content) => {
+                            let engine_attributes =
+                                crate::lfs::engine_gitattributes_body(&repo_path)
+                                    .map_err(|error| {
+                                        SyncError::GitError(crate::errors::GitError::IoError(
+                                            error,
+                                        ))
+                                    })?
+                                    .is_some();
+                            svn_content::verify_revision_commit(
                                 &repo_path,
-                                &head_before,
-                                git.stored_http_auth_token(),
-                            ) {
-                                tracing::error!(%error, "could not remove the unverified local commit");
-                                return Err(SvnContentCommitError::Mismatch(format!(
-                                    "{reason}; the Git checkout could not be restored either: {error}"
-                                )));
-                            }
-                            return Err(SvnContentCommitError::Mismatch(reason));
+                                &local_sha,
+                                content,
+                                engine_attributes,
+                                &also_changed,
+                            )
                         }
+                        // Only decided conflict content was written.
+                        None => {
+                            let expected: std::collections::BTreeSet<&str> =
+                                also_changed.iter().map(String::as_str).collect();
+                            svn_content::unexpected_commit_change(
+                                &repo_path, &local_sha, &expected,
+                            )
+                            .and_then(|difference| difference.map_or(Ok(()), Err))
+                        }
+                    };
+                    if let Err(reason) = verified {
+                        created.remove_created();
+                        if let Err(error) = restore_bridge_checkout(
+                            &repo_path,
+                            &head_before,
+                            git.stored_http_auth_token(),
+                        ) {
+                            tracing::error!(%error, "could not remove the unverified local commit");
+                            return Err(SvnContentCommitError::Mismatch(format!(
+                                "{reason}; the Git checkout could not be restored either: {error}"
+                            )));
+                        }
+                        return Err(SvnContentCommitError::Mismatch(reason));
+                    }
+                    if let Some(content) = &content {
                         for path in content.written_paths() {
                             info!(path = %path, "Git commit path matches branch-relative SVN change");
                         }
@@ -4468,13 +4515,52 @@ impl SyncEngine {
             });
         }
 
+        // The Git LFS objects of what this push publishes must be on the remote
+        // before the branch names the commit. The first attempt may have stopped
+        // before or during its upload, and the push below runs no hook, so
+        // nothing else would send them. They are read from the commit itself,
+        // and uploading an object the remote already has sends nothing.
+        let uploaded = {
+            let git = self.git_client.lock().unwrap_or_else(|p| p.into_inner());
+            svn_content::unpublished_lfs_objects(
+                git.repo_path(),
+                &op.intended_local_git_sha,
+                &op.pre_push_git_sha,
+            )
+            .and_then(|oids| {
+                crate::lfs::push_lfs_objects(
+                    git.repo_path(),
+                    &op.pre_push_git_remote,
+                    &oids,
+                    git.stored_http_auth_token().as_deref(),
+                )
+            })
+        };
+        if let Err(reason) = uploaded {
+            // Nothing was pushed: the resume stays authorized and the next
+            // cycle tries again.
+            let detail = format!(
+                "the Git LFS objects of the recorded commit {} could not be put on the Git remote, and the branch was not pushed: {reason}",
+                op.intended_local_git_sha
+            );
+            let _ = self.db.hold_svn_to_git_reconciliation(rid, &op.id, &detail);
+            return Err(SyncError::GitPushHeld {
+                reason: "lfs_upload_failed".into(),
+                detail,
+            });
+        }
+
         self.db
             .begin_svn_to_git_push(op.intent())
             .map_err(SyncError::DatabaseError)?;
 
         let push_result = {
             let git = self.git_client.lock().unwrap_or_else(|p| p.into_inner());
-            git.push(&op.pre_push_git_remote, &op.pre_push_git_branch)
+            // No local hook runs on this push either, for the reasons given at
+            // the first attempt: a Git LFS pre-push hook left in the checkout
+            // or in a shared hooks directory refuses a file that merely holds
+            // pointer text, and the objects were uploaded just above.
+            git.push_without_hooks(&op.pre_push_git_remote, &op.pre_push_git_branch)
                 .map_err(SyncError::GitError)
         };
         if let Err(push_err) = push_result {
@@ -6833,7 +6919,7 @@ impl SyncEngine {
         match reads_as_pointer {
             Ok(true) => Err(hold(
                 "lfs_pointer_not_canonical",
-                &format!("Git commit {sha} holds '{path}' under a Git LFS rule as text that Git LFS reads as a pointer, and the text is not in the form Git LFS writes: the line `version https://git-lfs.github.com/spec/v1`, an `oid sha256:` line with 64 lower-case hexadecimal digits and a `size` line, each ended by one line feed, and nothing else. RepoSync replaces only pointers in that form by their object, and pointer text is never written to SVN. Nothing was downloaded or written to SVN, and no mapping was recorded. Skipping this commit lets the pair continue; a later commit that stores the file through Git LFS in the usual form is carried"),
+                &format!("Git commit {sha} holds '{path}' under a Git LFS rule as text that Git LFS reads as a pointer, and the text is not in the form Git LFS writes: the line `version https://git-lfs.github.com/spec/v1`, an `oid sha256:` line with 64 lower-case hexadecimal digits and a `size` line, each ended by one line feed, and nothing else. RepoSync replaces only pointers in that form by their object, and pointer text is never written to SVN. Nothing was downloaded or written to SVN, and no mapping was recorded. Skipping this commit lets the pair continue: the file then stays in Git as this commit has it and SVN does not have it. RepoSync does not rewrite the file, and SVN revisions carried to Git leave it as it is. A later Git commit that stores the file as an ordinary Git LFS pointer or as a plain file is carried"),
             )),
             Ok(false) if begins_like_pointer => Err(not_a_complete_pointer()),
             Ok(false) => Ok(GitBlobForSvn::Literal),

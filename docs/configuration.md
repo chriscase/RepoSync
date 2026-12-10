@@ -123,6 +123,14 @@ default) sets no threshold.
 - Whatever the threshold, a file that a `.gitattributes` rule in Git gives to
   LFS stays in LFS when SVN edits it, and a Git commit that holds an LFS
   pointer reaches SVN as the file's real bytes.
+- The Git commit RepoSync makes for an SVN revision changes exactly the paths
+  that revision changed, and `.gitattributes` when RepoSync adds the rule for
+  a file above the threshold. Every other file is in that commit as it was in
+  the commit before. So a file that Git stores whole although a rule gives its
+  path to LFS (the rule was committed later and the file was not converted)
+  stays whole in Git, however many SVN revisions are carried. It becomes a
+  pointer when an SVN revision writes that file, or when someone converts it
+  in Git (`git add --renormalize`); SVN holds the file's bytes in every case.
 - `git-lfs` must be installed on the RepoSync host for any of this
   (`git lfs version` must answer for the service user). The container image
   includes it. Without it, a pair with a threshold, or a change that touches
