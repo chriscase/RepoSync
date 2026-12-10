@@ -15,8 +15,7 @@ use super::*;
 
 const TOKEN: &str = "lfs-ongoing-token";
 /// `Basic` credential for `x-access-token:<TOKEN>`.
-const DEVELOPER_HEADER: &str =
-    "Authorization: Basic eC1hY2Nlc3MtdG9rZW46bGZzLW9uZ29pbmctdG9rZW4=";
+const DEVELOPER_HEADER: &str = "Authorization: Basic eC1hY2Nlc3MtdG9rZW46bGZzLW9uZ29pbmctdG9rZW4=";
 const POINTER_HEADER: &[u8] = b"version https://git-lfs.github.com/spec/v1\n";
 const TRACK_BIN: &str = "*.bin filter=lfs diff=lfs merge=lfs -text\n";
 
@@ -188,7 +187,9 @@ fn assert_pointer_with_object(pair: &QualifiedPair, remote: &LfsRemote, path: &s
         "{step}: '{path}' on the Git remote is not the pointer for SVN's bytes"
     );
     assert_eq!(
-        remote.object(&sha256(&from_svn)).map(|bytes| sha256(&bytes)),
+        remote
+            .object(&sha256(&from_svn))
+            .map(|bytes| sha256(&bytes)),
         Some(sha256(&from_svn)),
         "{step}: the LFS server does not hold the object for '{path}'"
     );
@@ -235,7 +236,10 @@ fn assert_sides_equal_through_remote_lfs(pair: &QualifiedPair, remote: &LfsRemot
         .into_iter()
         .filter(|name| svn_side.get(*name) != git_side.get(*name))
         .collect();
-    assert!(different.is_empty(), "{step}: the sides differ at {different:?}");
+    assert!(
+        different.is_empty(),
+        "{step}: the sides differ at {different:?}"
+    );
     assert_eq!(
         git_output(&pair.bridge, &["status", "--porcelain"]),
         "",
@@ -323,7 +327,11 @@ async fn assert_held(pair: &QualifiedPair, reason: &str, before: &Untouched, ste
         other => panic!("{step}: expected the hold {reason}, got {other:?}"),
     };
     assert_eq!(history_block_json(pair)["reason"], reason, "{step}");
-    assert_eq!(&observe(pair), before, "{step}: the refusal changed something");
+    assert_eq!(
+        &observe(pair),
+        before,
+        "{step}: the refusal changed something"
+    );
     assert_eq!(
         git_output(&pair.bridge, &["status", "--porcelain"]),
         "",
@@ -381,7 +389,10 @@ async fn git_adds_then_modifies_an_lfs_file() {
     assert_eq!(mapping_count(&pair), before.mappings + 1);
     assert_eq!(git_to_svn_applied_count(&pair, &sha), 1);
     let in_svn = svn_bytes(&pair, "assets/model.bin");
-    assert_eq!((sha256(&in_svn), in_svn.len()), (sha256(&first), first.len()));
+    assert_eq!(
+        (sha256(&in_svn), in_svn.len()),
+        (sha256(&first), first.len())
+    );
     assert_pointer_with_object(&pair, &remote, "assets/model.bin", "LFS add");
     assert_eq!(remote_tip(&pair), sha, "Git gets no commit of its own");
     assert_sides_equal_through_remote_lfs(&pair, &remote, "LFS add");
@@ -398,13 +409,19 @@ async fn git_adds_then_modifies_an_lfs_file() {
     assert_eq!(mapping_count(&pair), before.mappings + 2);
     assert_eq!(git_to_svn_applied_count(&pair, &sha), 1);
     let in_svn = svn_bytes(&pair, "assets/model.bin");
-    assert_eq!((sha256(&in_svn), in_svn.len()), (sha256(&second), second.len()));
+    assert_eq!(
+        (sha256(&in_svn), in_svn.len()),
+        (sha256(&second), second.len())
+    );
     assert_pointer_with_object(&pair, &remote, "assets/model.bin", "LFS modify");
     assert_sides_equal_through_remote_lfs(&pair, &remote, "LFS modify");
     assert_quiet(&pair, "LFS modify").await;
 
     let clone = fresh_clone(&pair, &remote, "after LFS modify");
-    assert_eq!(std::fs::read(clone.join("assets/model.bin")).unwrap(), second);
+    assert_eq!(
+        std::fs::read(clone.join("assets/model.bin")).unwrap(),
+        second
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -436,7 +453,13 @@ async fn a_pointer_pushed_without_its_object_holds_until_the_object_is_uploaded(
     );
     assert_eq!(git_to_svn_applied_count(&pair, &sha), 0);
     // A repeat holds again and still writes nothing.
-    assert_held(&pair, "lfs_object_missing", &before, "missing object, repeat").await;
+    assert_held(
+        &pair,
+        "lfs_object_missing",
+        &before,
+        "missing object, repeat",
+    )
+    .await;
 
     // The developer uploads the object; the pair's next cycle carries the commit.
     git_cli(&pair.developer, &["lfs", "push", "--all", "origin", "main"]);
@@ -502,8 +525,7 @@ async fn svn_adds_a_large_file_on_a_pair_imported_without_lfs() {
     assert_eq!(remote_blob(&pair, "media/small.dat"), binary(51, 100));
     let attributes = String::from_utf8(remote_blob(&pair, ".gitattributes")).unwrap();
     assert_eq!(
-        attributes,
-        "/media/large.dat filter=lfs diff=lfs merge=lfs -text\n",
+        attributes, "/media/large.dat filter=lfs diff=lfs merge=lfs -text\n",
         "the rule names the one path, not the extension"
     );
     assert_sides_equal_through_remote_lfs(&pair, &remote, "large SVN file");
@@ -556,7 +578,10 @@ async fn svn_edits_a_file_git_holds_as_a_pointer_and_the_round_trip_does_not_ech
 
     // Git edits it again: SVN gets the bytes.
     developer_pull(&pair);
-    assert_eq!(std::fs::read(pair.developer.join("scene.bin")).unwrap(), second);
+    assert_eq!(
+        std::fs::read(pair.developer.join("scene.bin")).unwrap(),
+        second
+    );
     let third = binary(62, 16_000);
     developer_write(&pair, "scene.bin", &third);
     developer_commit_all(&pair, "Git edits the LFS file");
@@ -573,7 +598,11 @@ async fn svn_edits_a_file_git_holds_as_a_pointer_and_the_round_trip_does_not_ech
     assert_eq!(
         git_output(
             &pair.bare,
-            &["rev-list", "--count", &format!("{}..refs/heads/main", start.git_tip)],
+            &[
+                "rev-list",
+                "--count",
+                &format!("{}..refs/heads/main", start.git_tip)
+            ],
         ),
         "3"
     );
@@ -634,7 +663,13 @@ async fn without_git_lfs_a_pair_with_a_threshold_is_held_before_git_is_written()
     let sha = developer_commit_all(&pair, "plain Git change");
     developer_push(&pair);
     let before = observe(&pair);
-    assert_held(&pair, "lfs_unavailable", &before, "no git-lfs, both pending").await;
+    assert_held(
+        &pair,
+        "lfs_unavailable",
+        &before,
+        "no git-lfs, both pending",
+    )
+    .await;
     assert_eq!(git_to_svn_applied_count(&pair, &sha), 0);
 
     // A pair with no threshold and a rule in Git needs git-lfs for that file only.
@@ -662,7 +697,13 @@ async fn without_git_lfs_an_svn_edit_of_a_pointer_file_is_held() {
     pair.engine
         .set_lfs_probe_search_path(Some(path_without_git_lfs(&pair)));
     let before = observe(&pair);
-    assert_held(&pair, "lfs_unavailable", &before, "SVN edit without git-lfs").await;
+    assert_held(
+        &pair,
+        "lfs_unavailable",
+        &before,
+        "SVN edit without git-lfs",
+    )
+    .await;
 
     pair.engine.set_lfs_probe_search_path(None);
     cycle(&pair, 1, 0, "git-lfs installed").await;
@@ -690,7 +731,10 @@ async fn a_commit_that_only_moves_a_file_into_lfs_writes_nothing_to_svn() {
 
     // Now the blob becomes a pointer and nothing else changes.
     git_cli(&pair.developer, &["add", "--renormalize", "texture.bin"]);
-    git_cli(&pair.developer, &["commit", "--quiet", "-m", "move into LFS"]);
+    git_cli(
+        &pair.developer,
+        &["commit", "--quiet", "-m", "move into LFS"],
+    );
     let sha = get_head_sha(&pair.developer);
     developer_push(&pair);
     assert_eq!(remote_blob(&pair, "texture.bin"), pointer_for(&bytes));
@@ -717,7 +761,14 @@ async fn a_commit_that_only_moves_a_file_into_lfs_writes_nothing_to_svn() {
         .expect("a no-target receipt for the migration commit");
     let receipt: serde_json::Value = serde_json::from_str(&receipt).unwrap();
     assert_eq!(receipt["outcome"], "no_svn_delta", "{receipt}");
-    assert_eq!(pair.engine.db().get_repo_watermark(&pair.repo_id).unwrap().1, sha);
+    assert_eq!(
+        pair.engine
+            .db()
+            .get_repo_watermark(&pair.repo_id)
+            .unwrap()
+            .1,
+        sha
+    );
     assert_eq!(svn_bytes(&pair, "texture.bin"), bytes);
     assert_sides_equal_through_remote_lfs(&pair, &remote, "migration");
     assert_quiet(&pair, "migration").await;
@@ -739,12 +790,24 @@ async fn other_filters_and_partial_pointers_stay_held() {
         &["push", "--quiet", "--no-verify", "origin", "main"],
     );
     let before = observe(&pair);
-    assert_held(&pair, "unsupported_git_semantics", &before, "another filter").await;
+    assert_held(
+        &pair,
+        "unsupported_git_semantics",
+        &before,
+        "another filter",
+    )
+    .await;
 
     // A pointer cut short under the LFS filter is not replaced by anything.
     let pair = pair_with_partial_pointer().await;
     let before = observe(&pair);
-    let detail = assert_held(&pair, "unsupported_git_semantics", &before, "partial pointer").await;
+    let detail = assert_held(
+        &pair,
+        "unsupported_git_semantics",
+        &before,
+        "partial pointer",
+    )
+    .await;
     assert!(detail.contains("cut.bin"), "{detail}");
 }
 
@@ -760,7 +823,10 @@ async fn pair_with_partial_pointer() -> QualifiedPair {
     partial.truncate(partial.len() - 12);
     developer_write(&pair, "cut.bin", &partial);
     git_cli(&pair.developer, &["add", "cut.bin"]);
-    git_cli(&pair.developer, &["commit", "--quiet", "-m", "a partial pointer"]);
+    git_cli(
+        &pair.developer,
+        &["commit", "--quiet", "-m", "a partial pointer"],
+    );
     git_cli(&pair.developer, &["push", "--quiet", "origin", "main"]);
     pair
 }
@@ -788,8 +854,8 @@ async fn a_large_file_that_git_would_commit_whole_is_held() {
     let remote = serve(&pair);
     pair.engine.set_lfs_threshold_bytes(4096);
     // The checkout has an LFS clean filter that does not make pointers.
-    let passthrough = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/passthrough_filter_process.py");
+    let passthrough =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/passthrough_filter_process.py");
     git_cli(&pair.bridge, &["config", "filter.lfs.clean", "cat"]);
     git_cli(&pair.bridge, &["config", "filter.lfs.smudge", "cat"]);
     git_cli(

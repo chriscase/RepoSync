@@ -488,7 +488,7 @@ mod svn_trunk_projection_196 {
             assert!(
                 attributes
                     .lines()
-                    .any(|line| line.starts_with("trunk/asset ") && line.contains("filter=lfs")),
+                    .any(|line| line.starts_with("/trunk/asset ") && line.contains("filter=lfs")),
                 "{attributes}"
             );
             assert!(

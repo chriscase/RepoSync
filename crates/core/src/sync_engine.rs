@@ -881,8 +881,7 @@ impl SyncEngine {
         }
         let paths: Vec<String> = sizes.keys().cloned().collect();
         let filters = |paths: &[String]| {
-            crate::lfs::checkout_filter_attributes(repo_path, paths)
-                .map_err(SvnStageRefusal::Other)
+            crate::lfs::checkout_filter_attributes(repo_path, paths).map_err(SvnStageRefusal::Other)
         };
         let mut current = filters(&paths)?;
         let large: Vec<&String> = paths
@@ -6741,11 +6740,9 @@ impl SyncEngine {
             sync_git_command_output(git.repo_path(), &args, Duration::from_secs(30), None)
                 .filter(|output| output.status.success())
                 .ok_or_else(|| {
-                    SyncError::GitError(crate::errors::GitError::Git2Error(
-                        git2::Error::from_str(
-                            "the attributes of incoming Git LFS pointers could not be read",
-                        ),
-                    ))
+                    SyncError::GitError(crate::errors::GitError::Git2Error(git2::Error::from_str(
+                        "the attributes of incoming Git LFS pointers could not be read",
+                    )))
                 })?;
         let lfs_paths: HashSet<&[u8]> = attributes
             .stdout
@@ -6766,9 +6763,8 @@ impl SyncEngine {
                 "The incoming Git commits hold '{path}' as a Git LFS pointer for object {} ({} bytes)",
                 pointer.oid, pointer.size
             );
-            self.ensure_bridge_lfs(git.repo_path()).map_err(|reason| {
-                self.lfs_unavailable_hold(&object, "SVN", &reason, Some(to))
-            })?;
+            self.ensure_bridge_lfs(git.repo_path())
+                .map_err(|reason| self.lfs_unavailable_hold(&object, "SVN", &reason, Some(to)))?;
             crate::lfs::hydrate_verified_lfs_pointer(
                 git.repo_path(),
                 content,
@@ -9781,15 +9777,29 @@ repo = "test/test-repo"
         ) else {
             return;
         };
+        let tip_before = crate::git::GitClient::new(fixture.git_dir.path())
+            .unwrap()
+            .head_sha()
+            .unwrap();
         let error = fixture
             .engine
             .checkout_admitted_git_batch(&fixture.admission, &fixture.child)
-            .unwrap_err()
-            .to_string();
+            .unwrap_err();
+        // The object is asked for before the checkout moves, so the refused
+        // download is a named hold and the checkout is left where it was.
         assert!(
-            error.contains("git reset to replay target failed")
-                && error.to_lowercase().contains("smudge"),
-            "{error}"
+            matches!(&error, SyncError::HistoryBlocked { reason, detail }
+                if reason == "lfs_object_missing"
+                    && detail.contains("asset.bin")
+                    && detail.to_lowercase().contains("smudge")),
+            "{error:?}"
+        );
+        assert_eq!(
+            crate::git::GitClient::new(fixture.git_dir.path())
+                .unwrap()
+                .head_sha()
+                .unwrap(),
+            tip_before
         );
         let requests = fixture.origin.requests();
         assert!(

@@ -1678,6 +1678,53 @@ mod tests {
     }
 
     #[test]
+    fn test_canonical_lfs_pointer_accepts_only_the_exact_text() {
+        let pointer = create_lfs_pointer(b"payload");
+        let parsed = canonical_lfs_pointer(pointer.as_bytes()).unwrap();
+        assert_eq!(parsed.size, 7);
+        // Cut short, extended, or with an oid in another form: not a pointer.
+        assert!(canonical_lfs_pointer(&pointer.as_bytes()[..pointer.len() - 1]).is_none());
+        assert!(canonical_lfs_pointer(format!("{pointer}ext-0 x\n").as_bytes()).is_none());
+        assert!(canonical_lfs_pointer(pointer.to_uppercase().as_bytes()).is_none());
+        assert!(canonical_lfs_pointer(
+            b"version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 1\n"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn test_hydrate_verifies_the_local_object_and_refuses_an_oversized_pointer() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        let payload = b"verified payload";
+        let pointer = create_lfs_pointer(payload);
+        let oid = parse_lfs_pointer(pointer.as_bytes()).unwrap().oid;
+        let object = local_lfs_object_path(dir.path(), &oid);
+        std::fs::create_dir_all(object.parent().unwrap()).unwrap();
+        std::fs::write(&object, payload).unwrap();
+        assert_eq!(
+            hydrate_verified_lfs_pointer(dir.path(), pointer.as_bytes(), None, 1024).unwrap(),
+            payload
+        );
+        assert_eq!(
+            hydrate_verified_lfs_pointer(dir.path(), pointer.as_bytes(), None, 4),
+            Err(LfsHydrateError::TooLarge { size: 16, max: 4 })
+        );
+        // A local copy with other bytes of the same length is not returned: it
+        // is removed, and with no remote to ask the object is missing.
+        std::fs::write(&object, b"tampered payload").unwrap();
+        assert!(matches!(
+            hydrate_verified_lfs_pointer(dir.path(), pointer.as_bytes(), None, 1024),
+            Err(LfsHydrateError::Missing(_) | LfsHydrateError::Mismatch(_))
+        ));
+        assert!(!object.exists());
+        assert!(matches!(
+            hydrate_verified_lfs_pointer(dir.path(), b"not a pointer", None, 1024),
+            Err(LfsHydrateError::Mismatch(_))
+        ));
+    }
+
+    #[test]
     fn test_preflight_check() {
         // This test depends on the host environment. If git-lfs is
         // installed, it should pass. We only verify the function doesn't
