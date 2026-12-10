@@ -670,3 +670,124 @@ async fn handled_commit_records_in_the_old_database_are_refused_at_preview_by_na
     }
     assert!(preview(&site).await.unwrap().review_sha256().is_some());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn externals_and_names_the_engine_does_not_write_are_refused_until_they_are_removed() {
+    let site = trunk_and_branch();
+    // A name the current engine refuses to write, carried by the old bridge.
+    site.svn_work("main", "company file with a colon", |wc| {
+        write(wc, "notes/a:b.txt", "colon\n");
+        svn_add_all(wc);
+    });
+    site.legacy_cycle("main");
+    // External definitions on the branch and on a directory with a space.
+    site.svn_work("rel", "company externals", |wc| {
+        write(wc, "third party/readme.txt", "vendor\n");
+        svn_add_all(wc);
+        svn(
+            wc,
+            &["propset", "-q", "svn:externals", "^/trunk vendor", "."],
+        );
+        svn(
+            wc,
+            &[
+                "propset",
+                "-q",
+                "svn:externals",
+                "^/trunk lib",
+                "third party",
+            ],
+        );
+    });
+    site.legacy_cycle("rel");
+    site.pause_all();
+    site.refresh_mirror();
+    let before = std::fs::read(site.db_path()).unwrap();
+    let verified = preview(&site).await.unwrap();
+    untouched(&site, &before);
+    assert_eq!(verified.review_sha256(), None);
+    assert_eq!(
+        refusal(&site, &verified, "main"),
+        Some(SiteRefusal::PathNameUnsupported)
+    );
+    assert_eq!(
+        report(&site, &verified, "main").refused_paths.sample,
+        ["notes/a:b.txt"]
+    );
+    assert_eq!(
+        refusal(&site, &verified, "rel"),
+        Some(SiteRefusal::SvnExternalsPresent)
+    );
+    assert_eq!(
+        report(&site, &verified, "rel").refused_paths.sample,
+        [".", "third party"]
+    );
+
+    // The documented way out of each, through the old service.
+    site.svn_work("main", "rename the file", |wc| {
+        svn(wc, &["mv", "-q", "notes/a:b.txt@", "notes/a-b.txt"]);
+    });
+    site.legacy_cycle("main");
+    site.svn_work("rel", "drop the externals", |wc| {
+        svn(wc, &["propdel", "-q", "svn:externals", "."]);
+        svn(wc, &["propdel", "-q", "svn:externals", "third party"]);
+    });
+    site.legacy_cycle("rel");
+    let (_verified, _db) = upgrade(&site).await;
+    for name in ["main", "rel"] {
+        syncs_both_ways_without_replay(&site, name, 0).await;
+    }
+    let [_, git] = site.sides("main");
+    assert_eq!(git["notes/a-b.txt"], b"colon\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pair_with_lfs_configured_is_compared_blob_against_stored_bytes() {
+    let mut site = trunk_and_branch();
+    site.create_branch_pair("main", "pointers");
+    site.conn()
+        .execute("UPDATE repositories SET lfs_threshold_mb=5", [])
+        .unwrap();
+    // Git holds an LFS pointer and its attributes line where SVN holds the file.
+    site.svn_work("pointers", "company binary", |wc| {
+        write(wc, "big.bin", "the bytes themselves\n");
+        svn_add_all(wc);
+    });
+    site.git_work("pointers", "team pointer", |clone| {
+        write(
+            clone,
+            "big.bin",
+            "version https://git-lfs.github.com/spec/v1\noid sha256:98ea6e4f216f2fb4b69fff9b3a44842c38686ca685f3f55dc48c5d3fb1107be4\nsize 21\n",
+        );
+        write(
+            clone,
+            ".gitattributes",
+            "big.bin filter=lfs diff=lfs merge=lfs -text\n",
+        );
+    });
+    skip_cursors(&site, "pointers");
+    site.pause_all();
+    site.refresh_mirror();
+    let verified = preview(&site).await.unwrap();
+    assert_eq!(
+        refusal(&site, &verified, "pointers"),
+        Some(SiteRefusal::ContentDiffers)
+    );
+    assert_eq!(
+        report(&site, &verified, "pointers").refused_paths.sample,
+        ["only in Git: .gitattributes", "content differs: big.bin"]
+    );
+    // A pair that has the setting and never stored a file through LFS is
+    // equal on both sides. Without the refused pair the site upgrades.
+    assert_eq!(refusal(&site, &verified, "main"), None);
+    assert_eq!(refusal(&site, &verified, "rel"), None);
+    let id = site.pair("pointers").id.clone();
+    site.conn()
+        .execute("DELETE FROM repositories WHERE id=?1", [&id])
+        .unwrap();
+    site.pairs.retain(|pair| pair.id != id);
+    let (_verified, _db) = upgrade(&site).await;
+    for name in ["main", "rel"] {
+        syncs_both_ways_without_replay(&site, name, 0).await;
+    }
+}

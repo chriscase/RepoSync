@@ -731,8 +731,10 @@ impl Site {
                         "-q",
                         "--force",
                         // The installed bridge applied the revision's diff,
-                        // which is in SVN's stored form.
+                        // which is in SVN's stored form and holds nothing
+                        // of an external.
                         "--ignore-keywords",
+                        "--ignore-externals",
                         &format!("{}@{rev}", url_join(&url, path)),
                         // A local name may hold an `@` of its own.
                         &format!("{}@", target.display()),

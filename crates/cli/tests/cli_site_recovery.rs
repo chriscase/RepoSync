@@ -142,3 +142,60 @@ fn one_refused_pair_fails_the_site_preview_with_a_report_for_every_pair() {
     );
     assert_eq!(std::fs::read(site.db_path()).unwrap(), before);
 }
+
+#[test]
+fn the_preview_lists_the_paths_of_a_content_refusal_and_what_it_accepted_as_svn_only() {
+    let site = Site::six_pairs();
+    // A company file the old bridge moved past without carrying it.
+    let revision = site.svn_work("feature-y", "company file", |wc| {
+        std::fs::write(wc.join("extra file.txt"), "company\n").unwrap();
+        run("svn", Some(wc), &["add", "-q", "extra file.txt"]);
+    });
+    let id = &site.pair("feature-y").id;
+    site.conn()
+        .execute(
+            "UPDATE repositories SET last_svn_rev=?2 WHERE id=?1",
+            rusqlite::params![id, revision],
+        )
+        .unwrap();
+    site.conn()
+        .execute(
+            "UPDATE kv_state SET value=?2 WHERE key='last_svn_rev_'||?1",
+            rusqlite::params![id, revision.to_string()],
+        )
+        .unwrap();
+    // An empty directory and an ignore list on another branch.
+    site.svn_work("release-2", "company directory", |wc| {
+        run("svn", Some(wc), &["mkdir", "-q", "kept"]);
+        run(
+            "svn",
+            Some(wc),
+            &["propset", "-q", "svn:ignore", "*.o", "."],
+        );
+    });
+    site.legacy_cycle("release-2");
+    site.pause_all();
+    site.refresh_mirror();
+    let before = std::fs::read(site.db_path()).unwrap();
+    let (ok, stdout, stderr) = reposync(&site, "site-preview", &[]);
+    assert!(!ok);
+    assert!(
+        stdout.contains(
+            "  REFUSED (content_differs): The files of the SVN branch at its verified frontier and of the Git branch tip differ.\n  The paths this is about:\n    only in SVN: extra file.txt\n"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("  Directories without files, in SVN only. Git cannot hold them and they are not synced:\n    kept\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("They stay in SVN and are not synced: svn:ignore (1)\n"),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains("1 of 6 pairs could not be verified. Nothing was written."),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read(site.db_path()).unwrap(), before);
+}

@@ -103,7 +103,11 @@ fn reviewed(site: &Site, verified: &VerifiedSite) -> String {
     let refused: Vec<_> = site
         .pairs
         .iter()
-        .filter_map(|pair| Some((&pair.git_branch, refusal(site, verified, &pair.git_branch)?)))
+        .filter_map(|pair| {
+            let reason = refusal(site, verified, &pair.git_branch)?;
+            let report = verified.reports().iter().find(|r| r.repo_id == pair.id);
+            Some((&pair.git_branch, reason, report.map(|r| &r.refused_paths)))
+        })
         .collect();
     assert!(refused.is_empty(), "{refused:?}");
     verified.review_sha256().unwrap().to_owned()
