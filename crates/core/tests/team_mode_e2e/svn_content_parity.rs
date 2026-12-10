@@ -10,21 +10,21 @@
 
 use super::*;
 
-fn put(pair: &QualifiedPair, path: &str, bytes: &[u8]) {
+pub(super) fn put(pair: &QualifiedPair, path: &str, bytes: &[u8]) {
     let target = pair.wc.join(path);
     std::fs::create_dir_all(target.parent().unwrap()).unwrap();
     std::fs::write(target, bytes).unwrap();
 }
 
 /// Commit everything in the working copy as one revision.
-fn commit(pair: &QualifiedPair, message: &str) -> i64 {
+pub(super) fn commit(pair: &QualifiedPair, message: &str) -> i64 {
     svn_cli(&pair.wc, &["add", "--force", "--quiet", "."]);
     let revision = svn_commit_wc(&pair.wc, message);
     svn_cli(&pair.wc, &["update", "--quiet"]);
     revision
 }
 
-fn svn(pair: &QualifiedPair, args: &[&str]) {
+pub(super) fn svn(pair: &QualifiedPair, args: &[&str]) {
     svn_cli(&pair.wc, args);
 }
 
@@ -38,7 +38,10 @@ fn svn_content_at(pair: &QualifiedPair, revision: i64) -> BTreeMap<String, Vec<u
 
 /// The files and links SVN holds at `revision`, each with the Git mode it stands for:
 /// a link's bytes are its target, read without following it.
-fn svn_tree_at(pair: &QualifiedPair, revision: i64) -> BTreeMap<String, (Vec<u8>, &'static str)> {
+pub(super) fn svn_tree_at(
+    pair: &QualifiedPair,
+    revision: i64,
+) -> BTreeMap<String, (Vec<u8>, &'static str)> {
     fn visit(root: &Path, dir: &Path, files: &mut BTreeMap<String, (Vec<u8>, &'static str)>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let entry = entry.unwrap();
@@ -112,7 +115,7 @@ fn describe(bytes: Option<&Vec<u8>>) -> String {
 /// Both sides hold the same paths with the same bytes and the same type: a regular
 /// file, an executable file or a link, whose bytes are its target. The Git side is
 /// read from the remote, not from the engine's checkout.
-fn assert_sides_equal(pair: &QualifiedPair, step: &str) {
+pub(super) fn assert_sides_equal(pair: &QualifiedPair, step: &str) {
     let head = svn_youngest(&pair.svn_repo_root);
     let svn_side = svn_content_at(pair, head);
     let git_side = tracked_tree_at(&pair.bare, "refs/heads/main");
@@ -171,7 +174,7 @@ fn assert_sides_equal(pair: &QualifiedPair, step: &str) {
 }
 
 /// Run one cycle that must carry `revisions` SVN revisions to Git and leave both sides equal.
-async fn sync_to_git(pair: &QualifiedPair, revisions: usize, step: &str) {
+pub(super) async fn sync_to_git(pair: &QualifiedPair, revisions: usize, step: &str) {
     let stats = pair
         .engine
         .run_sync_cycle()
@@ -185,12 +188,12 @@ async fn sync_to_git(pair: &QualifiedPair, revisions: usize, step: &str) {
     assert_sides_equal(pair, step);
 }
 
-async fn pair(label: &str) -> QualifiedPair {
+pub(super) async fn pair(label: &str) -> QualifiedPair {
     QualifiedPair::new_with_svn_branch(&unique_pair_id(label), "trunk").await
 }
 
 /// Bytes that no text encoding accepts: every byte value, NULs and a PNG signature.
-fn binary(seed: u8, len: usize) -> Vec<u8> {
+pub(super) fn binary(seed: u8, len: usize) -> Vec<u8> {
     let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0".to_vec();
     bytes.extend((0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)));
     bytes
@@ -814,7 +817,7 @@ async fn git_changes_still_reach_svn_between_content_revisions() {
 }
 
 /// One cycle that carries `commits` Git commits to SVN and leaves both sides equal.
-async fn sync_to_svn(pair: &QualifiedPair, commits: usize, step: &str) {
+pub(super) async fn sync_to_svn(pair: &QualifiedPair, commits: usize, step: &str) {
     let stats = pair
         .engine
         .run_sync_cycle()
@@ -829,7 +832,7 @@ async fn sync_to_svn(pair: &QualifiedPair, commits: usize, step: &str) {
 }
 
 /// A cycle with nothing pending does nothing: no echo of the last change.
-async fn assert_quiet(pair: &QualifiedPair, step: &str) {
+pub(super) async fn assert_quiet(pair: &QualifiedPair, step: &str) {
     let revision = svn_youngest(&pair.svn_repo_root);
     let tip = git_output(&pair.bare, &["rev-parse", "refs/heads/main"]);
     let stats = pair.engine.run_sync_cycle().await.unwrap();
@@ -850,14 +853,14 @@ async fn assert_quiet(pair: &QualifiedPair, step: &str) {
     );
 }
 
-fn developer_pull(pair: &QualifiedPair) {
+pub(super) fn developer_pull(pair: &QualifiedPair) {
     git_cli(
         &pair.developer,
         &["pull", "--quiet", "--ff-only", "origin", "main"],
     );
 }
 
-fn developer_push(pair: &QualifiedPair) {
+pub(super) fn developer_push(pair: &QualifiedPair) {
     git_cli(&pair.developer, &["push", "--quiet", "origin", "main"]);
 }
 
@@ -865,7 +868,7 @@ fn svn_has_executable(pair: &QualifiedPair, path: &str) -> bool {
     svn_tree_at(pair, svn_youngest(&pair.svn_repo_root))[path].1 == "100755"
 }
 
-fn git_mode(pair: &QualifiedPair, path: &str) -> String {
+pub(super) fn git_mode(pair: &QualifiedPair, path: &str) -> String {
     git_output(&pair.bare, &["ls-tree", "refs/heads/main", "--", path])
         .split(' ')
         .next()
@@ -1252,7 +1255,7 @@ fn git_link_target(pair: &QualifiedPair, path: &str) -> String {
 }
 
 /// Stage everything in the developer clone and commit it.
-fn developer_commit_all(pair: &QualifiedPair, message: &str) {
+pub(super) fn developer_commit_all(pair: &QualifiedPair, message: &str) {
     git_cli(&pair.developer, &["add", "--all"]);
     git_cli(&pair.developer, &["commit", "--quiet", "-m", message]);
 }

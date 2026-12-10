@@ -92,7 +92,12 @@ every file, in the form SVN stores them.
 | Files with `svn:keywords` | Git holds the unexpanded form (`$Id$`), which is what SVN stores. Do not commit expanded keywords. |
 | Files with `svn:eol-style` | Git holds SVN's stored line endings. A Git commit that SVN would store differently is held before anything is written to SVN. |
 | Git submodules | Not carried. A commit that adds a submodule or moves its pointer holds the pair until an operator skips it. |
-| `svn:externals` | Not carried. The import refuses them. |
+| `svn copy` of a file or folder, from inside or outside the pair's SVN path | Git gets the copies as new files with the same bytes. Git does not record where they were copied from. |
+| `svn move` or rename | Git gets the old path deleted and the new path added, in one commit. |
+| A file or folder replaced in one SVN revision (deleted and added again) | Git gets the new content. |
+| `svn merge` (a whole branch, one revision, or a reverse merge) | Git gets one ordinary commit with the file changes the merge made. `svn:mergeinfo` stays in SVN only. A revision that records a merge and changes no file makes no Git commit. |
+| An SVN tag or branch copy, or any other revision outside the pair's SVN path | Nothing is written to Git. The audit log gets one `svn_to_git_no_target` row naming the revisions, and the pair goes on syncing. |
+| `svn:externals` | Not carried. A revision that sets `svn:externals` on a folder in the pair's SVN path holds the pair with `svn_externals` until the property is removed in SVN. The import refuses them. |
 | A link named `.gitignore`, `.gitattributes` or `.gitmodules` | Refused. |
 
 A Git `.gitattributes` rule or a `core.autocrlf` setting that rewrites line

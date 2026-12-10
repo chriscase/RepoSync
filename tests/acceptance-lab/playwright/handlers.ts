@@ -41,6 +41,67 @@ export async function requireRepeatIdle(lab: Lab, pair: Pair): Promise<void> {
   });
 }
 
+// Credentials for an svn subcommand that talks to the server from inside a
+// lab.commitSvn script or an observer script.
+const svnAuth = `--non-interactive --config-dir "$HOME/.svn" --username svc-sync --password "$SVN_PASSWORD"`;
+
+// One server-side svn command (copy, mkdir) with no working copy; returns the
+// revision it committed.
+async function svnServerSide(lab: Lab, command: string): Promise<string> {
+  const output = await lab.observer(`set -eu\nexport LC_ALL=C\nsvn ${command} ${svnAuth}\n`);
+  const committed = output.match(/^Committed revision ([0-9]+)\.$/m);
+  if (!committed) throw new Error("server-side svn command did not return a committed revision");
+  return committed[1];
+}
+
+// Both sides hold the same paths, each with the same bytes and the same type:
+// a file, an executable file, or a link with the same target. The whole SVN
+// path is compared with the whole published Git tree.
+export async function requireSidesEqual(lab: Lab, pair: Pair, step: string): Promise<void> {
+  const svn = await lab.svnTree(pair);
+  const git = await lab.gitTree(pair);
+  const names = [...new Set([...Object.keys(svn), ...Object.keys(git)])].sort();
+  if (names.length === 0) throw new Error(`${step}: both sides are empty; nothing was compared`);
+  const different = names.filter(name => svn[name] !== git[name])
+    .map(name => `${name}: SVN ${svn[name] ?? "absent"} / Git ${git[name] ?? "absent"}`);
+  if (different.length > 0) throw new Error(`${step}: SVN and Git differ: ${different.join("; ")}`);
+}
+
+// One more ordinary change on each side crosses, both sides are equal again, and
+// a repeat trigger does nothing.
+export async function requireKeepsSyncing(lab: Lab, pair: Pair, label: string): Promise<void> {
+  if (!/^[a-z0-9]+$/.test(label)) throw new Error("invalid follow-up label");
+  await lab.syncSvnChange(pair, `printf 'svn after ${label}\\n' > after-${label}-svn.txt\nsvn add after-${label}-svn.txt\n`);
+  if (await lab.gitBytes(pair, `after-${label}-svn.txt`) !== `svn after ${label}\n`) throw new Error(`the SVN change after ${label} did not reach Git`);
+  await lab.syncGitChange(pair, `printf 'git after ${label}\\n' > after-${label}-git.txt\ngit add after-${label}-git.txt\ngit commit -m 'after ${label}'\n`);
+  if (await lab.svnBytes(pair, `after-${label}-git.txt`) !== `git after ${label}\n`) throw new Error(`the Git change after ${label} did not reach SVN`);
+  await requireSidesEqual(lab, pair, `one more change on each side after ${label}`);
+  await requireRepeatIdle(lab, pair);
+}
+
+// An SVN revision that changes nothing under the pair path is recorded by exactly
+// one svn_to_git_no_target audit row. Git, the receipts and the pair's
+// checkpoints stay as they were: the SVN checkpoint remains on the last revision
+// that changed the pair path.
+export async function requireOutsideRevisionPassed(lab: Lab, pair: Pair, revision: string): Promise<void> {
+  if (!/^[0-9]+$/.test(revision)) throw new Error("invalid outside-path revision");
+  const before = await lab.snap(pair);
+  const log = await lab.svnRevisionLog(pair, revision);
+  if (log.includes(`>/${pair.svnBranch || "trunk"}/`) || log.includes(`>/${pair.svnBranch || "trunk"}<`)) {
+    throw new Error(`r${revision} changes the pair path; it is not an outside-path revision`);
+  }
+  await lab.triggerSvn(revision);
+  const rows = async () => lab.sqlRows(`SELECT details FROM audit_log WHERE repo_id='${pair.id}' AND svn_rev=${revision} AND action='svn_to_git_no_target' AND success=1;`);
+  await lab.waitUntil(async () => (await rows()).length > 0);
+  await lab.expectNoWrite(pair, () => lab.triggerSvn(revision));
+  const recorded = await rows();
+  if (recorded.length !== 1) throw new Error(`outside-path revision r${revision} has ${recorded.length} svn_to_git_no_target audit rows instead of one`);
+  const after = await lab.snap(pair);
+  for (const field of ["git", "maps", "records", "watermark", "gitWatermark", "gitColumn"] as const) {
+    if (after[field] !== before[field]) throw new Error(`outside-path revision r${revision} changed ${field}: ${before[field]} -> ${after[field]}`);
+  }
+}
+
 async function linearPublication(lab: Lab, pair: Pair, commits: string[], path: string, expectedIntermediates: string[], timeout = 90_000): Promise<Outcome> {
   const tip = commits[commits.length - 1] || "";
   const configured = (lab as Lab & {publicationWaitTimeout?: number}).publicationWaitTimeout;
@@ -1206,30 +1267,13 @@ rm -f "$body" "$body.err" "$meta"
       lab.pass("SVN link reached Git as a link with the same target; repeat trigger was idle");
       return;
     }
-    case "GIT-EOL":
     case "GIT-LFS-ONGOING":
-    case "GIT-TAG-LIFECYCLE":
-    case "SVN-EXTERNALS":
-    case "SVN-COPY":
-    case "SVN-REPLACE":
-    case "SVN-TAG-COPY":
-    case "SVN-MERGE-NORMAL":
-    case "SVN-MERGE-REVERSE":
-    case "SVN-MERGE-CHERRY":
-    case "SVN-MERGEINFO-ONLY": {
+    case "GIT-TAG-LIFECYCLE": {
       const pair = await own(lab, op);
       const before = await lab.snap(pair);
-      if (op.id === "GIT-EOL") {
-        await lab.commitGit(pair, "printf 'line\\n' > eol.txt\ngit add eol.txt\ngit commit -m lf\nprintf 'line\\r\\n' > eol.txt\ngit add eol.txt\ngit commit -m crlf\n");
-        await lab.triggerGit(pair.gitRepo);
-      } else if (op.id === "GIT-TAG-LIFECYCLE") {
+      if (op.id === "GIT-TAG-LIFECYCLE") {
         await lab.commitGit(pair, "git tag -a labtag -m tag\ngit push origin labtag || true\n");
         await lab.triggerGit(pair.gitRepo);
-      } else if (op.id.startsWith("SVN-MERGE")) {
-        await lab.commitSvn(pair, "printf 'trunk\\n' > merged.txt\nsvn add merged.txt\n");
-        await lab.observer(`svn copy --parents --non-interactive --username svc-sync --password "$SVN_PASSWORD" ${pair.svnUrl}/trunk ${pair.svnUrl}/branches/${slug(op.id)} -m branch`);
-      } else if (op.id === "SVN-EXTERNALS") {
-        await lab.commitSvn(pair, "svn propset svn:externals 'ext https://denied-target:8443/svn/nope' .\n");
       } else {
         await lab.commitSvn(pair, "printf 'other\\n' > other.txt\nsvn add other.txt\n");
       }
@@ -1250,6 +1294,192 @@ rm -f "$body" "$body.err" "$meta"
         return;
       }
       lab.gap(`${op.id} contract is ${op.contract}. Observed unchanged=${unchanged}. A refusal or partial publish is not the successful workflow.`);
+      return;
+    }
+    case "GIT-EOL": {
+      // Git holds line endings as bytes; SVN stores the same bytes. The same file
+      // goes from LF to CRLF in two commits, then a mixed file is added.
+      const pair = await own(lab, op);
+      await lab.syncGitChange(pair, "printf 'line\\n' > eol.txt\ngit add eol.txt\ngit commit -m lf\nprintf 'line\\r\\n' > eol.txt\ngit add eol.txt\ngit commit -m crlf\n");
+      await lab.waitUntil(async () => await lab.svnBytesOrMissing(pair, "eol.txt") === "line\r\n");
+      await lab.syncGitChange(pair, "printf 'unix\\nwindows\\r\\nold mac\\rend' > mixed.txt\ngit add mixed.txt\ngit commit -m mixed\n");
+      if (await lab.svnBytes(pair, "mixed.txt") !== "unix\nwindows\r\nold mac\rend") throw new Error("mixed line endings changed on the way to SVN");
+      await requireSidesEqual(lab, pair, "Git CRLF and mixed files");
+      // An SVN edit to the CRLF file keeps its line endings on the way back.
+      await lab.syncSvnChange(pair, "printf 'line\\r\\nsecond\\r\\n' > eol.txt\n");
+      if (await lab.gitBytes(pair, "eol.txt") !== "line\r\nsecond\r\n") throw new Error("SVN edit to the CRLF file changed its line endings in Git");
+      // A file SVN stores under svn:eol-style native: Git holds LF, and a Git
+      // edit with LF crosses and leaves the property in place.
+      await lab.syncSvnChange(pair, "printf 'one\\ntwo\\n' > native.txt\nsvn add native.txt\nsvn propset svn:eol-style native native.txt\n");
+      if (await lab.gitBytes(pair, "native.txt") !== "one\ntwo\n") throw new Error("Git does not hold the native file with LF");
+      await lab.syncGitChange(pair, "printf 'one\\ntwo\\nthree\\n' > native.txt\ngit add native.txt\ngit commit -m native\n");
+      if (await lab.svnProperty(pair, "native.txt", "svn:eol-style") !== "native") throw new Error("svn:eol-style was lost");
+      await requireSidesEqual(lab, pair, "svn:eol-style native file edited in Git");
+      await requireKeepsSyncing(lab, pair, "eol");
+      lab.pass("LF to CRLF, a mixed file and an svn:eol-style native file crossed with the same bytes on both sides; both sides then took one more change each and a repeat trigger was idle. The hold for a Git edit that SVN would store with other line endings (svn_would_store_other_bytes) is not staged here");
+      return;
+    }
+    case "SVN-COPY": {
+      const pair = await own(lab, op);
+      const seeded = await lab.syncSvnChange(pair, "mkdir src\nprintf 'a v1\\n' > src/a.txt\nprintf '#!/bin/sh\\n' > src/run.sh\nsvn add src\nsvn propset svn:executable '*' src/run.sh\n");
+      await lab.syncSvnChange(pair, "printf 'a v2\\n' > src/a.txt\n");
+      // A file copy, a directory copy, and a copy of the file as it was one revision earlier.
+      await lab.syncSvnChange(pair, `svn copy src/a.txt copy.txt\nsvn copy src srccopy\nsvn copy ${svnAuth} ${pair.svnUrl}/${pair.svnBranch || "trunk"}/src/a.txt@${seeded.svn} old.txt\n`);
+      if (await lab.gitBytes(pair, "copy.txt") !== "a v2\n") throw new Error("file copy does not hold the source bytes in Git");
+      if (await lab.gitBytes(pair, "srccopy/a.txt") !== "a v2\n") throw new Error("directory copy does not hold the source bytes in Git");
+      if (await lab.gitEntryMode(pair, "srccopy/run.sh") !== "100755") throw new Error("directory copy lost the executable bit in Git");
+      if (await lab.gitBytes(pair, "old.txt") !== "a v1\n") throw new Error("copy of an earlier revision does not hold the earlier bytes in Git");
+      await requireSidesEqual(lab, pair, "copies inside the pair path");
+      // A copy from outside the pair path arrives as new files.
+      const vendor = await lab.commitSvn({...pair, svnBranch: "branches"}, "mkdir -p vendor/sub\nprintf 'vendor\\n' > vendor/v.txt\nprintf 'deep\\n' > vendor/sub/deep.txt\nsvn add vendor\n");
+      await requireOutsideRevisionPassed(lab, pair, vendor);
+      await lab.syncSvnChange(pair, `svn copy ${svnAuth} ^/branches/vendor third-party\n`);
+      if (await lab.gitBytes(pair, "third-party/sub/deep.txt") !== "deep\n") throw new Error("copy from outside the pair path did not reach Git");
+      await requireSidesEqual(lab, pair, "copy from outside the pair path");
+      await requireKeepsSyncing(lab, pair, "copy");
+      lab.pass("svn copy of a file, a directory, an earlier revision and a tree from outside the pair path each reached Git as new files with the same bytes and modes; both sides then took one more change each and a repeat trigger was idle");
+      return;
+    }
+    case "SVN-MOVE": {
+      const pair = await own(lab, op);
+      await lab.syncSvnChange(pair, "mkdir dir\nprintf 'move\\n' > a.txt\nprintf 'edit\\n' > e.txt\nprintf 'inner\\n' > dir/inner.txt\nsvn add a.txt e.txt dir\n");
+      await lab.syncSvnChange(pair, "svn mv a.txt b.txt\n");
+      if (await lab.gitBytes(pair, "b.txt") !== "move\n") throw new Error("moved file does not hold its bytes in Git");
+      if (await lab.gitBytesOrMissing(pair, "a.txt") !== null) throw new Error("the old path of a moved file is still in Git");
+      // A move with an edit in the same revision, and a directory move.
+      await lab.syncSvnChange(pair, "svn mv e.txt f.txt\nprintf 'edit\\nmore\\n' > f.txt\nsvn mv dir moved\n");
+      if (await lab.gitBytes(pair, "f.txt") !== "edit\nmore\n") throw new Error("move with an edit did not carry the edit to Git");
+      if (await lab.gitBytes(pair, "moved/inner.txt") !== "inner\n") throw new Error("moved directory does not hold its file in Git");
+      for (const gone of ["e.txt", "dir/inner.txt"]) {
+        if (await lab.gitBytesOrMissing(pair, gone) !== null) throw new Error(`the old path ${gone} is still in Git`);
+      }
+      await requireSidesEqual(lab, pair, "moves");
+      await requireKeepsSyncing(lab, pair, "move");
+      lab.pass("svn move of a file, a move with an edit and a directory move reached Git as the old path removed and the new path present with the same bytes; Git records no rename of its own. Both sides then took one more change each and a repeat trigger was idle");
+      return;
+    }
+    case "SVN-REPLACE": {
+      const pair = await own(lab, op);
+      await lab.syncSvnChange(pair, "printf 'old\\n' > r.txt\nsvn add r.txt\n");
+      // Delete and add the same path in one revision.
+      await lab.syncSvnChange(pair, "svn rm r.txt\nprintf 'new\\n' > r.txt\nsvn add r.txt\n");
+      if (await lab.gitBytes(pair, "r.txt") !== "new\n") throw new Error("replaced file does not hold the new bytes in Git");
+      // The file replaced by a directory, then the directory by a file.
+      await lab.syncSvnChange(pair, "svn rm r.txt\nmkdir r.txt\nprintf 'inside\\n' > r.txt/in.txt\nsvn add r.txt\n");
+      if (await lab.gitBytes(pair, "r.txt/in.txt") !== "inside\n") throw new Error("file replaced by a directory did not reach Git");
+      await requireSidesEqual(lab, pair, "file replaced by a directory");
+      await lab.syncSvnChange(pair, "svn rm r.txt\nrm -rf r.txt\nprintf 'file again\\n' > r.txt\nsvn add r.txt\n");
+      if (await lab.gitBytes(pair, "r.txt") !== "file again\n") throw new Error("directory replaced by a file did not reach Git");
+      if (await lab.gitEntryMode(pair, "r.txt") !== "100644") throw new Error("directory replaced by a file is not a file in Git");
+      await requireSidesEqual(lab, pair, "directory replaced by a file");
+      await requireKeepsSyncing(lab, pair, "replace");
+      lab.pass("a path deleted and added in one revision, as a file, as a directory and as a file again, reached Git with the new content each time; both sides then took one more change each and a repeat trigger was idle");
+      return;
+    }
+    case "SVN-TAG-COPY": {
+      // A tag is a copy to a path outside the pair's own: nothing is written to
+      // Git, the pair's checkpoints stay, and one audit row records the revision.
+      const pair = await own(lab, op);
+      await lab.syncSvnChange(pair, "printf 'release\\n' > release.txt\nsvn add release.txt\n");
+      const tagged = await svnServerSide(lab, `copy --parents -m tag ${pair.svnUrl}/${pair.svnBranch || "trunk"} ${pair.svnUrl}/tags/v1`);
+      await requireOutsideRevisionPassed(lab, pair, tagged);
+      await requireSidesEqual(lab, pair, "after the tag");
+      await requireKeepsSyncing(lab, pair, "tag");
+      lab.pass(`svn copy of the pair path to tags/v1 (r${tagged}) wrote nothing to Git or to the pair's checkpoints and has one svn_to_git_no_target audit row; both sides then took one more change each and a repeat trigger was idle. An SVN tag does not become a Git tag`);
+      return;
+    }
+    case "SVN-MERGE-NORMAL":
+    case "SVN-MERGE-REVERSE":
+    case "SVN-MERGE-CHERRY":
+    case "SVN-MERGEINFO-ONLY": {
+      const pair = await own(lab, op);
+      const trunk = `${pair.svnUrl}/${pair.svnBranch || "trunk"}`;
+      const branchPath = `branches/${slug(op.id)}`;
+      const branch: Pair = {...pair, svnBranch: branchPath};
+      await lab.syncSvnChange(pair, "printf 'base\\n' > merged.txt\nprintf 'keep\\n' > keep.txt\nsvn add merged.txt keep.txt\n");
+      const branched = await svnServerSide(lab, `copy --parents -m branch ${trunk} ${pair.svnUrl}/${branchPath}`);
+      await requireOutsideRevisionPassed(lab, pair, branched);
+      // Two branch revisions: an edit, then a new file and a deletion.
+      const first = await lab.commitSvn(branch, "printf 'base\\nfrom branch\\n' > merged.txt\n");
+      const second = await lab.commitSvn(branch, "printf 'added on branch\\n' > added.txt\nsvn add added.txt\nsvn rm keep.txt\n");
+      await requireOutsideRevisionPassed(lab, pair, second);
+      const mergeinfo = async () => (await lab.observer(`set -eu\nsvn propget svn:mergeinfo ${svnAuth} ${trunk}\n`)).trim();
+      if (op.id === "SVN-MERGEINFO-ONLY") {
+        const before = await lab.snap(pair);
+        const revision = await lab.commitSvn(pair, `svn merge ${svnAuth} --record-only -c ${second} ^/${branchPath} .\n`);
+        if (!(await mergeinfo()).includes(`/${branchPath}:${second}`)) throw new Error("the merge record is not in SVN");
+        await lab.triggerSvn(revision);
+        // The revision changes a property inside the pair path: it is consumed
+        // with no Git commit, and the pair's SVN checkpoint moves to it.
+        await lab.waitUntil(async () => (await lab.snap(pair)).watermark === revision);
+        const after = await lab.snap(pair);
+        if (after.git !== before.git) throw new Error("a merge record alone wrote a Git commit");
+        const rows = await lab.sqlRows(`SELECT action,success FROM audit_log WHERE repo_id='${pair.id}' AND svn_rev=${revision};`);
+        if (rows.some(row => Number(row.success) !== 1)) throw new Error(`merge record revision recorded a failure: ${JSON.stringify(rows)}`);
+        if (rows.filter(row => row.action === "svn_to_git_no_target").length !== 1) throw new Error(`merge record revision has no single no-target audit row: ${JSON.stringify(rows)}`);
+        if (await lab.gitBytesOrMissing(pair, "added.txt") !== null) throw new Error("a merge record alone brought branch content to Git");
+        await requireSidesEqual(lab, pair, "merge record alone");
+        await requireKeepsSyncing(lab, pair, "mergeinfo");
+        lab.pass(`a revision that changes only svn:mergeinfo (r${revision}) was consumed with no Git commit, one svn_to_git_no_target audit row and no failure; both sides then took one more change each and a repeat trigger was idle`);
+        return;
+      }
+      if (op.id === "SVN-MERGE-CHERRY") {
+        await lab.syncSvnChange(pair, `svn merge ${svnAuth} -c ${second} ^/${branchPath} .\n`);
+        if (await lab.gitBytes(pair, "added.txt") !== "added on branch\n") throw new Error("the picked revision's new file did not reach Git");
+        if (await lab.gitBytesOrMissing(pair, "keep.txt") !== null) throw new Error("the picked revision's deletion did not reach Git");
+        if (await lab.gitBytes(pair, "merged.txt") !== "base\n") throw new Error("a branch revision that was not picked reached Git");
+        if (!(await mergeinfo()).includes(`/${branchPath}:${second}`)) throw new Error("the merge record is not in SVN");
+        await requireSidesEqual(lab, pair, "cherry-pick merge");
+        await requireKeepsSyncing(lab, pair, "cherry");
+        lab.pass(`svn merge -c ${second} reached Git as that revision's file changes alone (r${first} did not arrive); both sides are equal, then took one more change each, and a repeat trigger was idle`);
+        return;
+      }
+      const merged = await lab.syncSvnChange(pair, `svn merge ${svnAuth} ^/${branchPath} .\n`);
+      if (await lab.gitBytes(pair, "merged.txt") !== "base\nfrom branch\n") throw new Error("the merged edit did not reach Git");
+      if (await lab.gitBytes(pair, "added.txt") !== "added on branch\n") throw new Error("the merged new file did not reach Git");
+      if (await lab.gitBytesOrMissing(pair, "keep.txt") !== null) throw new Error("the merged deletion did not reach Git");
+      if (!(await mergeinfo()).includes(`/${branchPath}:`)) throw new Error("the merge record is not in SVN");
+      await requireSidesEqual(lab, pair, "merge from a branch");
+      if (op.id === "SVN-MERGE-REVERSE") {
+        await lab.syncSvnChange(pair, `svn merge ${svnAuth} -c -${merged.svn} .\n`);
+        if (await lab.gitBytes(pair, "merged.txt") !== "base\n") throw new Error("the reverse merge did not restore the edited file in Git");
+        if (await lab.gitBytes(pair, "keep.txt") !== "keep\n") throw new Error("the reverse merge did not restore the deleted file in Git");
+        if (await lab.gitBytesOrMissing(pair, "added.txt") !== null) throw new Error("the reverse merge did not remove the merged file from Git");
+        await requireSidesEqual(lab, pair, "reverse merge");
+        await requireKeepsSyncing(lab, pair, "reverse");
+        lab.pass(`svn merge -c -${merged.svn} undid the merge in Git as well: the edit, the new file and the deletion were each reversed; both sides are equal, then took one more change each, and a repeat trigger was idle`);
+        return;
+      }
+      await requireKeepsSyncing(lab, pair, "merge");
+      lab.pass("svn merge from a branch reached Git as its file changes (an edit, a new file and a deletion) in one commit, with svn:mergeinfo kept in SVN; Git records no merge of its own. Both sides are equal, then took one more change each, and a repeat trigger was idle");
+      return;
+    }
+    case "SVN-EXTERNALS": {
+      // An external pulls content in from another location. It does not cross:
+      // the pair stops at the revision with the named hold svn_externals, before
+      // Git is written, until SVN declares no external under the pair path.
+      const pair = await own(lab, op);
+      const before = await lab.snap(pair);
+      const held = await lab.commitSvn(pair, "svn propset svn:externals '^/branches ext' .\nprintf 'with the external\\n' > beside.txt\nsvn add beside.txt\n");
+      await lab.triggerSvn(held);
+      const holds = async () => lab.sqlRows(`SELECT details FROM audit_log WHERE repo_id='${pair.id}' AND svn_rev=${held} AND action='svn_to_git_externals_held' AND success=0;`);
+      await lab.waitUntil(async () => (await holds()).length > 0);
+      const detail = String((await holds())[0].details);
+      if (!detail.includes("svn_externals") || !detail.includes(`r${held}`)) throw new Error(`the hold does not name svn_externals and the revision: ${detail}`);
+      await lab.expectNoWrite(pair, () => lab.triggerSvn(held));
+      const during = await lab.snap(pair);
+      for (const field of ["git", "maps", "records", "watermark", "gitWatermark", "gitColumn"] as const) {
+        if (during[field] !== before[field]) throw new Error(`the held revision changed ${field}: ${before[field]} -> ${during[field]}`);
+      }
+      if (await lab.gitBytesOrMissing(pair, "beside.txt") !== null) throw new Error("part of the held revision reached Git");
+      // Removing the property releases the pair. The held revision's file arrives.
+      const released = await lab.commitSvn(pair, "svn propdel svn:externals .\n");
+      await lab.triggerSvn(released);
+      await lab.waitUntil(async () => (await lab.snap(pair)).watermark === released);
+      if (await lab.gitBytes(pair, "beside.txt") !== "with the external\n") throw new Error("the held revision's file did not reach Git after the release");
+      await requireSidesEqual(lab, pair, "externals removed");
+      await requireKeepsSyncing(lab, pair, "externals");
+      lab.pass(`svn:externals on the pair path stopped the pair at r${held} with the named hold svn_externals and nothing written to Git; removing the property (r${released}) released it, the held revision's file arrived, both sides are equal, then took one more change each, and a repeat trigger was idle. External content itself is never carried`);
       return;
     }
     case "SVN-PROP-ONLY-REV": {
@@ -1502,18 +1732,9 @@ rm -f "$body" "$body.err" "$meta"
       lab.pass("SVN edit published");
       return;
     }
-    case "SVN-MOVE":
     case "SVN-EMPTY-REV":
     case "SVN-REV-GAP": {
       const pair = await own(lab, op);
-      if (op.id === "SVN-MOVE") {
-        await lab.syncSvnChange(pair, "printf 'move\\n' > a.txt\nsvn add a.txt\n");
-        await lab.syncSvnChange(pair, "svn mv a.txt b.txt\n");
-        const git = await lab.gitBytes(pair, "b.txt");
-        if (!git.includes("move")) lab.gap(`svn move produced git bytes ${JSON.stringify(git)}; product decision required`);
-        lab.gap("svn move published bytes; rename detection versus delete/add is a product decision and is not marked supported");
-        return;
-      }
       const first = await lab.syncSvnChange(pair, "printf 'first\\n' > first.txt\nsvn add first.txt\n");
       expect(await lab.gitBytes(pair, "first.txt")).toBe("first\n");
       await lab.assertSingleReceipt(pair, "svn_to_git", first.svn);
@@ -1529,7 +1750,8 @@ rm -f "$body" "$body.err" "$meta"
         expect(now.git).toBe(first.git);
         expect(now.gitWatermark).toBe(first.gitWatermark);
         expect(now.gitColumn).toBe(first.gitColumn);
-        expect([first.watermark, outside]).toContain(now.watermark);
+        // The checkpoint stays on the last revision that changed the pair path.
+        expect(now.watermark).toBe(first.watermark);
         return Date.now() - outsideStart >= 12_000;
       }, {timeout: 25_000, intervals: [1000]}).toBe(true);
       const afterOutside = await lab.snap(pair);
@@ -1547,10 +1769,14 @@ rm -f "$body" "$body.err" "$meta"
       await lab.assertSingleReceipt(pair, "svn_to_git", second.svn);
       await lab.expectNoWrite(pair, () => lab.triggerSvn(second.svn));
       lab.observation(`${slug(op.id)}-gap`, {first, outside, outsideLog, postSource, afterOutside, emptyReceipts, second});
-      if (op.id === "SVN-EMPTY-REV" && emptyReceipts.length !== 1) {
-        lab.gap("outside-path revision was exercised between two confirmed content revisions, but has no explicit no-target audit receipt; the empty-revision catalog contract remains unqualified");
+      expect(afterOutside.watermark).toBe(first.watermark);
+      if (op.id === "SVN-EMPTY-REV") {
+        // The outside revision is recorded once, by its own audit row.
+        if (emptyReceipts.length !== 1) throw new Error(`outside-path revision r${outside} has ${emptyReceipts.length} svn_to_git_no_target audit rows instead of one`);
+        await requireSidesEqual(lab, pair, "content around an outside-path revision");
+        lab.pass(`two content revisions each published once across a real sibling-path SVN revision; r${outside} has one svn_to_git_no_target audit row, wrote nothing to Git and left the pair's checkpoints unchanged; both sides are equal and a repeat was idle`);
+        return;
       }
-      if (op.id === "SVN-EMPTY-REV") expect(afterOutside.watermark).toBe(outside);
       lab.pass("two content revisions each published once across a real sibling-path SVN revision; outside bytes stayed absent and repeat was idle");
       return;
     }

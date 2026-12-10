@@ -65,7 +65,7 @@ test("completed-publish repeat accepts only the exact existing-child refusal", (
   ]) expect(() => assertCompletedPublishRefusal(result, "feature")).toThrow("completed-child refusal");
 });
 
-for (const fault of ["none", "trunk-fixture", "outside-published", "missing-no-target", "cursor-overrun", "duplicate"]) {
+for (const fault of ["none", "trunk-fixture", "outside-published", "missing-no-target", "cursor-overrun", "duplicate", "sides-differ"]) {
   test(`actual empty-to-project handler requires an outside revision and explicit outcome: ${fault}`, async () => {
     let state = {...initial}, contents = 0, passed = false, outsideCommitted = false;
     const fake: any = {
@@ -73,7 +73,10 @@ for (const fault of ["none", "trunk-fixture", "outside-published", "missing-no-t
       syncSvnChange: async () => {contents++; state = {...state, svn: contents === 1 ? "2" : "4", git: (contents === 1 ? "b" : "c").repeat(40), watermark: contents === 1 ? "2" : "4", records: String(contents + 1)}; return {...state};},
       commitSvn: async (p: Pair, script: string) => {expect(p.svnBranch).toBe("branches"); expect(script).toContain("outside.txt"); outsideCommitted = true; state.svn = "3"; return "3";},
       svnRevisionLog: async () => fault === "trunk-fixture" ? "/trunk/outside.txt" : "/branches/outside.txt",
-      triggerSvn: async (revision: string) => {if (revision === "3") state.watermark = fault === "cursor-overrun" ? "4" : "3";},
+      // An outside-path revision leaves the checkpoint on the last revision that changed the pair path.
+      triggerSvn: async (revision: string) => {if (revision === "3" && fault === "cursor-overrun") state.watermark = "3";},
+      svnTree: async () => ({"first.txt": `100644 ${"1".repeat(64)}`, "second.txt": `100644 ${"2".repeat(64)}`}),
+      gitTree: async () => ({"first.txt": `100644 ${"1".repeat(64)}`, "second.txt": `100644 ${(fault === "sides-differ" ? "3" : "2").repeat(64)}`}),
       gitBytes: async (_p: Pair, path: string) => path === "first.txt" ? "first\n" : "second\n",
       gitBytesOrMissing: async () => fault === "outside-published" ? "outside\n" : null,
       assertSingleReceipt: async () => {if (fault === "duplicate") throw new Error("duplicate receipt");},

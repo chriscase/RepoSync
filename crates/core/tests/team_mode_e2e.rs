@@ -17006,3 +17006,6 @@ async fn rs113_engine_encoded_branch_does_not_drop_changes_or_select_decoy() {
 
 #[path = "team_mode_e2e/svn_content_parity.rs"]
 mod svn_content_parity;
+
+#[path = "team_mode_e2e/svn_operations_parity.rs"]
+mod svn_operations_parity;
