@@ -234,9 +234,9 @@ The old full import wrote each file as `svn export` gives it, with `svn:keywords
 
 To make the sides equal, for each refused pair:
 
-1. In a clone of the team repository, on the pair's Git branch, replace each listed file with the bytes SVN stores. `svn export --ignore-keywords --native-eol LF <branch URL> <new directory>` gives all of them. Copy the listed files over the ones in the clone, commit and push. This is an ordinary team commit and it changes only the keyword texts.
+1. In a clone of the team repository, on the pair's Git branch, replace each listed file with the bytes SVN stores. `svn export --ignore-keywords --native-eol LF <branch URL> <new directory>` gives all of them. Copy the listed files over the ones in the clone, commit and push. This is an ordinary team commit and it changes only the keyword texts. The preview lists twenty files at a time. Where many files carry `svn:keywords`, do them all in one commit instead: `svn propget -R svn:keywords <branch URL>` names every such file, or copy the whole export over the clone and check with `git diff --stat` that only keyword files changed before committing.
 2. Start the old service with the pair enabled and let it run one cycle for the pair. It takes the commit to its SVN working copy, which shows no change because SVN already stores these bytes, so it commits nothing to SVN and moves its Git cursor past the commit.
-3. Pause every pair, stop the service, refresh the mirror and preview again.
+3. Pause every pair, stop the service, refresh the mirror and preview again. If the old service carried an SVN change to such a file in between, it can write the expanded form again; when the preview lists the file again, repeat these steps for it.
 
 The same applies to trunk and to every branch pair whose Git branch still holds such files: each Git branch needs its own commit. The older commits keep the expanded form. That is accepted: the preview compares the branch tip, and for a copied branch it accepts and lists such files in the fork commit under `Keywords in expanded form in the Git fork commit`.
 

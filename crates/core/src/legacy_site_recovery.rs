@@ -583,9 +583,13 @@ fn listed(reason: SiteRefusal, items: impl IntoIterator<Item = String>) -> anyho
 ///   frontier with the Git tip. None of them is taken from an imported
 ///   revision or its tree.
 /// * The engine reads SVN revisions above the frontier and Git commits
-///   above the tip. For a Team pair it never looks a revision or a commit
-///   up in `commit_map`: it only asks whether the pair has any row at all,
-///   when it pins a lineage. Its own-commit checks read `sync_records`, and
+///   above the tip. For a Team pair a sync cycle never looks a revision or
+///   a commit up in `commit_map`: it only asks whether the pair has any row
+///   at all, when it pins a lineage. One other reader does look a row up:
+///   pair removal (`tombstone_baseline_proven`) asks for the exact row of
+///   the pair's current cursors. An import row can equal those only when it
+///   maps the frontier revision to the tip, which is the equality the tree
+///   comparison proves. Its own-commit checks read `sync_records`, and
 ///   every retained record, an import's included, is checked in `prove`.
 /// * What a replay could add is that Git held what SVN held at each old
 ///   revision. Sync resumes from one state only, the frontier and the tip,
