@@ -309,6 +309,45 @@ the path and the SVN revision or Git commit.
   message repeats each cycle; SVN revisions still cross to Git. Remove the
   property from every folder that has one (`svn propdel svn:externals FOLDER`,
   then commit). To find them: `svn propget -R svn:externals URL`.
+- **"lfs_unavailable"**: the change needs Git LFS and the `git lfs` command
+  cannot be run on the RepoSync host, or its filters could not be set up in
+  the pair's checkout. It is raised for a Git commit that holds a Git LFS
+  pointer, for an SVN change to a file that a `.gitattributes` rule gives to
+  LFS, and for any change on a pair whose `lfs_threshold_mb` is above 0.
+  Nothing was written to either side. Install `git-lfs` for the user the
+  service runs as (`apt-get install git-lfs`, `dnf install git-lfs`, or
+  https://git-lfs.com) and check that `git lfs version` answers; the next
+  cycle retries. The container image installs it.
+- **"lfs_object_missing"**: a Git commit holds a file as a Git LFS pointer and
+  RepoSync could not download that object from the Git remote with the pair's
+  token, or the bytes it got do not have the SHA-256 and length the pointer
+  names. Pointer text is never written to SVN, so nothing was written and no
+  mapping was recorded. The message names the path, the object and Git LFS's
+  own error. Usual causes: the commit was pushed without its object
+  (`git push --no-verify`, or a clone without `git lfs install`), the token
+  may not read LFS objects, or the Git host does not serve LFS for the
+  repository. Upload the object from a clone that has it
+  (`git lfs push --all origin`); the next cycle retries.
+- **"lfs_object_too_large"**: the pointer names an object above 1 GiB, which is
+  the most RepoSync carries to SVN for one LFS file. Nothing was downloaded
+  or written. Skip the named commit, or replace the file in Git.
+- **"lfs_tracking_failed"**: an SVN file is above the pair's `lfs_threshold_mb`
+  and RepoSync could not put it under Git LFS: `.gitattributes` could not be
+  written, or another rule in Git (a `filter` set in a `.gitattributes` file
+  in a subfolder) outranks the rule RepoSync adds for that path. Nothing was
+  committed or pushed. Remove the conflicting rule in Git, or raise the
+  threshold.
+- **"lfs_pointer_not_committed"**: after committing an SVN revision locally,
+  a file that Git's attributes give to LFS was in the commit as the file
+  itself and not as a pointer, which happens when the LFS filter configured
+  in the pair's checkout is not Git LFS's own. The local commit was removed
+  and nothing was pushed. Run `git lfs install --local --force` in
+  `<data_dir>/repos/<pair id>/git-repo` as the service user.
+- **"lfs_upload_failed"**: the Git LFS objects of an SVN revision could not be
+  uploaded to the Git remote, so the branch was not pushed and the local
+  commit was removed. The message carries Git LFS's own error. Check that the
+  Git host serves LFS for the repository, that the pair's token may write to
+  it, and that the host's LFS size limit admits the file.
 - **"git_submodule"**: a Git commit adds a submodule or moves its pointer. The
   message names the path, the Git commit, and the commit the submodule points
   at. Submodules do not cross to SVN and nothing was written. Skip the named

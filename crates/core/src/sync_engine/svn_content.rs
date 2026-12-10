@@ -638,7 +638,102 @@ fn blob_holds(blob: &[u8], node: &Path) -> std::io::Result<bool> {
     Ok(same || is_lfs_pointer_for(blob, node)?)
 }
 
-/// The first way in which `commit` does not hold the revision's content, in words.
+/// The Git LFS objects `commit` holds for `lfs_paths`, the written files Git's
+/// attributes give to Git LFS.
+///
+/// Each of those paths must be in the commit as the pointer for exactly the bytes
+/// SVN stores, with its object in the checkout's local LFS store at the pointer's
+/// size. A path committed as the bytes themselves is named in the error.
+pub(super) fn committed_lfs_objects(
+    repo_path: &Path,
+    commit: &str,
+    content: &RevisionContent,
+    lfs_paths: &[String],
+) -> Result<Vec<String>, String> {
+    let repo = git2::Repository::open(repo_path)
+        .map_err(|error| format!("cannot open the Git checkout: {error}"))?;
+    let tree = git2::Oid::from_str(commit)
+        .and_then(|oid| repo.find_commit(oid))
+        .and_then(|commit| commit.tree())
+        .map_err(|error| format!("cannot read Git commit {commit}: {error}"))?;
+    let mut oids = BTreeSet::new();
+    for path in lfs_paths {
+        let Some((_, node)) = content.files.iter().find(|(written, _)| written == path) else {
+            return Err(format!("'{path}' is not a file this revision wrote"));
+        };
+        let blob = tree
+            .get_path(Path::new(path))
+            .and_then(|entry| repo.find_blob(entry.id()))
+            .map_err(|error| format!("'{path}' could not be read from the Git commit: {error}"))?;
+        let is_pointer = is_lfs_pointer_for(blob.content(), node)
+            .map_err(|error| format!("'{path}' could not be compared: {error}"))?;
+        let pointer = crate::lfs::canonical_lfs_pointer(blob.content()).filter(|_| is_pointer);
+        let Some(pointer) = pointer else {
+            return Err(format!(
+                "'{path}' has the Git LFS attribute and was committed as a file of {} bytes that is not the Git LFS pointer for SVN's content",
+                blob.content().len()
+            ));
+        };
+        let object = crate::lfs::local_lfs_object_path(repo_path, &pointer.oid);
+        if !std::fs::metadata(&object)
+            .is_ok_and(|meta| meta.is_file() && meta.len() == pointer.size)
+        {
+            return Err(format!(
+                "the Git LFS object {} for '{path}' is not in the checkout's local store",
+                pointer.oid
+            ));
+        }
+        oids.insert(pointer.oid);
+    }
+    // `git add` also converts a file that an LFS rule covers and that Git still
+    // stored whole. Its object goes to the remote with the others.
+    let parent_tree = repo
+        .find_commit(git2::Oid::from_str(commit).map_err(|error| error.to_string())?)
+        .and_then(|commit| commit.parent(0))
+        .and_then(|parent| parent.tree())
+        .ok();
+    let diff = repo
+        .diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)
+        .map_err(|error| format!("cannot compare Git commit {commit} with its parent: {error}"))?;
+    let mut others: Vec<(String, crate::lfs::LfsPointer)> = Vec::new();
+    for delta in diff.deltas() {
+        let file = delta.new_file();
+        let Some(path) = file.path().and_then(Path::to_str) else {
+            continue;
+        };
+        if file.id().is_zero() || lfs_paths.iter().any(|known| known == path) {
+            continue;
+        }
+        let Ok(blob) = repo.find_blob(file.id()) else {
+            continue;
+        };
+        if let Some(pointer) = crate::lfs::canonical_lfs_pointer(blob.content()) {
+            others.push((path.to_string(), pointer));
+        }
+    }
+    if !others.is_empty() {
+        let paths: Vec<String> = others.iter().map(|(path, _)| path.clone()).collect();
+        let filters = crate::lfs::checkout_filter_attributes(repo_path, &paths)?;
+        for (path, pointer) in others {
+            if filters.get(&path).map(String::as_str) != Some("lfs") {
+                // Pointer text SVN itself holds, under no LFS rule: literal text.
+                continue;
+            }
+            let object = crate::lfs::local_lfs_object_path(repo_path, &pointer.oid);
+            if !std::fs::metadata(&object)
+                .is_ok_and(|meta| meta.is_file() && meta.len() == pointer.size)
+            {
+                return Err(format!(
+                    "the Git LFS object {} for '{path}' is not in the checkout's local store",
+                    pointer.oid
+                ));
+            }
+            oids.insert(pointer.oid);
+        }
+    }
+    Ok(oids.into_iter().collect())
+}
+
 ///
 /// `None` means every changed file is in the commit as a regular file whose stored bytes
 /// are SVN's (or the Git LFS pointer for them) and whose executable bit is SVN's

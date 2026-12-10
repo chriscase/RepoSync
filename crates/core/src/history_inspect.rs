@@ -262,6 +262,7 @@ pub(crate) fn inspect_fetched_history_with_refresh_baseline(
         "--no-optional-locks",
         "status",
         "--porcelain",
+        "-z",
         "--untracked-files=all",
     ]) {
         Ok(output) if output.status.success() => output,
@@ -270,7 +271,11 @@ pub(crate) fn inspect_fetched_history_with_refresh_baseline(
             "bridge index/worktree could not be inspected"
         ),
     };
-    if !status.stdout.is_empty() {
+    // A file Git stores whole under a Git LFS rule shows as modified without
+    // anyone having changed it; that is the remote's own history, not local work.
+    if !status.stdout.is_empty()
+        && !crate::lfs::status_is_only_unconverted_lfs(path, &status.stdout)
+    {
         blocked!(
             "local_dirty",
             "bridge index or worktree has unpublished changes"

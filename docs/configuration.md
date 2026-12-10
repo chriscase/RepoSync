@@ -109,6 +109,33 @@ These keys are accepted but have no effect, because PR-gated sync is not impleme
 | `reviewers` | array of strings | `[]` | Reviewers to request |
 | `auto_merge` | boolean | `false` | Merge the PR when checks pass |
 
+## Git LFS and the pair's LFS threshold
+
+`lfs_threshold_mb` is a setting of each pair, not of this file: it is the
+"LFS Threshold" field of the pair's page and of `POST /api/repos`. `0` (the
+default) sets no threshold.
+
+- With a threshold above 0, an SVN file larger than that many MiB is stored
+  in Git as a Git LFS pointer. RepoSync adds a `.gitattributes` rule for that
+  one path; the rule is kept in Git only. A change of the threshold applies to
+  files that SVN adds or changes afterwards. Nothing already in Git is
+  converted either way.
+- Whatever the threshold, a file that a `.gitattributes` rule in Git gives to
+  LFS stays in LFS when SVN edits it, and a Git commit that holds an LFS
+  pointer reaches SVN as the file's real bytes.
+- `git-lfs` must be installed on the RepoSync host for any of this
+  (`git lfs version` must answer for the service user). The container image
+  includes it. Without it, a pair with a threshold, or a change that touches
+  an LFS file, is held with `lfs_unavailable` and nothing is written.
+- The Git host must serve Git LFS for the repository, and the pair's token
+  must be allowed to read and write LFS objects. Objects go to the Git
+  remote's own LFS endpoint; a committed `.lfsconfig` does not change that.
+- One LFS object carried to SVN may be at most 1 GiB. It is held in memory
+  while its revision is prepared, and a copy stays in the pair's checkout
+  under `.git/lfs`.
+
+The holds are listed in [Troubleshooting](troubleshooting.md#a-pair-stops-with-could-not-be-applied-or-unsupported_git_semantics).
+
 ## Authors Mapping File
 
 The `authors.toml` file maps SVN usernames to Git identities:

@@ -233,6 +233,18 @@ pub struct SyncEngine {
     /// Fixture-only: fail credential reload before any authenticated transport.
     #[cfg(debug_assertions)]
     credential_reload_fault: std::sync::Mutex<Option<CredentialReloadTestFault>>,
+    /// Fixture-only: the `PATH` the `git lfs version` probe runs with.
+    #[cfg(debug_assertions)]
+    lfs_probe_search_path: std::sync::Mutex<Option<std::ffi::OsString>>,
+}
+
+/// Why an SVN revision's files could not be staged for Git.
+enum SvnStageRefusal {
+    /// Git LFS is needed for this revision and cannot be used on this host.
+    LfsUnavailable(String),
+    /// A file above the threshold could not be put under Git LFS.
+    LfsTracking(String),
+    Other(String),
 }
 
 /// Per-engine credential reload fault (debug builds only).
@@ -695,6 +707,8 @@ impl SyncEngine {
             git_blob_read_recording_enabled: std::sync::Mutex::new(false),
             #[cfg(debug_assertions)]
             credential_reload_fault: std::sync::Mutex::new(None),
+            #[cfg(debug_assertions)]
+            lfs_probe_search_path: std::sync::Mutex::new(None),
         }
     }
 
@@ -820,45 +834,105 @@ impl SyncEngine {
             })
     }
 
-    /// After an SVN revision's files are written, make sure any above the LFS
-    /// threshold are tracked through `.gitattributes`.
-    fn track_large_files(&self, repo_path: &Path, change: &SvnChangeSet) {
-        if self.lfs_threshold_bytes > 0 {
-            let changed_files: Vec<String> = change
-                .changed_files
-                .iter()
-                .filter(|cf| cf.action != "D" && !cf.path.is_empty())
-                .map(|cf| cf.path.clone())
-                .collect();
+    /// Fixture-only: run the `git lfs version` probe with this `PATH`, so that a
+    /// host without git-lfs can be played on one that has it.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_lfs_probe_search_path(&self, path: Option<std::ffi::OsString>) {
+        *self.lfs_probe_search_path.lock().unwrap() = path;
+    }
 
-            for rel_path in &changed_files {
-                let full_path = repo_path.join(rel_path);
-                // Never through a link: a link is not content, however large
-                // the file it points at.
-                if let Ok(meta) = std::fs::symlink_metadata(&full_path) {
-                    if meta.is_file() && meta.len() > self.lfs_threshold_bytes {
-                        let pattern = crate::lfs::pattern_for_path(rel_path);
-                        if let Err(e) = crate::lfs::ensure_lfs_tracked(repo_path, &pattern) {
-                            warn!(
-                                path = rel_path.as_str(),
-                                size = meta.len(),
-                                threshold = self.lfs_threshold_bytes,
-                                error = %e,
-                                "failed to update .gitattributes for LFS tracking"
-                            );
-                        } else {
-                            info!(
-                                path = rel_path.as_str(),
-                                size = meta.len(),
-                                threshold = self.lfs_threshold_bytes,
-                                pattern = pattern.as_str(),
-                                "LFS: large file detected during sync, .gitattributes updated"
-                            );
-                        }
-                    }
+    /// Git LFS can be used in the pair's checkout: the command runs and the
+    /// checkout has its filters, which are installed here when missing.
+    fn ensure_bridge_lfs(&self, repo_path: &Path) -> Result<(), String> {
+        #[cfg(debug_assertions)]
+        let search_path = self.lfs_probe_search_path.lock().unwrap().clone();
+        #[cfg(not(debug_assertions))]
+        let search_path: Option<std::ffi::OsString> = None;
+        crate::lfs::ensure_bridge_lfs(repo_path, search_path.as_deref())
+    }
+
+    /// After an SVN revision's files are written and before they are staged,
+    /// decide which of them Git must store as Git LFS pointers.
+    ///
+    /// A file above the pair's threshold that no attribute already gives to
+    /// LFS gets a rule for exactly its own path, so that other files of the
+    /// same extension stay as they are. A rule already in Git, whoever wrote
+    /// it, is honoured as it stands, also for a file below the threshold.
+    /// The returned paths are the written files whose `filter` attribute is
+    /// `lfs`; when there is one, Git LFS must be usable in the checkout.
+    fn track_large_files(
+        &self,
+        repo_path: &Path,
+        content: &svn_content::RevisionContent,
+    ) -> Result<Vec<String>, SvnStageRefusal> {
+        // Never through a link: a link is not content, however large the file
+        // it points at. An empty file has no object: Git LFS stores it as it is.
+        let mut sizes: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+        for path in content.written_paths() {
+            if let Ok(meta) = std::fs::symlink_metadata(repo_path.join(path)) {
+                if meta.is_file() && meta.len() > 0 {
+                    sizes.insert(path.to_string(), meta.len());
                 }
             }
         }
+        if sizes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let paths: Vec<String> = sizes.keys().cloned().collect();
+        let filters = |paths: &[String]| {
+            crate::lfs::checkout_filter_attributes(repo_path, paths).map_err(SvnStageRefusal::Other)
+        };
+        let mut current = filters(&paths)?;
+        let large: Vec<&String> = paths
+            .iter()
+            .filter(|path| {
+                self.lfs_threshold_bytes > 0 && sizes[path.as_str()] > self.lfs_threshold_bytes
+            })
+            .collect();
+        let mut newly_tracked = false;
+        for path in &large {
+            if current.get(path.as_str()).map(String::as_str) == Some("lfs") {
+                continue;
+            }
+            let pattern = crate::lfs::exact_lfs_pattern(path);
+            crate::lfs::ensure_lfs_tracked(repo_path, &pattern).map_err(|error| {
+                SvnStageRefusal::LfsTracking(format!(
+                    "'{path}' is {} bytes, above the pair's LFS threshold of {} bytes, and the rule for it could not be written to .gitattributes: {error}",
+                    sizes[path.as_str()], self.lfs_threshold_bytes
+                ))
+            })?;
+            newly_tracked = true;
+            info!(
+                path = path.as_str(),
+                size = sizes[path.as_str()],
+                threshold = self.lfs_threshold_bytes,
+                pattern = pattern.as_str(),
+                "LFS: large file detected during sync, .gitattributes updated"
+            );
+        }
+        if newly_tracked {
+            current = filters(&paths)?;
+        }
+        for path in &large {
+            if current.get(path.as_str()).map(String::as_str) != Some("lfs") {
+                return Err(SvnStageRefusal::LfsTracking(format!(
+                    "'{path}' is {} bytes, above the pair's LFS threshold of {} bytes, and another attribute rule in Git (filter={}) outranks the Git LFS rule for it",
+                    sizes[path.as_str()],
+                    self.lfs_threshold_bytes,
+                    current.get(path.as_str()).map_or("unset", String::as_str)
+                )));
+            }
+        }
+        let lfs_paths: Vec<String> = paths
+            .into_iter()
+            .filter(|path| current.get(path).map(String::as_str) == Some("lfs"))
+            .collect();
+        if !lfs_paths.is_empty() {
+            self.ensure_bridge_lfs(repo_path)
+                .map_err(SvnStageRefusal::LfsUnavailable)?;
+        }
+        Ok(lfs_paths)
     }
 
     /// After SVN's root attributes file was written or deleted, put the engine's Git
@@ -894,6 +968,48 @@ impl SyncEngine {
                 .map_err(|error| format!("cannot write .gitattributes: {error:#}"))?;
         }
         Ok(true)
+    }
+
+    /// A pair with an LFS threshold needs Git LFS before it carries anything in
+    /// either direction: without it a large SVN file would be committed whole.
+    fn require_lfs_for_threshold(&self, side: &str) -> Result<(), SyncError> {
+        if self.lfs_threshold_bytes == 0 {
+            return Ok(());
+        }
+        let repo_path = {
+            let git = self.git_client.lock().unwrap_or_else(|p| p.into_inner());
+            git.repo_path().to_path_buf()
+        };
+        tokio::task::block_in_place(|| self.ensure_bridge_lfs(&repo_path)).map_err(|reason| {
+            self.lfs_unavailable_hold(
+                "This pair has an LFS threshold (lfs_threshold_mb above 0)",
+                side,
+                &reason,
+                None,
+            )
+        })
+    }
+
+    /// Stop the pair because Git LFS is needed and cannot be used on this host.
+    /// `what` says which change needs it and `side` which side was not written.
+    fn lfs_unavailable_hold(
+        &self,
+        what: &str,
+        side: &str,
+        reason: &str,
+        git_sha: Option<&str>,
+    ) -> SyncError {
+        self.record_history_block(
+            "lfs_unavailable",
+            &format!(
+                "{what}, and Git LFS cannot be used on the RepoSync host: {reason}. Nothing was written to {side}. {}",
+                crate::lfs::LFS_UNAVAILABLE_ADVICE
+            ),
+            git_sha,
+            None,
+            None,
+            None,
+        )
     }
 
     /// Record that Git would not hold SVN's content for a revision, and build the
@@ -1119,10 +1235,12 @@ impl SyncEngine {
         // file Git does not track where it is, and the next cycle would refuse the
         // checkout as changed.
         let attributes = git.repo_path().join(svn_content::ROOT_ATTRIBUTES);
-        let tracked = git.repo().index().is_ok_and(|index| {
-            index
-                .get_path(Path::new(svn_content::ROOT_ATTRIBUTES), 0)
-                .is_some()
+        // The reset ran in another process: read the index it left on disk.
+        let tracked = git.repo().index().is_ok_and(|mut index| {
+            index.read(true).is_ok()
+                && index
+                    .get_path(Path::new(svn_content::ROOT_ATTRIBUTES), 0)
+                    .is_some()
         });
         if !tracked && std::fs::symlink_metadata(&attributes).is_ok_and(|meta| meta.is_file()) {
             let _ = std::fs::remove_file(&attributes);
@@ -3407,6 +3525,9 @@ impl SyncEngine {
         applied: &mut usize,
         writer_window: &crate::db::ordinary_writer_windows::OrdinaryWriterWindow<'_>,
     ) -> Result<(), SyncError> {
+        if !svn_changes.is_empty() {
+            self.require_lfs_for_threshold("Git")?;
+        }
         let resume_svn_rev = if let Some(rid) = self.effective_repo_id() {
             match self
                 .db
@@ -3558,6 +3679,8 @@ impl SyncEngine {
             // the stored bytes of the current commit against SVN's, so SVN
             // properties, empty directories and content Git already holds leave
             // nothing to commit, and a Git attribute cannot hide a difference.
+            // The written files Git must store as Git LFS pointers.
+            let mut lfs_paths: Vec<String> = Vec::new();
             let (diff_applied, no_target_content) = match (&content, written) {
                 (_, false) => (false, false),
                 (None, true) => (true, false),
@@ -3565,14 +3688,16 @@ impl SyncEngine {
                     let staged = tokio::task::block_in_place(|| {
                         // SVN's attributes file was written as SVN holds it. Git's
                         // copy also carries the engine's LFS lines, as after import.
-                        let engine_attributes =
-                            self.restore_engine_lfs_lines(&repo_path, fetched)?;
+                        let engine_attributes = self
+                            .restore_engine_lfs_lines(&repo_path, fetched)
+                            .map_err(SvnStageRefusal::Other)?;
                         let Some(difference) = svn_content::commit_difference(
                             &repo_path,
                             &head_before,
                             fetched,
                             engine_attributes,
-                        )?
+                        )
+                        .map_err(SvnStageRefusal::Other)?
                         else {
                             return Ok(None);
                         };
@@ -3580,11 +3705,11 @@ impl SyncEngine {
                         // filter sees the updated .gitattributes. The written files
                         // are staged by name: an ignore rule in Git must not keep a
                         // file SVN holds out of the commit.
-                        self.track_large_files(&repo_path, change);
+                        lfs_paths = self.track_large_files(&repo_path, fetched)?;
                         svn_content::stage_written_paths(&repo_path, fetched)
                             .and_then(|()| svn_content::checkout_differs(&repo_path))
                             .map(|differs| Some((difference, differs)))
-                            .map_err(|error| error.to_string())
+                            .map_err(|error| SvnStageRefusal::Other(error.to_string()))
                     });
                     match staged {
                         Ok(None) => (false, true),
@@ -3602,7 +3727,33 @@ impl SyncEngine {
                                 ),
                             ));
                         }
-                        Err(detail) => {
+                        Err(SvnStageRefusal::LfsUnavailable(reason)) => {
+                            self.undo_svn_content_write(&head_before, &created);
+                            return Err(self.lfs_unavailable_hold(
+                                &format!(
+                                    "SVN r{} holds a file that Git stores through Git LFS",
+                                    change.revision
+                                ),
+                                "Git",
+                                &reason,
+                                None,
+                            ));
+                        }
+                        Err(SvnStageRefusal::LfsTracking(reason)) => {
+                            self.undo_svn_content_write(&head_before, &created);
+                            return Err(self.record_history_block(
+                                "lfs_tracking_failed",
+                                &format!(
+                                    "SVN r{} could not be carried to Git: {reason}. Nothing was committed or pushed. Remove the conflicting rule in Git, or raise the pair's LFS threshold; the pair retries on its next cycle",
+                                    change.revision
+                                ),
+                                None,
+                                None,
+                                None,
+                                None,
+                            ));
+                        }
+                        Err(SvnStageRefusal::Other(detail)) => {
                             // Leave no half-staged revision behind for the next cycle.
                             self.undo_svn_content_write(&head_before, &created);
                             return Err(SyncError::GitError(crate::errors::GitError::IoError(
@@ -3742,6 +3893,45 @@ impl SyncEngine {
                         for path in content.written_paths() {
                             info!(path = %path, "Git commit path matches branch-relative SVN change");
                         }
+                        // A file Git's attributes give to Git LFS is in the commit
+                        // as the pointer for SVN's bytes, never as the bytes under
+                        // an LFS attribute, and its object is on the remote before
+                        // the branch names the commit.
+                        {
+                            let undo = |refusal: fn(String) -> SvnContentCommitError,
+                                        reason: String| {
+                                created.remove_created();
+                                match restore_bridge_checkout(
+                                    &repo_path,
+                                    &head_before,
+                                    git.stored_http_auth_token(),
+                                ) {
+                                    Ok(()) => refusal(reason),
+                                    Err(error) => {
+                                        tracing::error!(%error, "could not remove the local commit after an LFS refusal");
+                                        refusal(format!(
+                                            "{reason}; the Git checkout could not be restored either: {error}"
+                                        ))
+                                    }
+                                }
+                            };
+                            let oids = match svn_content::committed_lfs_objects(
+                                &repo_path, &local_sha, content, &lfs_paths,
+                            ) {
+                                Ok(oids) => oids,
+                                Err(reason) => {
+                                    return Err(undo(SvnContentCommitError::LfsNotPointer, reason))
+                                }
+                            };
+                            if let Err(reason) = crate::lfs::push_lfs_objects(
+                                &repo_path,
+                                &remote,
+                                &oids,
+                                git.stored_http_auth_token().as_deref(),
+                            ) {
+                                return Err(undo(SvnContentCommitError::LfsUpload, reason));
+                            }
+                        }
                     }
                     Ok::<_, SvnContentCommitError>((
                         local_sha,
@@ -3761,6 +3951,28 @@ impl SyncEngine {
                     SvnContentCommitError::Mismatch(reason) => {
                         self.svn_content_mismatch(change, &reason)
                     }
+                    SvnContentCommitError::LfsNotPointer(reason) => self.record_history_block(
+                        "lfs_pointer_not_committed",
+                        &format!(
+                            "SVN r{} could not be carried to Git: {reason}. The local commit was removed and nothing was pushed. Check that `git lfs install --local` works in the pair's checkout; the pair retries on its next cycle",
+                            change.revision
+                        ),
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                    SvnContentCommitError::LfsUpload(reason) => self.record_history_block(
+                        "lfs_upload_failed",
+                        &format!(
+                            "SVN r{} could not be carried to Git: its Git LFS objects could not be uploaded to the Git remote: {reason}. The local commit was removed and the branch was not pushed. Check that the Git host serves Git LFS for this repository and that the pair's token may write to it; the pair retries on its next cycle",
+                            change.revision
+                        ),
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
                 })?;
 
             let mut intent: Option<GitPushOperation> = None;
@@ -4552,6 +4764,9 @@ impl SyncEngine {
         writer_window: &crate::db::ordinary_writer_windows::OrdinaryWriterWindow<'_>,
     ) -> Result<usize, SyncError> {
         let mut count = 0;
+        if !git_changes.is_empty() {
+            self.require_lfs_for_threshold("SVN")?;
+        }
         let resume_sha = if let Some(rid) = self.effective_repo_id() {
             match self
                 .db
@@ -4802,16 +5017,64 @@ impl SyncEngine {
                         // filter applies without trusting those sentinel words.
                         // Explicit definitions (including ambiguous "unset")
                         // remain held until qualified typed handling exists.
-                        if fields[..fields.len() - 1]
+                        let filters: Vec<&[u8]> = fields[..fields.len() - 1]
                             .as_chunks::<3>()
                             .0
                             .iter()
-                            .any(|record| record[1] == b"filter")
-                        {
-                            return Err(self.record_history_block("unsupported_git_semantics",
-                                "Git LFS or filtered pointer content requires qualified object hydration; pointer text cannot be written to SVN",
-                                Some(&change.sha), None, None, None));
+                            .filter(|record| record[1] == b"filter")
+                            .map(|record| record[2])
+                            .collect();
+                        if filters.is_empty() {
+                            continue;
                         }
+                        // Git LFS alone is carried: SVN gets the object the
+                        // pointer names, once it is proven to be that object.
+                        // Any other filter, and text that only begins like a
+                        // pointer, stays held.
+                        let pointer = item
+                            .content
+                            .as_deref()
+                            .and_then(crate::lfs::canonical_lfs_pointer)
+                            .filter(|_| filters == [b"lfs".as_slice()]);
+                        let Some(pointer) = pointer else {
+                            return Err(self.record_history_block("unsupported_git_semantics",
+                                &format!("'{}' in Git commit {} begins like a Git LFS pointer and its filter is not Git LFS alone, or it is not a complete pointer; only complete Git LFS pointers are replaced by their object, and pointer text cannot be written to SVN", item.path, change.sha),
+                                Some(&change.sha), None, None, None));
+                        };
+                        let hydrated = tokio::task::block_in_place(|| {
+                            self.ensure_bridge_lfs(git.repo_path())
+                                .map_err(Err)
+                                .and_then(|()| {
+                                    crate::lfs::hydrate_verified_lfs_pointer(
+                                        git.repo_path(),
+                                        item.content.as_deref().unwrap_or_default(),
+                                        git.stored_http_auth_token().as_deref(),
+                                        crate::lfs::TEAM_LFS_OBJECT_MAX_BYTES,
+                                    )
+                                    .map_err(Ok)
+                                })
+                        });
+                        let object = format!(
+                            "Git commit {} holds '{}' as a Git LFS pointer for object {} ({} bytes)",
+                            change.sha, item.path, pointer.oid, pointer.size
+                        );
+                        let bytes = hydrated.map_err(|refusal| match refusal {
+                            Err(reason) => self.lfs_unavailable_hold(
+                                &object,
+                                "SVN",
+                                &reason,
+                                Some(&change.sha),
+                            ),
+                            Ok(refusal) => self.lfs_object_hold(&object, refusal, &change.sha),
+                        })?;
+                        info!(
+                            sha = %change.sha,
+                            path = %item.path,
+                            oid = %pointer.oid,
+                            size = pointer.size,
+                            "Git LFS pointer replaced by its verified object for SVN"
+                        );
+                        item.content = Some(bytes);
                     }
                 }
             }
@@ -6426,6 +6689,121 @@ impl SyncEngine {
         ))
     }
 
+    /// Bring into the checkout's local LFS store the object of every Git LFS
+    /// pointer that differs between `from` and `to`, each proven against its
+    /// pointer. Nothing but that store is written.
+    fn fetch_incoming_lfs_objects(
+        &self,
+        git: &GitClient,
+        from: &str,
+        to: &str,
+    ) -> Result<(), SyncError> {
+        let repo = git.repo();
+        let tree_of = |sha: &str| {
+            git2::Oid::from_str(sha)
+                .and_then(|oid| repo.find_commit(oid))
+                .and_then(|commit| commit.tree())
+                .map_err(crate::errors::GitError::from)
+        };
+        let (old_tree, new_tree) = (tree_of(from)?, tree_of(to)?);
+        let diff = repo
+            .diff_tree_to_tree(Some(&old_tree), Some(&new_tree), None)
+            .map_err(crate::errors::GitError::from)?;
+        let mut pointers: Vec<(String, Vec<u8>, crate::lfs::LfsPointer)> = Vec::new();
+        for delta in diff.deltas() {
+            let file = delta.new_file();
+            if !matches!(
+                file.mode(),
+                git2::FileMode::Blob | git2::FileMode::BlobExecutable
+            ) || file.id().is_zero()
+            {
+                continue;
+            }
+            let Some(path) = file.path().and_then(Path::to_str) else {
+                continue;
+            };
+            let Ok(blob) = repo.find_blob(file.id()) else {
+                continue;
+            };
+            if let Some(pointer) = crate::lfs::canonical_lfs_pointer(blob.content()) {
+                pointers.push((path.to_string(), blob.content().to_vec(), pointer));
+            }
+        }
+        if pointers.is_empty() {
+            return Ok(());
+        }
+        // Only a pointer the target commit gives to Git LFS is smudged.
+        let source = format!("--source={to}");
+        let mut args = vec!["check-attr", "-z", source.as_str(), "filter", "--"];
+        args.extend(pointers.iter().map(|(path, _, _)| path.as_str()));
+        let attributes =
+            sync_git_command_output(git.repo_path(), &args, Duration::from_secs(30), None)
+                .filter(|output| output.status.success())
+                .ok_or_else(|| {
+                    SyncError::GitError(crate::errors::GitError::Git2Error(git2::Error::from_str(
+                        "the attributes of incoming Git LFS pointers could not be read",
+                    )))
+                })?;
+        let lfs_paths: HashSet<&[u8]> = attributes
+            .stdout
+            .split(|byte| *byte == 0)
+            .collect::<Vec<_>>()
+            .chunks_exact(3)
+            .filter(|record| record[1] == b"filter" && record[2] == b"lfs")
+            .map(|record| record[0])
+            .collect();
+        for (path, content, pointer) in &pointers {
+            if !lfs_paths.contains(path.as_bytes())
+                || pointer.size > crate::lfs::TEAM_LFS_OBJECT_MAX_BYTES
+            {
+                // Not smudged, or held with its own commit when it is replayed.
+                continue;
+            }
+            let object = format!(
+                "The incoming Git commits hold '{path}' as a Git LFS pointer for object {} ({} bytes)",
+                pointer.oid, pointer.size
+            );
+            self.ensure_bridge_lfs(git.repo_path())
+                .map_err(|reason| self.lfs_unavailable_hold(&object, "SVN", &reason, Some(to)))?;
+            crate::lfs::hydrate_verified_lfs_pointer(
+                git.repo_path(),
+                content,
+                git.stored_http_auth_token().as_deref(),
+                crate::lfs::TEAM_LFS_OBJECT_MAX_BYTES,
+            )
+            .map_err(|refusal| self.lfs_object_hold(&object, refusal, to))?;
+        }
+        Ok(())
+    }
+
+    /// The hold for a Git LFS object that cannot be given to SVN.
+    fn lfs_object_hold(
+        &self,
+        object: &str,
+        refusal: crate::lfs::LfsHydrateError,
+        sha: &str,
+    ) -> SyncError {
+        match refusal {
+            crate::lfs::LfsHydrateError::TooLarge { size, max } => self.record_history_block(
+                "lfs_object_too_large",
+                &format!("{object}. That is {size} bytes, above the {max} bytes RepoSync carries for one Git LFS object. Nothing was downloaded or written to SVN, and no mapping was recorded. Skipping this commit lets the pair continue"),
+                Some(sha),
+                None,
+                None,
+                None,
+            ),
+            crate::lfs::LfsHydrateError::Missing(reason)
+            | crate::lfs::LfsHydrateError::Mismatch(reason) => self.record_history_block(
+                "lfs_object_missing",
+                &format!("{object}, and that object could not be read from the Git remote or is not the object the pointer names: {}. Nothing was written to SVN and no mapping was recorded. Upload the object (`git lfs push --all origin` from a clone that has it); the pair retries on its next cycle", crate::errors::redact_vcs_error_detail(&reason)),
+                Some(sha),
+                None,
+                None,
+                None,
+            ),
+        }
+    }
+
     fn checkout_admitted_git_batch(
         &self,
         admission: &TeamHistoryAdmission,
@@ -6477,6 +6855,7 @@ impl SyncEngine {
             "--no-optional-locks",
             "status",
             "--porcelain",
+            "-z",
             "--untracked-files=all",
         ])
         .ok_or_else(|| {
@@ -6485,7 +6864,9 @@ impl SyncEngine {
                 "bridge index/worktree could not be inspected",
             )
         })?;
-        if !status.is_empty() {
+        if !status.is_empty()
+            && !crate::lfs::status_is_only_unconverted_lfs(git.repo_path(), &status)
+        {
             return Err(reject(
                 "local_dirty",
                 "bridge index or worktree has unpublished changes",
@@ -6518,6 +6899,13 @@ impl SyncEngine {
                 "incoming tracked paths overlap ignored bridge data",
             ));
         }
+
+        // The reset below runs the Git LFS smudge filter for every pointer the
+        // batch leaves at its tip, and a download that fails there stops the
+        // reset half way. Each of those objects is therefore fetched and proven
+        // first: one that is missing holds the pair here, with the checkout and
+        // SVN as they were.
+        self.fetch_incoming_lfs_objects(&git, &local, reset_target)?;
 
         // Use the preflighted object and exact symbolic branch; never refetch
         // or reset to a moving ref at the mutation boundary.
@@ -7291,6 +7679,10 @@ async fn apply_diff_to_path_revision(
 enum SvnContentCommitError {
     /// The commit or the checkout differs from SVN's content.
     Mismatch(String),
+    /// A file under a Git LFS attribute was not committed as its pointer.
+    LfsNotPointer(String),
+    /// The commit's Git LFS objects did not reach the remote.
+    LfsUpload(String),
     Other(SyncError),
 }
 
@@ -9385,15 +9777,29 @@ repo = "test/test-repo"
         ) else {
             return;
         };
+        let tip_before = crate::git::GitClient::new(fixture.git_dir.path())
+            .unwrap()
+            .head_sha()
+            .unwrap();
         let error = fixture
             .engine
             .checkout_admitted_git_batch(&fixture.admission, &fixture.child)
-            .unwrap_err()
-            .to_string();
+            .unwrap_err();
+        // The object is asked for before the checkout moves, so the refused
+        // download is a named hold and the checkout is left where it was.
         assert!(
-            error.contains("git reset to replay target failed")
-                && error.to_lowercase().contains("smudge"),
-            "{error}"
+            matches!(&error, SyncError::HistoryBlocked { reason, detail }
+                if reason == "lfs_object_missing"
+                    && detail.contains("asset.bin")
+                    && detail.to_lowercase().contains("smudge")),
+            "{error:?}"
+        );
+        assert_eq!(
+            crate::git::GitClient::new(fixture.git_dir.path())
+                .unwrap()
+                .head_sha()
+                .unwrap(),
+            tip_before
         );
         let requests = fixture.origin.requests();
         assert!(

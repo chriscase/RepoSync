@@ -155,6 +155,17 @@ export async function reserveLoginAttempt(root: string, identity: string,
   }
 }
 
+// Shell lines that turn Git LFS on in one clone, without `git lfs install`:
+// the lab's Git configuration points hooks at an empty folder, so a clone here
+// sets the filters and uploads its objects with `git lfs push` itself.
+export const LFS_CLIENT_SETUP = [
+  "git config filter.lfs.clean 'git-lfs clean -- %f'",
+  "git config filter.lfs.smudge 'git-lfs smudge -- %f'",
+  "git config filter.lfs.process 'git-lfs filter-process'",
+  "git config filter.lfs.required true",
+  "git config http.sslCAInfo /certs/ca.crt",
+].join("\n");
+
 function svnTarget(pair: Pair): string { return `${pair.svnUrl}/${pair.svnBranch || "trunk"}`; }
 
 // Lines of "<mode> <sha256> <path>" as svnTree and gitTree print them.
@@ -507,7 +518,9 @@ if [ -z "$tip" ]; then printf 'absent\\n'; else printf '%s\\n' "$tip"; fi
     return tip;
   }
 
-  async createPair(name: string, options?: {enable?: boolean; settle?: boolean}): Promise<Pair> {
+  // `lfsThresholdMb` registers the pair with that Git LFS threshold, so its
+  // import runs with Git LFS on. Only GIT-LFS-ONGOING passes it.
+  async createPair(name: string, options?: {enable?: boolean; settle?: boolean; lfsThresholdMb?: number}): Promise<Pair> {
     const enable = options?.enable !== false;
     const settle = options?.settle !== false;
     if (!settle && enable) throw new Error("unsettled import cannot be enabled");
@@ -575,6 +588,7 @@ fi
       poll_interval_secs: 30,
       // Keep the ordinary poller out of the initial-import working tree.
       enabled: false,
+      ...(options?.lfsThresholdMb === undefined ? {} : {lfs_threshold_mb: options.lfsThresholdMb}),
     });
     const id = (created.json as { id?: string } | null)?.id;
     if (created.status !== 200 || !id) throw new Error(`create repo ${repo} failed (${created.status})`);
@@ -1358,6 +1372,64 @@ fi
     return output;
   }
 
+  // The SHA-256 and the length of the bytes SVN stores for a published path.
+  async svnDigest(pair: Pair, path: string): Promise<{sha256: string; size: number}> {
+    const rel = safeRelativePath(path);
+    const output = (await this.observer(`
+set -eu
+export LC_ALL=C
+data=$(mktemp)
+trap 'rm -f "$data"' EXIT
+svn cat --non-interactive --config-dir "$HOME/.svn" --username svc-sync --password "$SVN_PASSWORD" \
+  ${svnTarget(pair)}/${rel} >"$data"
+printf '%s %s\\n' "$(sha256sum < "$data" | awk '{print $1}')" "$(wc -c < "$data" | tr -d ' ')"
+`)).trim();
+    const match = /^([0-9a-f]{64}) ([0-9]+)$/.exec(output);
+    if (!match) throw new Error(`svn digest for ${path} was not a hash and a size`);
+    return {sha256: match[1], size: Number(match[2])};
+  }
+
+  // A new clone of the published branch with Git LFS: every object is pulled
+  // from the Git host and `git lfs fsck` must pass. Returns each path with its
+  // tree mode, the SHA-256 of the working file after the pull (of the target
+  // for a link), and whether the blob Git stores is a Git LFS pointer.
+  async lfsClone(pair: Pair): Promise<Record<string, {mode: string; sha256: string; pointer: boolean}>> {
+    const branch = safe(pair.gitBranch || "main", "ref");
+    const output = await this.observer(`
+set -eu
+export LC_ALL=C
+auth=$(printf '%s:%s' "$GIT_USER" "$GIT_TOKEN" | base64 | tr -d '\\n')
+export GIT_CONFIG_COUNT=1
+export GIT_CONFIG_KEY_0=http.extraHeader
+export GIT_CONFIG_VALUE_0="Authorization: Basic $auth"
+dir=$(mktemp -d /work/lfs-clone-XXXXXX)
+trap 'rm -rf "$dir"' EXIT
+git -c http.sslCAInfo=/certs/ca.crt clone --quiet --branch ${branch} https://gitea:3000/${pair.gitRepo}.git "$dir/clone" >&2
+cd "$dir/clone"
+${LFS_CLIENT_SETUP}
+git lfs pull origin ${branch} >&2
+git lfs fsck >&2
+git -c core.quotePath=false ls-tree -r HEAD | while IFS= read -r line; do
+  meta=\${line%%"$(printf '\\t')"*}
+  path=\${line#*"$(printf '\\t')"}
+  mode=\${meta%% *}
+  object=\${meta##* }
+  if [ "$(git cat-file blob "$object" | head -c 42)" = "version https://git-lfs.github.com/spec/v1" ]; then pointer=1; else pointer=0; fi
+  if [ "$mode" = 120000 ]; then sum=$(printf %s "$(readlink "$path")" | sha256sum | awk '{print $1}'); else sum=$(sha256sum < "$path" | awk '{print $1}'); fi
+  printf '%s %s %s %s\\n' "$mode" "$sum" "$pointer" "$path"
+done
+`);
+    const tree: Record<string, {mode: string; sha256: string; pointer: boolean}> = {};
+    for (const line of output.split("\n")) {
+      if (!line) continue;
+      const match = /^(100644|100755|120000) ([0-9a-f]{64}) ([01]) (.+)$/.exec(line);
+      if (!match) throw new Error(`invalid LFS clone observation line: ${line.slice(0, 120)}`);
+      if (match[4] in tree) throw new Error(`LFS clone observation lists ${match[4]} twice`);
+      tree[match[4]] = {mode: match[1], sha256: match[2], pointer: match[3] === "1"};
+    }
+    return tree;
+  }
+
   async appliedGitToSvn(pair: Pair): Promise<Array<{git_sha: string; svn_rev: string}>> {
     const rows = await this.sqlRows(`SELECT git_sha, svn_rev FROM sync_records WHERE repo_id='${safe(pair.id, "repo id")}' AND direction='git_to_svn' AND status='applied' ORDER BY CAST(svn_rev AS INTEGER), git_sha;`);
     return rows.map(row => {
@@ -2102,10 +2174,10 @@ ARCHIVE199_CONFIG
 
 const pairs = new Map<string, Pair>();
 
-export async function sharedPair(lab: Lab, key: string): Promise<Pair> {
+export async function sharedPair(lab: Lab, key: string, options?: {lfsThresholdMb?: number}): Promise<Pair> {
   const existing = pairs.get(key);
   if (existing) return existing;
-  const created = key === "bootstrap" ? await lab.bootstrap() : await lab.createPair(key);
+  const created = key === "bootstrap" ? await lab.bootstrap() : options ? await lab.createPair(key, options) : await lab.createPair(key);
   pairs.set(key, created);
   return created;
 }

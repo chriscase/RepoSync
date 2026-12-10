@@ -91,6 +91,9 @@ every file, in the form SVN stores them.
 | A file, folder or link replaced by another kind | Carried both ways. Replacing a folder that still holds SVN content your commit did not delete holds the pair. |
 | Files with `svn:keywords` | Git holds the unexpanded form (`$Id$`), which is what SVN stores. Do not commit expanded keywords. |
 | Files with `svn:eol-style` | Git holds SVN's stored line endings. A Git commit that SVN would store differently is held before anything is written to SVN. |
+| Files in Git LFS (`filter=lfs` in `.gitattributes`) | Carried both ways as the file's real bytes: SVN never holds pointer text. Git to SVN: RepoSync downloads the object, checks that its SHA-256 and length are the pointer's, and writes those bytes to SVN. A missing or damaged object holds the pair with `lfs_object_missing` before anything is written. SVN to Git: an edit to a file that Git keeps in LFS is committed as a new pointer, and the object is uploaded before the branch is pushed. A commit that only moves a file into LFS changes nothing in SVN and makes no revision. The RepoSync host needs `git-lfs`; without it the pair holds with `lfs_unavailable`. One object may be at most 1 GiB (`lfs_object_too_large`). |
+| SVN files above the pair's LFS threshold (`lfs_threshold_mb` above 0) | Git stores the file as an LFS pointer, under a `.gitattributes` rule for that one path (`/dir/file.bin filter=lfs ...`), which exists in Git only. Other files of the same extension stay ordinary files. Raising or lowering the threshold later converts nothing that is already in Git. |
+| Pointer text under a filter other than `lfs`, or a pointer that is cut short | Held with `unsupported_git_semantics`. |
 | Git submodules | Not carried. A commit that adds a submodule or moves its pointer holds the pair until an operator skips it. |
 | `svn copy` of a file or folder, from inside or outside the pair's SVN path | Git gets the copies as new files with the same bytes. Git does not record where they were copied from. |
 | `svn move` or rename | Git gets the old path deleted and the new path added, in one commit. |
@@ -101,10 +104,11 @@ every file, in the form SVN stores them.
 | A link named `.gitignore`, `.gitattributes` or `.gitmodules` | Refused. |
 
 A Git `.gitattributes` rule or a `core.autocrlf` setting that rewrites line
-endings stops the pair instead of syncing different bytes. Pairs imported before
+endings stops the pair instead of syncing different bytes. Git LFS file locks
+are not used, and a committed `.lfsconfig` does not choose the LFS server. Pairs imported before
 this behaviour hold expanded keywords in Git, and an edit to such a file is
 held. Personal mode, snapshot import, pair refresh and late pairing still refuse
-links. The hold names are explained in
+links, and do not download LFS objects as Team sync does. The hold names are explained in
 [Troubleshooting](../troubleshooting.md#a-pair-stops-with-could-not-be-applied-or-unsupported_git_semantics).
 
 ## Can I make it sync now?
