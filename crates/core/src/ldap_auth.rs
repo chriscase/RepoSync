@@ -63,6 +63,227 @@ pub struct LdapUser {
     pub display_name: String,
     pub email: String,
     pub groups: Vec<String>,
+    /// Every attribute where a value had to be picked among several, or
+    /// made up because the directory had none. Empty for an ordinary entry.
+    pub choices: Vec<AttributeChoice>,
+}
+
+/// What is already known locally when a directory entry is read: the stored
+/// account's values and the configured identity email domain.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AttributeContext {
+    /// The local account name: the stored row's name, or the lower-cased
+    /// login name for an account that does not exist yet. The fallback email
+    /// is built from it. Empty means the name passed to `authenticate`.
+    pub local_username: String,
+    /// Email of the stored local account, if there is one.
+    pub stored_email: Option<String>,
+    /// Display name of the stored local account, if there is one.
+    pub stored_display_name: Option<String>,
+    /// `[identity] email_domain`, the domain commit attribution falls back to.
+    pub email_domain: Option<String>,
+}
+
+/// Why a value was used for an attribute that had several values or none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChoiceReason {
+    /// Several values; the stored value is still one of them and was kept.
+    KeptStored,
+    /// Several values; the lowest by case-insensitive ordering was taken.
+    LowestValue,
+    /// No value; `username@email_domain` was used.
+    DomainFallback,
+    /// No value and no domain; the stored value was kept.
+    KeptStoredMissing,
+    /// No value, no domain and nothing stored; the email is empty.
+    Empty,
+    /// No value; the username was used.
+    Username,
+}
+
+impl ChoiceReason {
+    /// Stable name used in audit entries.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChoiceReason::KeptStored => "kept_stored",
+            ChoiceReason::LowestValue => "lowest_value",
+            ChoiceReason::DomainFallback => "email_domain_fallback",
+            ChoiceReason::KeptStoredMissing => "kept_stored_missing",
+            ChoiceReason::Empty => "empty",
+            ChoiceReason::Username => "username",
+        }
+    }
+}
+
+/// One decision taken by [`select_attributes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttributeChoice {
+    /// `"email"` or `"display_name"`.
+    pub attribute: &'static str,
+    /// How many usable values the directory entry had (0, or 2 and more).
+    pub values: usize,
+    /// The value used.
+    pub chosen: String,
+    pub reason: ChoiceReason,
+}
+
+/// The outcome of [`select_attributes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedAttributes {
+    pub display_name: String,
+    pub email: String,
+    pub groups: Vec<String>,
+    pub choices: Vec<AttributeChoice>,
+}
+
+/// Values of one attribute with blanks removed.
+fn usable(values: &[String]) -> Vec<&str> {
+    values
+        .iter()
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
+fn same_ignoring_case(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+/// The value [`select_value`] picked for one attribute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedValue {
+    pub value: String,
+    /// How many usable values the attribute had. More than one means the
+    /// value was a choice.
+    pub count: usize,
+    /// The stored value was among several and was kept.
+    pub kept_stored: bool,
+}
+
+/// Pick one value of a directory attribute that may hold several.
+///
+/// One value is used as it is. Among several, the stored value wins while it
+/// is still one of them (compared without case); otherwise the lowest value
+/// by case-insensitive ordering is taken, so the result does not depend on
+/// the order the server returns them in. `None` means the entry had no
+/// usable value (blank values do not count).
+pub fn select_value(values: &[String], stored: Option<&str>) -> Option<SelectedValue> {
+    let values = usable(values);
+    let count = values.len();
+    if count > 1 {
+        if let Some(stored) = stored.map(str::trim).filter(|s| !s.is_empty()) {
+            if values.iter().any(|v| same_ignoring_case(v, stored)) {
+                return Some(SelectedValue {
+                    value: stored.to_string(),
+                    count,
+                    kept_stored: true,
+                });
+            }
+        }
+    }
+    let lowest = values
+        .iter()
+        .min_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then(a.cmp(b)))?;
+    Some(SelectedValue {
+        value: lowest.to_string(),
+        count,
+        kept_stored: false,
+    })
+}
+
+fn choice_among_several(attribute: &'static str, selected: &SelectedValue) -> AttributeChoice {
+    AttributeChoice {
+        attribute,
+        values: selected.count,
+        chosen: selected.value.clone(),
+        reason: if selected.kept_stored {
+            ChoiceReason::KeptStored
+        } else {
+            ChoiceReason::LowestValue
+        },
+    }
+}
+
+/// Turn the attribute values of one directory entry into the values stored
+/// for the local account. Every path of [`LdapConfig::authenticate`] goes
+/// through this function, so they agree.
+///
+/// * Email, several values: the stored email while it is still one of them,
+///   otherwise the lowest value by case-insensitive ordering.
+/// * Email, no value: `username@email_domain` when a domain is configured,
+///   otherwise the stored email, otherwise empty. A stored email is never
+///   replaced by an empty one.
+/// * Display name: the same rule for several values; none means the username.
+/// * Groups: passed through; none means an empty list.
+pub fn select_attributes(
+    username: &str,
+    display_names: &[String],
+    mails: &[String],
+    groups: &[String],
+    context: &AttributeContext,
+) -> SelectedAttributes {
+    let mut choices = Vec::new();
+
+    let stored_email = context
+        .stored_email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let email = match select_value(mails, stored_email) {
+        Some(selected) => {
+            if selected.count > 1 {
+                choices.push(choice_among_several("email", &selected));
+            }
+            selected.value
+        }
+        None => {
+            let domain = context
+                .email_domain
+                .as_deref()
+                .map(str::trim)
+                .filter(|d| !d.is_empty());
+            let (value, reason) = match (domain, stored_email) {
+                (Some(domain), _) => (
+                    format!("{}@{}", username, domain),
+                    ChoiceReason::DomainFallback,
+                ),
+                (None, Some(stored)) => (stored.to_string(), ChoiceReason::KeptStoredMissing),
+                (None, None) => (String::new(), ChoiceReason::Empty),
+            };
+            choices.push(AttributeChoice {
+                attribute: "email",
+                values: 0,
+                chosen: value.clone(),
+                reason,
+            });
+            value
+        }
+    };
+
+    let display_name = match select_value(display_names, context.stored_display_name.as_deref()) {
+        Some(selected) => {
+            if selected.count > 1 {
+                choices.push(choice_among_several("display_name", &selected));
+            }
+            selected.value
+        }
+        None => {
+            choices.push(AttributeChoice {
+                attribute: "display_name",
+                values: 0,
+                chosen: username.to_string(),
+                reason: ChoiceReason::Username,
+            });
+            username.to_string()
+        }
+    };
+
+    SelectedAttributes {
+        display_name,
+        email,
+        groups: usable(groups).into_iter().map(str::to_string).collect(),
+        choices,
+    }
 }
 
 /// Errors from LDAP operations.
@@ -91,6 +312,47 @@ pub enum LdapAuthError {
 // Implementation
 // ---------------------------------------------------------------------------
 
+/// The values of an attribute. Attribute names are case-insensitive in LDAP,
+/// and a server may return another spelling than the configured one.
+fn attribute_values(
+    attrs: &std::collections::HashMap<String, Vec<String>>,
+    name: &str,
+) -> Option<Vec<String>> {
+    attrs.get(name).cloned().or_else(|| {
+        attrs
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, values)| values.clone())
+    })
+}
+
+impl LdapUser {
+    /// Build the authenticated user from the raw values of its directory
+    /// entry. `username` is the name typed at login; the fallback email uses
+    /// `context.local_username` when that is set.
+    pub fn from_values(
+        username: &str,
+        display_names: &[String],
+        mails: &[String],
+        groups: &[String],
+        context: &AttributeContext,
+    ) -> Self {
+        let local = if context.local_username.is_empty() {
+            username
+        } else {
+            context.local_username.as_str()
+        };
+        let selected = select_attributes(local, display_names, mails, groups, context);
+        LdapUser {
+            username: username.to_string(),
+            display_name: selected.display_name,
+            email: selected.email,
+            groups: selected.groups,
+            choices: selected.choices,
+        }
+    }
+}
+
 impl LdapConfig {
     /// Authenticate a user via LDAP bind.
     ///
@@ -99,11 +361,13 @@ impl LdapConfig {
     /// 3. Otherwise, construct a DN from the username and base DN.
     /// 4. Rebind with the user's DN and password to verify credentials.
     /// 5. Search for the user's attributes.
-    /// 6. Return an `LdapUser` on success.
+    /// 6. Return an `LdapUser` on success, its attributes picked by
+    ///    [`select_attributes`] with what `context` says is stored locally.
     pub async fn authenticate(
         &self,
         username: &str,
         password: &str,
+        context: &AttributeContext,
     ) -> Result<LdapUser, LdapAuthError> {
         // Build connection settings — optionally accept self-signed certificates.
         let mut tls_builder = TlsConnector::builder();
@@ -195,42 +459,11 @@ impl LdapConfig {
                     .success()
                     .map_err(|e| LdapAuthError::SearchFailed(e.to_string()))?;
 
-                if entries.is_empty() {
-                    // Auth succeeded but user not found in search — return basic info
-                    return Ok(LdapUser {
-                        username: username.to_string(),
-                        display_name: username.to_string(),
-                        email: format!("{}@{}", username, domain),
-                        groups: vec![],
-                    });
-                }
-
-                let entry = SearchEntry::construct(entries.into_iter().next().unwrap());
-                let display_name = entry
-                    .attrs
-                    .get(&self.display_name_attr)
-                    .and_then(|v| v.first())
-                    .cloned()
-                    .unwrap_or_else(|| username.to_string());
-                let email = entry
-                    .attrs
-                    .get(&self.email_attr)
-                    .and_then(|v| v.first())
-                    .cloned()
-                    .unwrap_or_else(|| format!("{}@{}", username, domain));
-                let groups = entry
-                    .attrs
-                    .get(&self.group_attr)
-                    .cloned()
-                    .unwrap_or_default();
-
+                // Auth succeeded but no entry in the search means an entry
+                // with no attributes: the same fallbacks apply.
+                let entry = entries.into_iter().next().map(SearchEntry::construct);
                 let _ = ldap.unbind().await;
-                return Ok(LdapUser {
-                    username: username.to_string(),
-                    display_name,
-                    email,
-                    groups,
-                });
+                return Ok(self.user_from_entry(username, entry.as_ref(), context));
             }
 
             // UPN failed — try DOMAIN\user format
@@ -280,41 +513,9 @@ impl LdapConfig {
                 .success()
                 .map_err(|e| LdapAuthError::SearchFailed(e.to_string()))?;
 
-            let (display_name, email, groups) = if !entries.is_empty() {
-                let entry = SearchEntry::construct(entries.into_iter().next().unwrap());
-                let dn = entry
-                    .attrs
-                    .get(&self.display_name_attr)
-                    .and_then(|v| v.first())
-                    .cloned()
-                    .unwrap_or_else(|| username.to_string());
-                let em = entry
-                    .attrs
-                    .get(&self.email_attr)
-                    .and_then(|v| v.first())
-                    .cloned()
-                    .unwrap_or_else(|| format!("{}@{}", username, domain));
-                let gr = entry
-                    .attrs
-                    .get(&self.group_attr)
-                    .cloned()
-                    .unwrap_or_default();
-                (dn, em, gr)
-            } else {
-                (
-                    username.to_string(),
-                    format!("{}@{}", username, domain),
-                    vec![],
-                )
-            };
-
+            let entry = entries.into_iter().next().map(SearchEntry::construct);
             let _ = ldap2.unbind().await;
-            return Ok(LdapUser {
-                username: username.to_string(),
-                display_name,
-                email,
-                groups,
-            });
+            return Ok(self.user_from_entry(username, entry.as_ref(), context));
         };
 
         debug!("LDAP: attempting bind for user DN '{}'", user_dn);
@@ -351,33 +552,30 @@ impl LdapConfig {
         }
 
         let entry = SearchEntry::construct(entries.into_iter().next().unwrap());
+        Ok(self.user_from_entry(username, Some(&entry), context))
+    }
 
-        let display_name = entry
-            .attrs
-            .get(&self.display_name_attr)
-            .and_then(|v| v.first())
-            .cloned()
-            .unwrap_or_else(|| username.to_string());
-
-        let email = entry
-            .attrs
-            .get(&self.email_attr)
-            .and_then(|v| v.first())
-            .cloned()
-            .unwrap_or_default();
-
-        let groups = entry
-            .attrs
-            .get(&self.group_attr)
-            .cloned()
-            .unwrap_or_default();
-
-        Ok(LdapUser {
-            username: username.to_string(),
-            display_name,
-            email,
-            groups,
-        })
+    /// Build the user from one directory entry (or from none, when the bind
+    /// succeeded but the search returned nothing) through
+    /// [`select_attributes`].
+    fn user_from_entry(
+        &self,
+        username: &str,
+        entry: Option<&SearchEntry>,
+        context: &AttributeContext,
+    ) -> LdapUser {
+        let values = |attr: &str| -> Vec<String> {
+            entry
+                .and_then(|e| attribute_values(&e.attrs, attr))
+                .unwrap_or_default()
+        };
+        LdapUser::from_values(
+            username,
+            &values(&self.display_name_attr),
+            &values(&self.email_attr),
+            &values(&self.group_attr),
+            context,
+        )
     }
 
     /// Test LDAP connectivity by attempting a bind (service account or anonymous).
@@ -404,5 +602,235 @@ impl LdapConfig {
         let _ = ldap.unbind().await;
 
         Ok("LDAP connection successful".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|v| v.to_string()).collect()
+    }
+
+    fn context(
+        stored_email: Option<&str>,
+        stored_display_name: Option<&str>,
+        email_domain: Option<&str>,
+    ) -> AttributeContext {
+        AttributeContext {
+            local_username: String::new(),
+            stored_email: stored_email.map(str::to_string),
+            stored_display_name: stored_display_name.map(str::to_string),
+            email_domain: email_domain.map(str::to_string),
+        }
+    }
+
+    fn select(
+        display_names: &[&str],
+        mails: &[&str],
+        groups: &[&str],
+        context: &AttributeContext,
+    ) -> SelectedAttributes {
+        select_attributes(
+            "twomail",
+            &strings(display_names),
+            &strings(mails),
+            &strings(groups),
+            context,
+        )
+    }
+
+    #[test]
+    fn two_mail_values_give_the_same_email_in_either_server_order() {
+        let none = context(None, None, Some("example.com"));
+        let forward = select(
+            &["Two Mail"],
+            &["b@example.com", "A@example.com"],
+            &[],
+            &none,
+        );
+        let reverse = select(
+            &["Two Mail"],
+            &["A@example.com", "b@example.com"],
+            &[],
+            &none,
+        );
+        assert_eq!(forward.email, "A@example.com");
+        assert_eq!(reverse.email, forward.email);
+        assert_eq!(
+            forward.choices,
+            vec![AttributeChoice {
+                attribute: "email",
+                values: 2,
+                chosen: "A@example.com".into(),
+                reason: ChoiceReason::LowestValue,
+            }]
+        );
+        assert_eq!(reverse.choices, forward.choices);
+    }
+
+    #[test]
+    fn a_stored_email_still_in_the_directory_is_kept() {
+        let stored = context(Some("B@Example.com"), None, None);
+        for mails in [
+            ["a@example.com", "b@example.com"],
+            ["b@example.com", "a@example.com"],
+        ] {
+            let selected = select(&["Two Mail"], &mails, &[], &stored);
+            assert_eq!(selected.email, "B@Example.com");
+            assert_eq!(selected.choices.len(), 1);
+            assert_eq!(selected.choices[0].reason, ChoiceReason::KeptStored);
+            assert_eq!(selected.choices[0].values, 2);
+        }
+    }
+
+    #[test]
+    fn a_stored_email_no_longer_in_the_directory_gives_way_to_the_lowest_value() {
+        let stored = context(Some("old@example.com"), None, None);
+        let selected = select(
+            &["Two Mail"],
+            &["c@example.com", "b@example.com"],
+            &[],
+            &stored,
+        );
+        assert_eq!(selected.email, "b@example.com");
+        assert_eq!(selected.choices[0].reason, ChoiceReason::LowestValue);
+    }
+
+    #[test]
+    fn a_single_mail_value_replaces_the_stored_email_without_a_choice() {
+        let stored = context(Some("old@example.com"), Some("Old Name"), None);
+        let selected = select(&["New Name"], &["new@example.com"], &[], &stored);
+        assert_eq!(selected.email, "new@example.com");
+        assert_eq!(selected.display_name, "New Name");
+        assert!(selected.choices.is_empty());
+    }
+
+    #[test]
+    fn no_mail_with_a_domain_is_the_commit_attribution_address() {
+        let selected = select(
+            &["No Mail"],
+            &[],
+            &[],
+            &context(None, None, Some("lab.invalid")),
+        );
+        assert_eq!(selected.email, "twomail@lab.invalid");
+        assert_eq!(
+            selected.choices,
+            vec![AttributeChoice {
+                attribute: "email",
+                values: 0,
+                chosen: "twomail@lab.invalid".into(),
+                reason: ChoiceReason::DomainFallback,
+            }]
+        );
+        // Blank values are no values.
+        let blank = select(
+            &["No Mail"],
+            &["", "  "],
+            &[],
+            &context(None, None, Some("lab.invalid")),
+        );
+        assert_eq!(blank.email, "twomail@lab.invalid");
+    }
+
+    #[test]
+    fn no_mail_without_a_domain_is_empty_for_a_new_account() {
+        for domain in [None, Some(""), Some("  ")] {
+            let selected = select(&["No Mail"], &[], &[], &context(None, None, domain));
+            assert_eq!(selected.email, "");
+            assert_eq!(selected.choices[0].reason, ChoiceReason::Empty);
+        }
+    }
+
+    #[test]
+    fn no_mail_never_blanks_a_stored_email() {
+        let selected = select(
+            &["No Mail"],
+            &[],
+            &[],
+            &context(Some("kept@example.com"), None, None),
+        );
+        assert_eq!(selected.email, "kept@example.com");
+        assert_eq!(selected.choices[0].reason, ChoiceReason::KeptStoredMissing);
+        // With a domain the fallback address is used, which is not empty either.
+        let with_domain = select(
+            &["No Mail"],
+            &[],
+            &[],
+            &context(Some("kept@example.com"), None, Some("lab.invalid")),
+        );
+        assert_eq!(with_domain.email, "twomail@lab.invalid");
+    }
+
+    #[test]
+    fn display_name_follows_the_same_rule_and_falls_back_to_the_username() {
+        let none = context(None, None, None);
+        let two = select(&["Zed Name", "alpha Name"], &["a@example.com"], &[], &none);
+        assert_eq!(two.display_name, "alpha Name");
+        assert_eq!(two.choices[0].attribute, "display_name");
+        assert_eq!(two.choices[0].reason, ChoiceReason::LowestValue);
+
+        let kept = select(
+            &["alpha Name", "Zed Name"],
+            &["a@example.com"],
+            &[],
+            &context(None, Some("Zed Name"), None),
+        );
+        assert_eq!(kept.display_name, "Zed Name");
+        assert_eq!(kept.choices[0].reason, ChoiceReason::KeptStored);
+
+        let missing = select(
+            &[],
+            &["a@example.com"],
+            &[],
+            &context(None, Some("Old"), None),
+        );
+        assert_eq!(missing.display_name, "twomail");
+        assert_eq!(
+            missing.choices,
+            vec![AttributeChoice {
+                attribute: "display_name",
+                values: 0,
+                chosen: "twomail".into(),
+                reason: ChoiceReason::Username,
+            }]
+        );
+    }
+
+    #[test]
+    fn groups_pass_through_and_none_is_an_empty_list() {
+        let none = context(None, None, None);
+        let selected = select(&["N"], &["a@example.com"], &[], &none);
+        assert!(selected.groups.is_empty());
+        assert!(selected.choices.is_empty());
+        let some = select(&["N"], &["a@example.com"], &["cn=b", "cn=a", "cn=b"], &none);
+        assert_eq!(some.groups, strings(&["cn=b", "cn=a", "cn=b"]));
+        assert!(some.choices.is_empty());
+    }
+
+    #[test]
+    fn the_fallback_email_uses_the_local_account_name() {
+        let ctx = AttributeContext {
+            local_username: "nomail".into(),
+            email_domain: Some("lab.invalid".into()),
+            ..Default::default()
+        };
+        let user = LdapUser::from_values("NOMAIL", &strings(&["No Mail"]), &[], &[], &ctx);
+        assert_eq!(user.username, "NOMAIL");
+        assert_eq!(user.email, "nomail@lab.invalid");
+        assert_eq!(user.display_name, "No Mail");
+    }
+
+    #[test]
+    fn attribute_names_match_without_case() {
+        let mut attrs = std::collections::HashMap::new();
+        attrs.insert("displayName".to_string(), strings(&["A"]));
+        assert_eq!(
+            attribute_values(&attrs, "displayname"),
+            Some(strings(&["A"]))
+        );
+        assert_eq!(attribute_values(&attrs, "mail"), None);
     }
 }

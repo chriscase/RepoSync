@@ -2878,6 +2878,46 @@ impl Database {
         }
     }
 
+    /// Get the local account for a login name without regard to case.
+    ///
+    /// Directory names are case-insensitive, so `Alice` and `alice` are one
+    /// person and must reach one row. When rows that differ only by case
+    /// already exist, nothing is merged: the row spelled exactly as typed
+    /// wins, otherwise the oldest one (then the lowest id).
+    pub fn get_user_by_username_ignore_case(
+        &self,
+        username: &str,
+    ) -> Result<Option<models::User>, DatabaseError> {
+        let conn = self.conn();
+        // SQLite's lower() folds ASCII only. New LDAP rows store the fully
+        // lower-cased name, so that spelling is matched as well.
+        let mut stmt = conn.prepare(
+            "SELECT id, username, display_name, email, password_hash, role, enabled, created_at, updated_at
+             FROM users
+             WHERE lower(username) = lower(?1) OR username = ?2
+             ORDER BY (username = ?1) DESC, created_at ASC, id ASC
+             LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map(params![username, username.to_lowercase()], |row| {
+            Ok(models::User {
+                id: row.get(0)?,
+                username: row.get(1)?,
+                display_name: row.get(2)?,
+                email: row.get(3)?,
+                password_hash: row.get(4)?,
+                role: row.get(5)?,
+                enabled: row.get::<_, i32>(6)? != 0,
+                created_at: row.get(7)?,
+                updated_at: row.get(8)?,
+            })
+        })?;
+        match rows.next() {
+            Some(Ok(user)) => Ok(Some(user)),
+            Some(Err(e)) => Err(e.into()),
+            None => Ok(None),
+        }
+    }
+
     /// List all users.
     pub fn list_users(&self) -> Result<Vec<models::User>, DatabaseError> {
         let conn = self.conn();
@@ -6300,5 +6340,74 @@ mod rs119_filtered_read_tests {
         assert!(db
             .list_audit_log_filtered(None, None, None, 50, u64::MAX)
             .is_err());
+    }
+}
+
+#[cfg(test)]
+mod user_name_case_tests {
+    use super::*;
+
+    fn user(id: &str, username: &str, created_at: &str) -> models::User {
+        models::User {
+            id: id.into(),
+            username: username.into(),
+            display_name: username.into(),
+            email: String::new(),
+            password_hash: "x".into(),
+            role: "user".into(),
+            enabled: true,
+            created_at: created_at.into(),
+            updated_at: created_at.into(),
+        }
+    }
+
+    #[test]
+    fn case_variants_of_a_login_name_reach_one_row() {
+        let db = Database::in_memory().unwrap();
+        db.initialize().unwrap();
+        db.insert_user(&user("u1", "twomail", "2026-01-01T00:00:00+00:00"))
+            .unwrap();
+        for typed in ["twomail", "TWOMAIL", "TwoMail"] {
+            let found = db.get_user_by_username_ignore_case(typed).unwrap().unwrap();
+            assert_eq!(found.id, "u1", "{typed}");
+        }
+        assert!(db
+            .get_user_by_username_ignore_case("twomail2")
+            .unwrap()
+            .is_none());
+        // The exact lookup is unchanged.
+        assert!(db.get_user_by_username("TWOMAIL").unwrap().is_none());
+
+        // A name with letters outside ASCII is found through its lower-cased spelling.
+        db.insert_user(&user("u2", "\u{e9}ric", "2026-01-01T00:00:00+00:00"))
+            .unwrap();
+        assert_eq!(
+            db.get_user_by_username_ignore_case("\u{c9}RIC")
+                .unwrap()
+                .unwrap()
+                .id,
+            "u2"
+        );
+    }
+
+    #[test]
+    fn existing_case_duplicates_resolve_to_the_exact_then_the_oldest_row() {
+        let db = Database::in_memory().unwrap();
+        db.initialize().unwrap();
+        db.insert_user(&user("newer", "alice", "2026-02-01T00:00:00+00:00"))
+            .unwrap();
+        db.insert_user(&user("older", "Alice", "2026-01-01T00:00:00+00:00"))
+            .unwrap();
+        let by = |typed: &str| {
+            db.get_user_by_username_ignore_case(typed)
+                .unwrap()
+                .unwrap()
+                .id
+        };
+        assert_eq!(by("alice"), "newer");
+        assert_eq!(by("Alice"), "older");
+        assert_eq!(by("ALICE"), "older");
+        // Nothing was merged or removed.
+        assert_eq!(db.count_users().unwrap(), 2);
     }
 }
