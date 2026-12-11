@@ -21,7 +21,7 @@ cargo build
 
 ### Running Tests
 
-Run the fast test tier locally before every push. It is formatting, lint, and the workspace tests. It does not start Docker, the E2E environment, or the acceptance lab.
+Run the fast test tier locally before every push. It is formatting, lint, and the workspace tests. It does not start Docker or the E2E environment.
 
 ```bash
 make test-fast
@@ -83,8 +83,6 @@ scripts/      # Install scripts, systemd unit
 ```
 
 A pull request that omits that heading gets a non-blocking warning. The check stays green so a missing receipt does not fail CI. Put the receipt in before asking for review.
-
-The acceptance lab does not run on a draft, and it does not run on an ordinary pull request. It runs when the pull request is ready and labeled `ready-for-merge` or `run-heavy`, and it runs on the default branch. The lab's head gate has to succeed on the current head before merge when that commit contains the lab.
 
 ## Code Style
 
