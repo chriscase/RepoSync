@@ -10,7 +10,7 @@
   "Folder: docs/codex/ in the repo (this generator), delivered by a reviewed PR, with a copy of the built page in the project files.",
   "Wave 1 waits for Claude's LFS story (#403) to merge, because #403 rewrites sync_engine.rs, svn_content.rs, lfs.rs, conflict_apply.rs and the lab handlers that wave 1 touches.",
   "No per-language locale files exist. The house rule names web-ui/src/layouts/textCatalogue.ts (both wordings) and the docs as the text to keep in step.",
-  "Migrations: prefer kv_state records; a needed migration takes the next number above the base at PR time and renumbers if another lands first. Claude's LDAP story (#415) and tag story (#416) are expected to take the next two numbers.",
+  "Migrations: prefer kv_state records; a needed migration takes the next number above the base at PR time (v17 after Claude's LDAP v15 and Git tags v16 merged) and renumbers if another lands first.",
   "Personal reconcile (#388) stays Codex's existing PR; Claude reviews it, and Personal file kinds (#408) wait for it.",
   "Claude keeps shared foundations and contracts: LFS after pairing, LDAP, Git tags, the writer lease, folding candidate-only fixes, and the contracts for #411 and #412 before Codex builds them.",
   "The WEB-RECONNECT lab row is treated as satisfied by polling with a visible unavailable state, not a WebSocket client. #406 changes the row's wording; say if you want a real reconnecting socket instead.",
@@ -82,7 +82,7 @@
   {
    "n": 3,
    "name": "Wave 3",
-   "gate": "Waits for every wave 2 PR, Claude's contracts for #411 and #412, and LDAP #415 to merge, and for Chris to confirm.",
+   "gate": "Waits for every wave 2 PR and Claude's contracts for #411 and #412 to merge, and for Chris to confirm.",
    "gate_state": "waiting",
    "prompts": false
   },
@@ -222,8 +222,8 @@
    "owner": "claude",
    "issue": 415,
    "title": "LDAP: refuse local password when the directory rejects it",
-   "status": "planned",
-   "note": "Schema migration; Codex migrations number after it.",
+   "status": "merged",
+   "note": "Merged Dec 11 as #420 (017c387), schema v15.",
    "short": "LDAP refusal"
   },
   {
@@ -296,8 +296,8 @@
    "owner": "claude",
    "issue": 416,
    "title": "Git tags sync to SVN, opt-in per pair",
-   "status": "planned",
-   "note": "Needs Chris's per-pair choices first. Schema migration.",
+   "status": "merged",
+   "note": "Merged Dec 11 as #422 (24778c8), schema v16. Codex migrations start at v17.",
    "short": "Git tags",
    "after": [
     "415"
