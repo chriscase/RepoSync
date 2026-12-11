@@ -45,8 +45,12 @@ pub struct FakeDirectory {
     pub addr: SocketAddr,
     pub seen: Arc<Seen>,
     people: Arc<Mutex<Vec<Person>>>,
+    /// Other names a search for the user name also finds: `(alias, uid)`.
+    aliases: Aliases,
     accept: tokio::task::JoinHandle<()>,
 }
+
+type Aliases = Arc<Mutex<Vec<(String, &'static str)>>>;
 
 impl FakeDirectory {
     pub async fn start(people: Vec<Person>) -> Self {
@@ -54,7 +58,9 @@ impl FakeDirectory {
         let addr = listener.local_addr().expect("addr");
         let seen = Arc::new(Seen::default());
         let people = Arc::new(Mutex::new(people));
-        let (seen_for_task, people_for_task) = (seen.clone(), people.clone());
+        let aliases: Aliases = Arc::default();
+        let (seen_for_task, people_for_task, aliases_for_task) =
+            (seen.clone(), people.clone(), aliases.clone());
         let accept = tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
@@ -65,6 +71,7 @@ impl FakeDirectory {
                     stream,
                     seen_for_task.clone(),
                     people_for_task.clone(),
+                    aliases_for_task.clone(),
                 ));
             }
         });
@@ -72,6 +79,7 @@ impl FakeDirectory {
             addr,
             seen,
             people,
+            aliases,
             accept,
         }
     }
@@ -97,6 +105,15 @@ impl FakeDirectory {
     /// Remove an entry, as when a person leaves.
     pub fn remove(&self, uid: &str) {
         self.people.lock().unwrap().retain(|p| p.uid != uid);
+    }
+
+    /// Let a search for `alias` find the entry of `uid`, as a filter like
+    /// `(|(uid={0})(mail={0}))` does.
+    pub fn add_alias(&self, alias: &str, uid: &'static str) {
+        self.aliases
+            .lock()
+            .unwrap()
+            .push((alias.to_lowercase(), uid));
     }
 
     pub fn connections(&self) -> usize {
@@ -174,7 +191,8 @@ fn entry(person: &Person) -> Vec<u8> {
         body.extend(encode(0x31, &octets(value)));
         encode(0x30, &body)
     };
-    let mut attributes = attribute("cn", person.cn);
+    let mut attributes = attribute("uid", person.uid);
+    attributes.extend(attribute("cn", person.cn));
     attributes.extend(attribute("mail", person.mail));
     let mut body = octets(&person.dn());
     body.extend(encode(0x30, &attributes));
@@ -203,7 +221,12 @@ fn person_for_bind_name(people: &[Person], name: &str) -> Option<Person> {
         .cloned()
 }
 
-async fn serve(mut stream: TcpStream, seen: Arc<Seen>, people: Arc<Mutex<Vec<Person>>>) {
+async fn serve(
+    mut stream: TcpStream,
+    seen: Arc<Seen>,
+    people: Arc<Mutex<Vec<Person>>>,
+    aliases: Aliases,
+) {
     let mut buffer = Vec::new();
     let mut authenticated = false;
     loop {
@@ -287,6 +310,14 @@ async fn serve(mut stream: TcpStream, seen: Arc<Seen>, people: Arc<Mutex<Vec<Per
                     reply.extend(message(&id, result(0x65, INSUFFICIENT_ACCESS)));
                 } else {
                     let known = people.lock().unwrap().clone();
+                    let wanted = wanted.map(|name| {
+                        aliases
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .find(|(alias, _)| *alias == name)
+                            .map_or(name, |(_, uid)| uid.to_string())
+                    });
                     if let Some(person) = known.iter().find(|p| Some(p.uid.to_string()) == wanted) {
                         reply.extend(message(&id, entry(person)));
                     }

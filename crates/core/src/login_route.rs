@@ -39,9 +39,9 @@ impl LdapOutcome {
     pub fn from_result<T>(result: &Result<T, LdapAuthError>) -> Self {
         match result {
             Ok(_) => LdapOutcome::Authenticated,
-            Err(LdapAuthError::InvalidCredentials | LdapAuthError::KnownUserBindFailed(_)) => {
-                LdapOutcome::Rejected
-            }
+            Err(
+                LdapAuthError::InvalidCredentials { .. } | LdapAuthError::KnownUserBindFailed(_),
+            ) => LdapOutcome::Rejected,
             Err(LdapAuthError::NameOrPasswordRejected) => LdapOutcome::RejectedNameOrPassword,
             Err(LdapAuthError::UserNotFound) => LdapOutcome::NotFound,
             Err(
@@ -297,7 +297,9 @@ mod tests {
             LdapOutcome::Authenticated
         );
         assert_eq!(
-            outcome(LdapAuthError::InvalidCredentials),
+            outcome(LdapAuthError::InvalidCredentials {
+                directory_names: vec!["alice".into()]
+            }),
             LdapOutcome::Rejected
         );
         assert_eq!(

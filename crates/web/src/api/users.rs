@@ -9,6 +9,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use reposync_core::db::queries::{AccessChange, AccessUpdate};
 use reposync_core::models::AuthSource;
 
 use crate::api::auth::validate_session_with_role;
@@ -161,6 +162,13 @@ async fn create_user(
 
     if body.username.is_empty() {
         return Err(AppError::BadRequest("username is required".into()));
+    }
+    // Sign-in trims the typed name, as the directory ignores spaces around
+    // it, so a stored name never has any.
+    if body.username.trim() != body.username {
+        return Err(AppError::BadRequest(
+            "username must not begin or end with a space".into(),
+        ));
     }
     if body.password.is_empty() {
         return Err(AppError::BadRequest("password is required".into()));
@@ -318,53 +326,56 @@ async fn update_user(
             "a directory account signs in with the directory password; a local password cannot be set with it".into(),
         ));
     }
-    let source_after = requested_source.unwrap_or(existing.auth_source);
-    keep_a_local_administrator(
-        db,
-        &existing,
-        body.role.as_deref().unwrap_or(&existing.role),
-        body.enabled.unwrap_or(existing.enabled),
-        source_after,
-    )?;
-    if make_directory {
-        db.set_user_auth_source(&id, AuthSource::Ldap)
-            .map_err(|e| AppError::Internal(format!("database error: {}", e)))?;
-        record_source_change(db, &existing.username, AuthSource::Local, AuthSource::Ldap);
-    }
-
-    // Update password if provided
-    if let Some(ref new_password) = body.password {
-        if new_password.is_empty() {
-            return Err(AppError::BadRequest("password cannot be empty".into()));
+    // A new password: checked and hashed before anything is written.
+    let password_hash = match body.password.as_deref() {
+        None => None,
+        Some("") => return Err(AppError::BadRequest("password cannot be empty".into())),
+        Some(new_password) => {
+            if existing.auth_source == AuthSource::Ldap && !make_local {
+                return Err(AppError::BadRequest(
+                    "this account signs in with the directory password; a local password cannot be set. Change the password in the directory".into(),
+                ));
+            }
+            Some(
+                reposync_core::crypto::hash_password(new_password)
+                    .map_err(|e| AppError::Internal(format!("password hashing error: {}", e)))?,
+            )
         }
-        if existing.auth_source == AuthSource::Ldap && !make_local {
-            return Err(AppError::BadRequest(
-                "this account signs in with the directory password; a local password cannot be set. Change the password in the directory".into(),
-            ));
-        }
-        let hash = reposync_core::crypto::hash_password(new_password)
-            .map_err(|e| AppError::Internal(format!("password hashing error: {}", e)))?;
-        if make_local {
-            db.make_user_local_with_password(&id, &hash)
-                .map_err(|e| AppError::Internal(format!("database error: {}", e)))?;
-            record_source_change(db, &existing.username, AuthSource::Ldap, AuthSource::Local);
-        } else {
-            db.update_user_password(&id, &hash)
-                .map_err(|e| AppError::Internal(format!("database error: {}", e)))?;
-        }
-    }
+    };
 
-    // Update other fields
-    let display_name = body
-        .display_name
-        .as_deref()
-        .unwrap_or(&existing.display_name);
-    let email = body.email.as_deref().unwrap_or(&existing.email);
-    let user_role = body.role.as_deref().unwrap_or(&existing.role);
-    let enabled = body.enabled.unwrap_or(existing.enabled);
-
-    db.update_user(&id, display_name, email, user_role, enabled)
+    // Role, enabled flag, sign-in source and password in one guarded write:
+    // it is refused when it would leave no enabled local administrator.
+    let change = db
+        .set_user_access(
+            &id,
+            &AccessUpdate {
+                role: body.role.as_deref(),
+                enabled: body.enabled,
+                source: requested_source.filter(|_| make_local || make_directory),
+                password_hash: password_hash.as_deref(),
+            },
+        )
         .map_err(|e| AppError::Internal(format!("database error: {}", e)))?;
+    match change {
+        AccessChange::LastLocalAdministrator => {
+            return Err(last_local_administrator(&existing.username));
+        }
+        AccessChange::Applied { previous, current } if previous != current => {
+            record_source_change(db, &existing.username, previous, current);
+        }
+        AccessChange::Applied { .. } => {}
+    }
+
+    if body.display_name.is_some() || body.email.is_some() {
+        db.update_user_profile(
+            &id,
+            body.display_name
+                .as_deref()
+                .unwrap_or(&existing.display_name),
+            body.email.as_deref().unwrap_or(&existing.email),
+        )
+        .map_err(|e| AppError::Internal(format!("database error: {}", e)))?;
+    }
 
     // Re-fetch the updated user
     let updated = db
@@ -396,10 +407,18 @@ async fn disable_user(
         .get_user(&id)
         .map_err(|e| AppError::Internal(format!("database error: {}", e)))?
         .ok_or_else(|| AppError::NotFound("user not found".into()))?;
-    keep_a_local_administrator(db, &existing, &existing.role, false, existing.auth_source)?;
-
-    db.disable_user(&id)
+    let change = db
+        .set_user_access(
+            &id,
+            &AccessUpdate {
+                enabled: Some(false),
+                ..AccessUpdate::default()
+            },
+        )
         .map_err(|e| AppError::Internal(format!("database error: {}", e)))?;
+    if change == AccessChange::LastLocalAdministrator {
+        return Err(last_local_administrator(&existing.username));
+    }
 
     Ok(Json(serde_json::json!({
         "ok": true,
@@ -407,38 +426,14 @@ async fn disable_user(
     })))
 }
 
-/// Refuse a change that takes away the last enabled administrator with a
-/// local password while directory sign-in is on: during a directory outage
-/// that administrator is the only way in. `role`, `enabled` and `source` are
-/// the account's values after the change. Making an account a directory one
-/// is refused on the same terms also while directory sign-in is off, when a
-/// directory account cannot sign in at all.
-fn keep_a_local_administrator(
-    db: &reposync_core::db::Database,
-    existing: &reposync_core::models::User,
-    role: &str,
-    enabled: bool,
-    source: AuthSource,
-) -> Result<(), AppError> {
-    let database_error = |e| AppError::Internal(format!("database error: {}", e));
-    let is_local_admin = |role: &str, enabled: bool, source: AuthSource| {
-        role == "admin" && enabled && source == AuthSource::Local
-    };
-    if !is_local_admin(&existing.role, existing.enabled, existing.auth_source)
-        || is_local_admin(role, enabled, source)
-    {
-        return Ok(());
-    }
-    if !db.is_ldap_enabled().map_err(database_error)? && source != AuthSource::Ldap {
-        return Ok(());
-    }
-    if db.count_enabled_local_admins().map_err(database_error)? > 1 {
-        return Ok(());
-    }
-    Err(AppError::Conflict(format!(
-        "'{}' is the last enabled administrator who signs in with a local password. Without one, nobody can sign in while the directory is unreachable. Make another administrator with a local password first",
-        existing.username
-    )))
+/// The refusal of a change that would leave no enabled administrator with a
+/// local password. That holds whether directory sign-in is on or off: while
+/// it is on, that administrator is the way in during a directory outage;
+/// while it is off, directory accounts cannot sign in at all.
+fn last_local_administrator(username: &str) -> AppError {
+    AppError::Conflict(format!(
+        "'{username}' is the last enabled administrator who signs in with a local password. Without one, nobody can administer RepoSync while the directory is unreachable or directory sign-in is off. Make another administrator with a local password first"
+    ))
 }
 
 /// Record an administrator's change of an account's sign-in source.

@@ -1537,7 +1537,9 @@ impl Database {
         Ok(id)
     }
 
-    /// Delete audit log entries beyond the most recent `keep` rows.
+    /// Delete audit log entries beyond the most recent `keep` rows, counted
+    /// separately for sign-in entries ([`is_sign_in_audit_action`]) and all
+    /// others.
     pub fn prune_audit_log(&self, keep: u32) -> Result<u64, DatabaseError> {
         let conn = self.conn();
         let conn = super::write_transaction(&conn)?;
@@ -1552,8 +1554,19 @@ impl Database {
         };
         let values = std::iter::once(rusqlite::types::Value::Integer(i64::from(keep)))
             .chain(archived.into_iter().map(rusqlite::types::Value::Text));
+        // Sign-in entries and all others are kept `keep` each: sign-in
+        // attempts, which anyone can make without an account, never push
+        // synchronization history out, and the history other users read
+        // does not change with them.
         let deleted = conn.execute(
-            &format!("DELETE FROM audit_log WHERE id NOT IN (SELECT id FROM audit_log ORDER BY id DESC LIMIT ?1){preservation}"),
+            &format!(
+                "DELETE FROM audit_log WHERE (
+                    (NOT ({SIGN_IN_AUDIT_ACTIONS_SQL}) AND id NOT IN (
+                        SELECT id FROM audit_log WHERE NOT ({SIGN_IN_AUDIT_ACTIONS_SQL}) ORDER BY id DESC LIMIT ?1))
+                    OR (({SIGN_IN_AUDIT_ACTIONS_SQL}) AND id NOT IN (
+                        SELECT id FROM audit_log WHERE ({SIGN_IN_AUDIT_ACTIONS_SQL}) ORDER BY id DESC LIMIT ?1))
+                 ){preservation}"
+            ),
             rusqlite::params_from_iter(values),
         )?;
         if deleted > 0 {
@@ -1789,8 +1802,14 @@ impl Database {
             tx.query_row(&sql, params![scope.repo_id(), observed_at], |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })?;
+        // Sign-in entries are left out of the boundary: every signed-in user
+        // reads it, and a sign-in attempt must not move anything they see.
+        // They are never failures, so no failure is left out with them.
         let through_id: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(id), 0) FROM audit_log WHERE ?1 IS NULL OR repo_id = ?1",
+            &format!(
+                "SELECT COALESCE(MAX(id), 0) FROM audit_log
+                 WHERE (?1 IS NULL OR repo_id = ?1) AND NOT ({SIGN_IN_AUDIT_ACTIONS_SQL})"
+            ),
             params![scope.repo_id()],
             |row| row.get(0),
         )?;
@@ -1848,7 +1867,10 @@ impl Database {
         }
         let maximum: i64 = tx
             .query_row(
-                "SELECT COALESCE(MAX(id), 0) FROM audit_log WHERE ?1 IS NULL OR repo_id = ?1",
+                &format!(
+                    "SELECT COALESCE(MAX(id), 0) FROM audit_log
+                     WHERE (?1 IS NULL OR repo_id = ?1) AND NOT ({SIGN_IN_AUDIT_ACTIONS_SQL})"
+                ),
                 params![scope.repo_id()],
                 |row| row.get(0),
             )
@@ -3001,17 +3023,25 @@ impl Database {
         Ok(count)
     }
 
-    /// The directory said it has `name`: make every local account with that
-    /// name, in any letter case, a directory account, in one transaction.
+    /// The directory said it has these names (the typed one, and the names
+    /// its entry holds): make every local account with one of them, in any
+    /// letter case, a directory account, in one transaction, and end that
+    /// account's sessions.
     ///
     /// One exception keeps a way in while the directory is down: an
     /// automatic change never takes the last enabled local administrator.
-    /// That account stays local and is returned in `kept`.
-    pub fn mark_directory_name(&self, name: &str) -> Result<DirectoryNameMark, DatabaseError> {
-        let folded = name.to_lowercase();
+    /// That account stays local and is returned in `kept`. The rule is the
+    /// guarded statement every change of an account's access uses
+    /// ([`LEAVES_A_LOCAL_ADMINISTRATOR_SQL`]).
+    pub fn mark_directory_names(&self, names: &[&str]) -> Result<DirectoryNameMark, DatabaseError> {
+        let folded: Vec<String> = names
+            .iter()
+            .map(|name| name.to_lowercase())
+            .filter(|name| !name.is_empty())
+            .collect();
         let now = Utc::now().to_rfc3339();
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let candidates: Vec<models::User> = {
             let mut stmt = tx.prepare(
                 "SELECT id, username, display_name, email, password_hash, role, enabled, created_at, updated_at, auth_source
@@ -3021,36 +3051,122 @@ impl Database {
             let mut matching = Vec::new();
             for user in rows {
                 let user = user?;
-                if user.username.to_lowercase() == folded {
+                if folded.contains(&user.username.to_lowercase()) {
                     matching.push(user);
                 }
             }
             matching
         };
-        let mut local_admins: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM users
-             WHERE role = 'admin' AND enabled = 1 AND auth_source = 'local'",
-            [],
-            |row| row.get(0),
-        )?;
         let mut mark = DirectoryNameMark::default();
         for user in candidates {
-            let local_admin = user.role == "admin" && user.enabled;
-            if local_admin && local_admins <= 1 {
+            let changed = tx.execute(
+                &format!(
+                    "UPDATE users SET auth_source = 'ldap', updated_at = ?1
+                     WHERE id = ?2 AND auth_source = 'local'
+                       AND (NOT (role = 'admin' AND enabled = 1) OR {LEAVES_A_LOCAL_ADMINISTRATOR_SQL})"
+                ),
+                params![now, user.id],
+            )?;
+            if changed == 0 {
                 mark.kept.push(user);
                 continue;
             }
-            tx.execute(
-                "UPDATE users SET auth_source = 'ldap', updated_at = ?1 WHERE id = ?2",
-                params![now, user.id],
-            )?;
-            if local_admin {
-                local_admins -= 1;
-            }
+            tx.execute("DELETE FROM sessions WHERE user_id = ?1", [&user.id])?;
             mark.changed.push(user);
         }
         tx.commit()?;
         Ok(mark)
+    }
+
+    /// [`Self::mark_directory_names`] for one name.
+    pub fn mark_directory_name(&self, name: &str) -> Result<DirectoryNameMark, DatabaseError> {
+        self.mark_directory_names(&[name])
+    }
+
+    /// Change an account's role, enabled flag, sign-in source and password
+    /// hash, each only when given, in one guarded statement.
+    ///
+    /// The change is refused, and nothing is written, when the account is an
+    /// enabled local administrator now, would not be one afterwards, and no
+    /// other enabled local administrator exists: without one, nobody can
+    /// sign in while the directory is down, or at all while directory
+    /// sign-in is off. The check and the write are one statement, so two
+    /// administrators demoting each other at once cannot both succeed.
+    ///
+    /// An account that becomes a directory account loses its sessions.
+    pub fn set_user_access(
+        &self,
+        id: &str,
+        update: &AccessUpdate<'_>,
+    ) -> Result<AccessChange, DatabaseError> {
+        let now = Utc::now().to_rfc3339();
+        let source = update.source.map(models::AuthSource::as_str);
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let previous: Option<String> = tx
+            .query_row("SELECT auth_source FROM users WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        let Some(previous) = previous else {
+            return Err(DatabaseError::NotFound {
+                entity: "user".into(),
+                id: id.into(),
+            });
+        };
+        let previous = models::AuthSource::parse(&previous).unwrap_or_default();
+        let changed = tx.execute(
+            &format!(
+                "UPDATE users SET role = COALESCE(?2, role), enabled = COALESCE(?3, enabled),
+                        auth_source = COALESCE(?4, auth_source),
+                        password_hash = COALESCE(?5, password_hash), updated_at = ?6
+                 WHERE id = ?1
+                   AND ((COALESCE(?2, role) = 'admin' AND COALESCE(?3, enabled) = 1
+                         AND COALESCE(?4, auth_source) = 'local')
+                     OR NOT (role = 'admin' AND enabled = 1 AND auth_source = 'local')
+                     OR {LEAVES_A_LOCAL_ADMINISTRATOR_SQL})"
+            ),
+            params![
+                id,
+                update.role,
+                update.enabled.map(i32::from),
+                source,
+                update.password_hash,
+                now
+            ],
+        )?;
+        if changed == 0 {
+            return Ok(AccessChange::LastLocalAdministrator);
+        }
+        let current = update.source.unwrap_or(previous);
+        if previous == models::AuthSource::Local && current == models::AuthSource::Ldap {
+            tx.execute("DELETE FROM sessions WHERE user_id = ?1", [id])?;
+        }
+        tx.commit()?;
+        debug!(id, source = current.as_str(), "set user access");
+        Ok(AccessChange::Applied { previous, current })
+    }
+
+    /// Update an account's display name and email only.
+    pub fn update_user_profile(
+        &self,
+        id: &str,
+        display_name: &str,
+        email: &str,
+    ) -> Result<(), DatabaseError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE users SET display_name = ?1, email = ?2, updated_at = ?3 WHERE id = ?4",
+            params![display_name, email, now, id],
+        )?;
+        if changed == 0 {
+            return Err(DatabaseError::NotFound {
+                entity: "user".into(),
+                id: id.into(),
+            });
+        }
+        Ok(())
     }
 
     /// Update a user's password hash.
@@ -4131,6 +4247,35 @@ pub struct DirectoryNameMark {
     /// The last enabled local administrator, left local.
     pub kept: Vec<models::User>,
 }
+
+/// What [`Database::set_user_access`] changes; `None` keeps the stored value.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AccessUpdate<'a> {
+    pub role: Option<&'a str>,
+    pub enabled: Option<bool>,
+    pub source: Option<models::AuthSource>,
+    pub password_hash: Option<&'a str>,
+}
+
+/// What [`Database::set_user_access`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessChange {
+    /// Written. The sign-in source before and after the change.
+    Applied {
+        previous: models::AuthSource,
+        current: models::AuthSource,
+    },
+    /// Refused: the account is the last enabled local administrator.
+    LastLocalAdministrator,
+}
+
+/// SQL condition, inside a statement on one `users` row: another enabled
+/// administrator signs in with a local password. Every change that can take
+/// an enabled local administrator away carries it in its `WHERE`, so the
+/// check and the change are one statement.
+pub(crate) const LEAVES_A_LOCAL_ADMINISTRATOR_SQL: &str =
+    "EXISTS (SELECT 1 FROM users other WHERE other.id <> users.id AND other.role = 'admin'
+             AND other.enabled = 1 AND other.auth_source = 'local')";
 
 /// SQL predicate over `audit_log.action` matching [`is_sign_in_audit_action`].
 const SIGN_IN_AUDIT_ACTIONS_SQL: &str =
@@ -6528,6 +6673,183 @@ mod user_name_case_tests {
         db.insert_user(&second).unwrap();
         assert_eq!(db.mark_directory_name("admin").unwrap().changed.len(), 1);
         assert_eq!(source("5"), models::AuthSource::Ldap);
+    }
+
+    #[test]
+    fn sign_in_audit_entries_neither_move_the_error_boundary_nor_push_history_out() {
+        let db = Database::in_memory().unwrap();
+        db.initialize().unwrap();
+        db.insert_audit_log("sync_cycle", None, None, None, None, Some("boom"), false)
+            .unwrap();
+        let sync = db
+            .insert_audit_log("sync_cycle", None, None, None, None, Some("ok"), true)
+            .unwrap();
+        let boundary = || {
+            db.error_snapshot(&ErrorScope::All {})
+                .unwrap()
+                .observation
+                .through_id
+        };
+        assert_eq!(boundary(), sync.to_string());
+        for action in [
+            "login_refused_directory",
+            "login_source_changed",
+            "login_local_fallback",
+            "ldap_attribute_choice",
+        ] {
+            db.insert_audit_log(action, None, None, None, Some("bob"), Some("{}"), true)
+                .unwrap();
+        }
+        assert_eq!(boundary(), sync.to_string(), "sign-in entries are left out");
+        assert_eq!(db.count_errors().unwrap(), 1);
+
+        // Acknowledging through that boundary still dismisses the failure.
+        let observation = db.error_snapshot(&ErrorScope::All {}).unwrap().observation;
+        assert_eq!(
+            db.acknowledge_errors(&ErrorScope::All {}, &observation, "admin")
+                .unwrap(),
+            1
+        );
+        assert_eq!(db.count_errors().unwrap(), 0);
+
+        // Many sign-in entries push out older sign-in entries only.
+        for _ in 0..5 {
+            db.insert_audit_log(
+                "login_refused_directory",
+                None,
+                None,
+                None,
+                Some("bob"),
+                Some("{}"),
+                true,
+            )
+            .unwrap();
+        }
+        db.prune_audit_log(3).unwrap();
+        let (visible, total) = db
+            .list_audit_log_visible(None, None, None, false, 50, 0)
+            .unwrap();
+        assert_eq!(total, 3, "{visible:?}");
+        let (_, everything) = db
+            .list_audit_log_visible(None, None, None, true, 50, 0)
+            .unwrap();
+        assert_eq!(everything, 6);
+    }
+
+    fn session_count(db: &Database, user_id: &str) -> i64 {
+        db.conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE user_id = ?1",
+                [user_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn add_session(db: &Database, user_id: &str) {
+        db.insert_session(&models::Session {
+            token: format!("token-{user_id}-{}", session_count(db, user_id)),
+            user_id: user_id.into(),
+            expires_at: "2999-01-01T00:00:00+00:00".into(),
+            created_at: "2026-01-01T00:00:00+00:00".into(),
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn marking_a_directory_name_ends_the_sessions_of_the_accounts_it_changes() {
+        let db = Database::in_memory().unwrap();
+        db.initialize().unwrap();
+        let t = "2026-01-01T00:00:00+00:00";
+        db.insert_user(&user("b", "bob", t)).unwrap();
+        db.insert_user(&user("a", "alice", t)).unwrap();
+        let mut admin = user("r", "root", t);
+        admin.role = "admin".into();
+        db.insert_user(&admin).unwrap();
+        for id in ["b", "a", "r"] {
+            add_session(&db, id);
+        }
+        // The typed name and the directory's own name for the entry.
+        let mark = db.mark_directory_names(&["Robert", "BOB", "root"]).unwrap();
+        assert_eq!(mark.changed.len(), 1);
+        assert_eq!(mark.kept.len(), 1, "the last local administrator stays");
+        assert_eq!(session_count(&db, "b"), 0);
+        assert_eq!(session_count(&db, "a"), 1);
+        assert_eq!(session_count(&db, "r"), 1);
+    }
+
+    #[test]
+    fn an_access_change_never_leaves_no_enabled_local_administrator() {
+        use models::AuthSource::{Ldap, Local};
+        let db = Database::in_memory().unwrap();
+        db.initialize().unwrap();
+        let t = "2026-01-01T00:00:00+00:00";
+        let mut one = user("1", "one", t);
+        one.role = "admin".into();
+        db.insert_user(&one).unwrap();
+        // A directory administrator does not count.
+        let mut directory = user("d", "dir", t);
+        directory.role = "admin".into();
+        directory.auth_source = Ldap;
+        db.insert_user(&directory).unwrap();
+        db.insert_user(&user("u", "user", t)).unwrap();
+        let set = |id: &str, role: &str, enabled: bool, source, hash: Option<&str>| {
+            db.set_user_access(
+                id,
+                &AccessUpdate {
+                    role: Some(role),
+                    enabled: Some(enabled),
+                    source: Some(source),
+                    password_hash: hash,
+                },
+            )
+        };
+        let refused = AccessChange::LastLocalAdministrator;
+
+        for (role, enabled, source) in [
+            ("user", true, Local),
+            ("admin", false, Local),
+            ("admin", true, Ldap),
+        ] {
+            assert_eq!(set("1", role, enabled, source, None).unwrap(), refused);
+        }
+        let stored = db.get_user("1").unwrap().unwrap();
+        assert_eq!(
+            (stored.role.as_str(), stored.enabled, stored.auth_source),
+            ("admin", true, Local)
+        );
+        // Changes that keep it a local administrator, changes that leave a
+        // value alone, and changes of other accounts go through.
+        assert!(matches!(
+            set("1", "admin", true, Local, Some("h")).unwrap(),
+            AccessChange::Applied {
+                previous: Local,
+                current: Local
+            }
+        ));
+        assert_eq!(db.get_user("1").unwrap().unwrap().password_hash, "h");
+        assert!(matches!(
+            db.set_user_access("1", &AccessUpdate::default()).unwrap(),
+            AccessChange::Applied { .. }
+        ));
+        assert!(matches!(
+            set("u", "user", false, Ldap, None).unwrap(),
+            AccessChange::Applied { .. }
+        ));
+
+        // With a second local administrator, either may go, but not both.
+        set("u", "admin", true, Local, Some("h2")).unwrap();
+        add_session(&db, "u");
+        assert!(matches!(
+            set("u", "admin", true, Ldap, None).unwrap(),
+            AccessChange::Applied {
+                previous: Local,
+                current: Ldap
+            }
+        ));
+        assert_eq!(session_count(&db, "u"), 0, "a new directory account");
+        assert_eq!(set("1", "user", true, Local, None).unwrap(), refused);
+        assert!(set("missing", "user", true, Local, None).is_err());
     }
 
     #[test]

@@ -130,7 +130,11 @@ async fn login(
 
     if has_users {
         // Multi-user mode: require username
-        let username = body.username.as_deref().unwrap_or("");
+        // Spaces around the name are dropped: the directory ignores them
+        // when it compares names, so " alice" would otherwise be the
+        // directory's alice and a new local row at once. Stored names never
+        // have any (the users API refuses them).
+        let username = body.username.as_deref().unwrap_or("").trim();
         if username.is_empty() {
             return Err(AppError::BadRequest("username is required".into()));
         }
@@ -139,7 +143,7 @@ async fn login(
         // directory: a simple bind with an empty password is an
         // unauthenticated bind, which many servers answer with success.
         if body.password.is_empty() {
-            return Err(bad_credentials());
+            return Err(refused(&body.password).await);
         }
 
         let database_error = |e| AppError::Internal(format!("database error: {}", e));
@@ -166,10 +170,13 @@ async fn login(
         // -------------------------------------------------------------------
         // Ask the directory first (if enabled)
         // -------------------------------------------------------------------
-        let (ldap_outcome, ldap_user) = match (ldap_enabled, ldap_config.as_ref()) {
-            (false, _) => (LdapOutcome::NotAttempted, None),
+        // `directory_names`: the entry's own names, when the directory found
+        // the entry and refused the password.
+        let (ldap_outcome, ldap_user, directory_names) = match (ldap_enabled, ldap_config.as_ref())
+        {
+            (false, _) => (LdapOutcome::NotAttempted, None, Vec::new()),
             // Switched on without a server to ask.
-            (true, None) => (LdapOutcome::Unavailable, None),
+            (true, None) => (LdapOutcome::Unavailable, None, Vec::new()),
             (true, Some(ldap_config)) => {
                 tracing::info!(
                     "Attempting LDAP auth for '{}' against {}",
@@ -191,10 +198,16 @@ async fn login(
                 };
                 let outcome = LdapOutcome::from_result(&result);
                 match result {
-                    Ok(ldap_user) => (outcome, Some(ldap_user)),
+                    Ok(ldap_user) => (outcome, Some(ldap_user), Vec::new()),
                     Err(e) => {
                         tracing::warn!("LDAP auth failed for '{}': {}", username, e);
-                        (outcome, None)
+                        let names = match e {
+                            reposync_core::ldap_auth::LdapAuthError::InvalidCredentials {
+                                directory_names,
+                            } => directory_names,
+                            _ => Vec::new(),
+                        };
+                        (outcome, None, names)
                     }
                 }
             }
@@ -210,6 +223,8 @@ async fn login(
                 // The directory signed the user in: create or update the
                 // one local account, which is a directory account from now.
                 let user = provision_ldap_user(&state.db, local_user, &ldap_user)?;
+                // The directory accepted the password, so saying why is
+                // safe here.
                 if !user.enabled {
                     return Err(AppError::Unauthorized("account is disabled".into()));
                 }
@@ -233,8 +248,12 @@ async fn login(
                 // The directory has this name: from now on no local account
                 // of that name, in any case, signs in with a stored
                 // password, also while the directory is down.
+                // That holds for the typed name and for the entry's own
+                // names, which differ when the filter matched an alias.
                 if reason == RefusalReason::DirectoryRejected {
-                    close_local_passwords(&state.db, username, "directory_rejected")?;
+                    let mut names = vec![username];
+                    names.extend(directory_names.iter().map(String::as_str));
+                    close_local_passwords(&state.db, &names, "directory_rejected")?;
                 }
                 // Only a stored account's name is written. A typed name
                 // that matches no account is not recorded, even when the
@@ -259,27 +278,36 @@ async fn login(
                 // Local bcrypt authentication
                 // ---------------------------------------------------------------
                 // The local password belongs to the account spelled exactly
-                // as typed, as it always has.
-                let user = local_user
-                    .filter(|user| user.username == username)
-                    .ok_or_else(bad_credentials)?;
-
+                // as typed, as it always has. The row is read again: the
+                // directory round trip took time, and a concurrent sign-in
+                // may have made the account a directory one meanwhile.
+                let candidate = match local_user.filter(|user| user.username == username) {
+                    Some(user) => {
+                        state
+                            .db
+                            .get_user(&user.id)
+                            .map_err(database_error)?
+                            .filter(|user| {
+                                user.username == username && user.auth_source == AuthSource::Local
+                            })
+                    }
+                    None => None,
+                };
+                // One comparison whether or not there is an account, so
+                // every refusal costs the same and answers the same.
+                let password_valid = check_password(
+                    &body.password,
+                    candidate.as_ref().map(|user| user.password_hash.clone()),
+                )
+                .await?;
+                let user = match candidate {
+                    Some(user) if password_valid => user,
+                    _ => return Err(bad_credentials()),
+                };
+                // Only after a correct password: a disabled account is not
+                // told apart from a wrong password otherwise.
                 if !user.enabled {
                     return Err(AppError::Unauthorized("account is disabled".into()));
-                }
-
-                // bcrypt is intentionally CPU-heavy — run on blocking thread
-                let pw = body.password.clone();
-                let hash = user.password_hash.clone();
-                let password_valid = tokio::task::spawn_blocking(move || {
-                    reposync_core::crypto::verify_password(&pw, &hash)
-                })
-                .await
-                .map_err(|e| AppError::Internal(format!("spawn_blocking: {}", e)))?
-                .map_err(|e| AppError::Internal(format!("password verification error: {}", e)))?;
-
-                if !password_valid {
-                    return Err(bad_credentials());
                 }
                 if fallback {
                     record_login_audit(
@@ -316,10 +344,10 @@ async fn login(
             auth_source: user.auth_source,
         };
 
-        {
-            let mut sessions = state.sessions.write().await;
-            sessions.insert(token.clone(), expires_at);
-        }
+        // The session lives in the database only. The in-memory list is for
+        // the single-password mode: a copy there would outlive the database
+        // row, which ends when the account becomes a directory account or
+        // signs out.
 
         Ok(Json(LoginResponse {
             token,
@@ -390,20 +418,60 @@ fn bad_credentials() -> AppError {
     AppError::Unauthorized("invalid username or password".into())
 }
 
-/// Do the work of one password comparison and discard the result, so a
-/// sign-in refused without comparing the local password takes about as long
-/// as one refused after comparing it.
-async fn spend_password_check_time(password: String) -> Result<(), AppError> {
+thread_local! {
+    static PASSWORD_CHECKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many password comparisons sign-in attempts handled on this thread
+/// have made. A test seam: in a current-thread runtime every request runs on
+/// the test's thread, so a test can check that each refusal made exactly one.
+#[doc(hidden)]
+pub fn password_checks_on_this_thread() -> u64 {
+    PASSWORD_CHECKS.with(std::cell::Cell::get)
+}
+
+/// Compare `password` with a stored bcrypt `hash`. Without one, compare it
+/// with a reference hash of a random value and answer `false`. Either way
+/// one comparison of the same cost is made, so a sign-in refused without an
+/// account to compare with takes as long as one refused after comparing.
+/// A stored hash that cannot be read is a failed comparison.
+async fn check_password(password: &str, hash: Option<String>) -> Result<bool, AppError> {
     static REFERENCE_HASH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    tokio::task::spawn_blocking(move || {
-        let reference = REFERENCE_HASH
-            .get_or_init(|| reposync_core::crypto::hash_password(&Uuid::new_v4().to_string()).ok());
-        if let Some(hash) = reference {
-            let _ = reposync_core::crypto::verify_password(&password, hash);
+    PASSWORD_CHECKS.with(|checks| checks.set(checks.get() + 1));
+    let password = password.to_string();
+    // bcrypt is intentionally CPU-heavy: run it on a blocking thread.
+    tokio::task::spawn_blocking(move || match hash {
+        Some(hash) => {
+            reposync_core::crypto::verify_password(&password, &hash).unwrap_or_else(|e| {
+                tracing::warn!("password verification error: {}", e);
+                false
+            })
+        }
+        None => {
+            let reference = REFERENCE_HASH.get_or_init(|| {
+                reposync_core::crypto::hash_password(&Uuid::new_v4().to_string()).ok()
+            });
+            if let Some(hash) = reference {
+                let _ = reposync_core::crypto::verify_password(&password, hash);
+            }
+            false
         }
     })
     .await
     .map_err(|e| AppError::Internal(format!("spawn_blocking: {}", e)))
+}
+
+/// Do the work of one password comparison and discard the result.
+async fn spend_password_check_time(password: String) -> Result<(), AppError> {
+    check_password(&password, None).await.map(|_| ())
+}
+
+/// The ordinary refusal, after the time of one password comparison.
+async fn refused(password: &str) -> AppError {
+    match spend_password_check_time(password.to_string()).await {
+        Ok(()) => bad_credentials(),
+        Err(e) => e,
+    }
 }
 
 /// Record a sign-in decision in the audit log. `details` never holds a
@@ -428,10 +496,11 @@ fn record_login_audit(
     }
 }
 
-/// The directory said it has `name` (it accepted the sign-in, or found the
-/// entry and refused the password): every local account of that name, in
-/// any letter case, becomes a directory account, so its stored password no
-/// longer signs it in, also while the directory is down. Each change is
+/// The directory said it has these names (it accepted the sign-in, or found
+/// the entry and refused the password; the typed name and the entry's own
+/// names): every local account of one of them, in any letter case, becomes a
+/// directory account, so its stored password no longer signs it in, also
+/// while the directory is down, and its sessions end. Each change is
 /// recorded as `login_source_changed`.
 ///
 /// The last enabled local administrator is the exception: it stays local, so
@@ -442,11 +511,11 @@ fn record_login_audit(
 /// `directory_rejected`.
 pub fn close_local_passwords(
     db: &reposync_core::db::Database,
-    name: &str,
+    names: &[&str],
     cause: &str,
 ) -> Result<(), AppError> {
     let mark = db
-        .mark_directory_name(name)
+        .mark_directory_names(names)
         .map_err(|e| AppError::Internal(format!("database error: {}", e)))?;
     for user in &mark.changed {
         record_login_audit(
@@ -529,16 +598,13 @@ pub fn provision_ldap_user(
     let database_error = |e| AppError::Internal(format!("database error: {}", e));
     // Not best effort: a sign-in that could not be recorded as a directory
     // one would leave the local password usable.
-    close_local_passwords(db, &ldap_user.username, "directory_sign_in")?;
+    let mut names = vec![ldap_user.username.as_str()];
+    names.extend(ldap_user.directory_names.iter().map(String::as_str));
+    close_local_passwords(db, &names, "directory_sign_in")?;
     let update = |existing: reposync_core::models::User| {
-        // Update display_name and email from LDAP
-        let _ = db.update_user(
-            &existing.id,
-            &ldap_user.display_name,
-            &ldap_user.email,
-            &existing.role,
-            existing.enabled,
-        );
+        // Update display_name and email from LDAP; role and enabled flag
+        // are an administrator's, and are not written back.
+        let _ = db.update_user_profile(&existing.id, &ldap_user.display_name, &ldap_user.email);
         db.get_user(&existing.id)
             .map(|found| found.unwrap_or(existing))
     };

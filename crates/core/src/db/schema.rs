@@ -5,7 +5,7 @@
 
 pub(crate) mod installed_team;
 
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 use tracing::{debug, info};
 
 use crate::errors::DatabaseError;
@@ -648,27 +648,21 @@ fn add_users_auth_source(conn: &Connection) -> Result<(), rusqlite::Error> {
 }
 
 /// Mark as `'ldap'` the accounts an earlier version is known to have created
-/// or signed in through the directory. Earlier versions kept no mark, so two
-/// traces are used:
+/// or signed in through the directory. Earlier versions kept no mark; the
+/// one trace used is a successful `ldap_attribute_choice` audit entry under
+/// the account's exact name, written by the version just before v15 when a
+/// directory attribute had several values or none.
 ///
-/// 1. A successful `ldap_attribute_choice` audit entry under the account's
-///    name: written by the version just before v15 when a directory
-///    attribute had several values or none.
-/// 2. The made-up address of the versions before that: when the directory
-///    entry had no mail attribute (or was not found after a bind without a
-///    service account), the account got `<typed name>@<domain of the
-///    configured base DN>`, for example `bob@corp.example.com` for
-///    `dc=corp,dc=example,dc=com`. An account whose address is exactly that
-///    (letter case aside) is taken as a directory account. Only used while
-///    a base DN is configured.
-///
-/// No other trace exists: earlier versions wrote no audit entry for a
-/// directory sign-in or a provisioned account, and the random password of a
-/// provisioned account looks like any other hash. Every other account stays
-/// `'local'` until the directory first says it has the name.
+/// The address earlier versions made up for an entry without mail
+/// (`<name>@<domain of the base DN>`) is not used: a genuine local account
+/// often has exactly that address. Nothing else tells a provisioned account
+/// apart: earlier versions wrote no audit entry for a directory sign-in, and
+/// its random password looks like any other hash. Every other account stays
+/// `'local'` until the directory first says it has the name, or an
+/// administrator changes it.
 ///
 /// Like the automatic change at sign-in, this never takes the last enabled
-/// local administrator.
+/// local administrator, and it ends the sessions of the accounts it changes.
 fn backfill_users_auth_source(conn: &Connection) -> Result<(), rusqlite::Error> {
     let has_table = |name: &str| -> Result<bool, rusqlite::Error> {
         conn.query_row(
@@ -677,8 +671,10 @@ fn backfill_users_auth_source(conn: &Connection) -> Result<(), rusqlite::Error> 
             |row| row.get(0),
         )
     };
-    let mut evidence: Vec<String> = Vec::new();
-    if has_table("audit_log")? {
+    if !has_table("audit_log")? {
+        return Ok(());
+    }
+    let evidence: Vec<String> = {
         let mut stmt = conn.prepare(
             "SELECT u.id FROM users u
               WHERE EXISTS (
@@ -689,74 +685,24 @@ fn backfill_users_auth_source(conn: &Connection) -> Result<(), rusqlite::Error> 
               ORDER BY u.created_at, u.id",
         )?;
         let ids = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        for id in ids {
-            evidence.push(id?);
-        }
-    }
-    let base_dn: Option<String> = if has_table("kv_state")? {
-        conn.query_row(
-            "SELECT value FROM kv_state WHERE key = 'ldap_base_dn'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?
-    } else {
-        None
+        ids.collect::<Result<_, _>>()?
     };
-    let domain = base_dn.as_deref().map(base_dn_domain).unwrap_or_default();
-    if !domain.is_empty() {
-        let mut stmt =
-            conn.prepare("SELECT id, username, email FROM users ORDER BY created_at, id")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (id, username, email) = row?;
-            let made_up = format!("{username}@{domain}");
-            if email.to_lowercase() == made_up.to_lowercase() && !evidence.contains(&id) {
-                evidence.push(id);
-            }
-        }
-    }
+    let has_sessions = has_table("sessions")?;
     for id in evidence {
-        let (role, enabled): (String, bool) = conn.query_row(
-            "SELECT role, enabled != 0 FROM users WHERE id = ?1",
+        let changed = conn.execute(
+            &format!(
+                "UPDATE users SET auth_source = 'ldap' WHERE id = ?1
+                   AND (NOT (role = 'admin' AND enabled = 1)
+                        OR {})",
+                super::queries::LEAVES_A_LOCAL_ADMINISTRATOR_SQL
+            ),
             [&id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        if role == "admin" && enabled {
-            let local_admins: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM users
-                  WHERE role = 'admin' AND enabled = 1 AND auth_source = 'local'",
-                [],
-                |row| row.get(0),
-            )?;
-            if local_admins <= 1 {
-                continue;
-            }
+        if changed > 0 && has_sessions {
+            conn.execute("DELETE FROM sessions WHERE user_id = ?1", [&id])?;
         }
-        conn.execute("UPDATE users SET auth_source = 'ldap' WHERE id = ?1", [&id])?;
     }
     Ok(())
-}
-
-/// The DNS domain earlier versions derived from a base DN:
-/// `dc=corp,dc=example,dc=com` gives `corp.example.com`.
-fn base_dn_domain(base_dn: &str) -> String {
-    base_dn
-        .split(',')
-        .filter_map(|part| {
-            let part = part.trim();
-            part.get(..3)
-                .filter(|prefix| prefix.eq_ignore_ascii_case("dc="))
-                .map(|_| &part[3..])
-        })
-        .collect::<Vec<_>>()
-        .join(".")
 }
 
 /// Read the current schema version from the SQLite `user_version` pragma.
@@ -949,7 +895,7 @@ mod tests {
     }
 
     #[test]
-    fn v15_backfill_takes_the_made_up_address_of_earlier_directory_sign_ins_as_evidence() {
+    fn v15_backfill_does_not_take_a_made_up_looking_address_as_evidence() {
         let conn = Connection::open_in_memory().unwrap();
         run_migrations_up_to(&conn, 14).unwrap();
         conn.execute_batch(
@@ -957,41 +903,35 @@ mod tests {
              VALUES ('ldap_base_dn', 'DC=corp, dc=Example,dc=com', 't');",
         )
         .unwrap();
-        // The address an earlier version made up for a directory entry
-        // without mail: typed name @ the base DN's domain, in any case.
+        // `<name>@<base DN domain>` is what earlier versions made up for a
+        // directory entry without mail, and also what many genuine local
+        // accounts have. It is not evidence.
         insert_v14_account(&conn, "Dora", "dora@corp.example.com", "user");
-        insert_v14_account(&conn, "erin", "ERIN@CORP.EXAMPLE.COM", "user");
-        // Real addresses, another domain, another name: no evidence.
-        insert_v14_account(&conn, "frank", "frank.miller@corp.example.com", "user");
-        insert_v14_account(&conn, "gina", "gina@example.com", "user");
-        insert_v14_account(&conn, "hank", "gina@corp.example.com", "user");
-        // Administrators with the pattern: one is taken, the last enabled
-        // local one is kept.
         insert_v14_account(&conn, "root", "root@corp.example.com", "admin");
         insert_v14_account(&conn, "boss", "boss@corp.example.com", "admin");
-
-        run_migrations(&conn).unwrap();
-        assert_eq!(auth_source(&conn, "Dora"), "ldap");
-        assert_eq!(auth_source(&conn, "erin"), "ldap");
-        for name in ["frank", "gina", "hank"] {
-            assert_eq!(auth_source(&conn, name), "local", "{name}");
-        }
-        let admins: Vec<String> = ["boss", "root"]
-            .iter()
-            .map(|name| auth_source(&conn, name))
-            .collect();
-        assert_eq!(admins, vec!["ldap".to_string(), "local".to_string()]);
-
-        // Applying v15 again leaves alone what an administrator chose since.
-        conn.execute(
-            "UPDATE users SET auth_source = 'local' WHERE username = 'Dora'",
-            [],
+        // An attribute-choice entry is, and that account loses its sessions.
+        insert_v14_account(&conn, "erin", "erin@corp.example.com", "user");
+        conn.execute_batch(
+            "INSERT INTO audit_log (action, author, details, created_at, success)
+               VALUES ('ldap_attribute_choice', 'erin', '{}', 't', 1);
+             INSERT INTO sessions (token, user_id, expires_at, created_at)
+               VALUES ('erin-token', 'erin', '9999', 't'), ('dora-token', 'Dora', '9999', 't');",
         )
         .unwrap();
-        conn.pragma_update(None, "user_version", 14).unwrap();
+
         run_migrations(&conn).unwrap();
-        assert_eq!(auth_source(&conn, "Dora"), "local");
+        for name in ["Dora", "root", "boss"] {
+            assert_eq!(auth_source(&conn, name), "local", "{name}");
+        }
         assert_eq!(auth_source(&conn, "erin"), "ldap");
+        let sessions: Vec<String> = conn
+            .prepare("SELECT token FROM sessions ORDER BY token")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(sessions, vec!["dora-token".to_string()]);
     }
 
     #[test]
@@ -1013,20 +953,6 @@ mod tests {
             "local",
             "the last enabled local administrator is kept"
         );
-    }
-
-    #[test]
-    fn base_dn_domain_is_the_domain_earlier_versions_used() {
-        assert_eq!(
-            base_dn_domain("dc=corp,dc=example,dc=com"),
-            "corp.example.com"
-        );
-        assert_eq!(
-            base_dn_domain("ou=People, DC=lab,DC=invalid"),
-            "lab.invalid"
-        );
-        assert_eq!(base_dn_domain("o=company"), "");
-        assert_eq!(base_dn_domain(""), "");
     }
 
     #[test]
