@@ -396,12 +396,35 @@ static MIGRATIONS: &[(u32, &str, &str)] = &[
             ON canonical_mapping_outcomes (scope_uuid, generation, direction);
         "#,
     ),
+    (
+        15,
+        "users.auth_source: the directory or the local password signs an account in",
+        // The column itself is added by [`add_users_auth_source`], which
+        // looks first: SQLite has no ADD COLUMN IF NOT EXISTS, and this
+        // migration is applied again when a database that already has the
+        // column is taken through the v13 upgrade path once more.
+        //
+        // Earlier versions kept no mark on an account the directory had
+        // signed in. The only trace is the audit entry written when an
+        // attribute had to be chosen, so only those accounts start as 'ldap'.
+        // Every other account starts as 'local' and becomes 'ldap' at its
+        // next successful directory sign-in.
+        r#"
+        UPDATE users SET auth_source = 'ldap'
+         WHERE EXISTS (
+            SELECT 1 FROM audit_log a
+             WHERE a.action = 'ldap_attribute_choice'
+               AND a.success = 1
+               AND a.author = users.username
+         );
+        "#,
+    ),
 ];
 
 /// Operational schema version for ordinary startup. Candidate CopySession
 /// `pair_lineages` / `pair_frontiers` / `pair_outcomes` SQL is not registered
 /// here and must not be applied by [`run_migrations`].
-pub const CURRENT_SCHEMA_VERSION: u32 = 14;
+pub const CURRENT_SCHEMA_VERSION: u32 = 15;
 
 /// Bootstrap verified empty storage inside the startup owner's transaction.
 pub(crate) fn initialize_empty_startup_in_transaction(
@@ -526,7 +549,7 @@ fn repositories_table_has_scope_uuid_column(conn: &Connection) -> Result<bool, D
 }
 
 /// Apply deferred v13 scope identity and any later operational migrations
-/// (currently v14 canonical lineage) when startup deferred them for a legacy install.
+/// (v14 canonical lineage, v15 account sign-in source) when startup deferred them for a legacy install.
 pub fn ensure_v13_migration(conn: &Connection) -> Result<(), DatabaseError> {
     if get_schema_version(conn)? >= CURRENT_SCHEMA_VERSION {
         return Ok(());
@@ -590,6 +613,12 @@ fn apply_migration_body(conn: &Connection, version: u32, sql: &str) -> Result<()
     if version >= 13 {
         super::pair_refresh_operations::require_no_pair_refresh_hold(conn, None)?;
     }
+    if version == 15 {
+        add_users_auth_source(conn).map_err(|e| DatabaseError::MigrationFailed {
+            version,
+            detail: e.to_string(),
+        })?;
+    }
     conn.execute_batch(sql)
         .map_err(|e| DatabaseError::MigrationFailed {
             version,
@@ -607,6 +636,22 @@ fn apply_migration_body(conn: &Connection, version: u32, sql: &str) -> Result<()
         version,
         detail: e.to_string(),
     })?;
+    Ok(())
+}
+
+/// v15: `users.auth_source`, unless the column is already there.
+fn add_users_auth_source(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('users') WHERE name = 'auth_source')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        conn.execute_batch(
+            "ALTER TABLE users ADD COLUMN auth_source TEXT NOT NULL DEFAULT 'local'
+                CHECK (auth_source IN ('local','ldap'));",
+        )?;
+    }
     Ok(())
 }
 
@@ -673,6 +718,142 @@ mod tests {
             )
             .unwrap();
         assert_eq!(leftover, 0, "partial SQL must roll back with user_version");
+    }
+
+    fn insert_v14_user(conn: &Connection, name: &str) {
+        conn.execute(
+            "INSERT INTO users (id, username, display_name, email, password_hash, created_at, updated_at)
+             VALUES (?1, ?1, ?1, '', 'hash', 't', 't')",
+            [name],
+        )
+        .unwrap();
+    }
+
+    fn auth_source(conn: &Connection, name: &str) -> String {
+        conn.query_row(
+            "SELECT auth_source FROM users WHERE username = ?1",
+            [name],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn v14_database_upgrades_to_v15_and_classifies_existing_accounts() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations_up_to(&conn, 14).unwrap();
+        assert_eq!(get_schema_version(&conn).unwrap(), 14);
+        let has_column = |conn: &Connection| -> bool {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('users') WHERE name='auth_source')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert!(!has_column(&conn));
+
+        for name in ["admin", "carol", "twomail", "nomail", "refused", "Eve"] {
+            insert_v14_user(&conn, name);
+        }
+        // The only trace an earlier version left of a directory sign-in.
+        conn.execute_batch(
+            "INSERT INTO audit_log (action, author, details, created_at, success) VALUES
+               ('ldap_attribute_choice', 'twomail', '{}', 't', 1),
+               ('ldap_attribute_choice', 'twomail', '{}', 't', 1),
+               ('ldap_attribute_choice', 'nomail', '{}', 't', 1),
+               ('ldap_attribute_choice', 'refused', '{}', 't', 0),
+               ('ldap_attribute_choice', 'eve', '{}', 't', 1),
+               ('ldap_attribute_choice', NULL, '{}', 't', 1),
+               ('login', 'carol', '{}', 't', 1);",
+        )
+        .unwrap();
+
+        run_migrations(&conn).unwrap();
+        assert_eq!(get_schema_version(&conn).unwrap(), 15);
+        assert!(has_column(&conn));
+
+        assert_eq!(auth_source(&conn, "twomail"), "ldap");
+        assert_eq!(auth_source(&conn, "nomail"), "ldap");
+        // No evidence of a directory sign-in: local until the next one.
+        assert_eq!(auth_source(&conn, "admin"), "local");
+        assert_eq!(auth_source(&conn, "carol"), "local");
+        // A failed entry and another account's name are not evidence.
+        assert_eq!(auth_source(&conn, "refused"), "local");
+        assert_eq!(auth_source(&conn, "Eve"), "local");
+
+        // Nothing else of the rows changed.
+        let kept: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM users WHERE password_hash = 'hash' AND role = 'user' AND enabled = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 6);
+
+        // A row written without the column is a local account, and only the
+        // two known values are stored.
+        insert_v14_user(&conn, "later");
+        assert_eq!(auth_source(&conn, "later"), "local");
+        assert!(conn
+            .execute(
+                "UPDATE users SET auth_source = 'kerberos' WHERE username = 'later'",
+                [],
+            )
+            .is_err());
+        assert_eq!(auth_source(&conn, "later"), "local");
+
+        // Running again changes nothing.
+        run_migrations(&conn).unwrap();
+        assert_eq!(get_schema_version(&conn).unwrap(), 15);
+        assert_eq!(auth_source(&conn, "twomail"), "ldap");
+
+        // Nor does applying v15 again to a database that already has the
+        // column: an account that became a directory account since stays one.
+        conn.execute(
+            "UPDATE users SET auth_source = 'ldap' WHERE username = 'carol'",
+            [],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 14).unwrap();
+        run_migrations(&conn).unwrap();
+        assert_eq!(get_schema_version(&conn).unwrap(), 15);
+        assert_eq!(auth_source(&conn, "carol"), "ldap");
+        assert_eq!(auth_source(&conn, "twomail"), "ldap");
+        assert_eq!(auth_source(&conn, "admin"), "local");
+    }
+
+    #[test]
+    fn v15_database_is_refused_by_an_executable_that_stops_at_v14() {
+        // What a v14 executable does with this database: the same check,
+        // with 14 as the newest version it supports.
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations(&conn).unwrap();
+        let found = get_schema_version(&conn).unwrap();
+        assert_eq!(found, 15);
+        assert!(
+            found > 14,
+            "a v14 executable refuses any user_version above 14"
+        );
+        // And this executable refuses the version after its own.
+        conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION + 1)
+            .unwrap();
+        assert!(matches!(
+            run_migrations(&conn),
+            Err(DatabaseError::UnsupportedSchema { found, supported })
+                if found == CURRENT_SCHEMA_VERSION + 1 && supported == CURRENT_SCHEMA_VERSION
+        ));
+        assert_eq!(auth_source_default(&conn), "'local'");
+    }
+
+    fn auth_source_default(conn: &Connection) -> String {
+        conn.query_row(
+            "SELECT dflt_value FROM pragma_table_info('users') WHERE name='auth_source'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
     }
 
     #[test]

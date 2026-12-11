@@ -199,6 +199,7 @@ fn an_existing_row_keeps_its_name_role_and_state() {
         display_name: "Alice".into(),
         email: "alice@lab.invalid".into(),
         password_hash: "x".into(),
+        auth_source: Default::default(),
         role: "admin".into(),
         enabled: true,
         created_at: now.clone(),

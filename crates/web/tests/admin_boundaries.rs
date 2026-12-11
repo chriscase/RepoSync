@@ -149,6 +149,7 @@ fn add_user(state: &AppState, id: &str, role: &str, enabled: bool, expired: bool
             display_name: id.into(),
             email: format!("{id}@example.invalid"),
             password_hash: "fixture".into(),
+            auth_source: Default::default(),
             role: role.into(),
             enabled,
             created_at: now.to_rfc3339(),

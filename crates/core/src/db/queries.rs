@@ -2803,8 +2803,8 @@ impl Database {
     pub fn insert_user(&self, user: &models::User) -> Result<(), DatabaseError> {
         let conn = self.conn();
         conn.execute(
-            "INSERT INTO users (id, username, display_name, email, password_hash, role, enabled, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO users (id, username, display_name, email, password_hash, role, enabled, created_at, updated_at, auth_source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 user.id,
                 user.username,
@@ -2815,6 +2815,7 @@ impl Database {
                 user.enabled as i32,
                 user.created_at,
                 user.updated_at,
+                user.auth_source.as_str(),
             ],
         )?;
         debug!(id = %user.id, username = %user.username, "inserted user");
@@ -2825,22 +2826,10 @@ impl Database {
     pub fn get_user(&self, id: &str) -> Result<Option<models::User>, DatabaseError> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id, username, display_name, email, password_hash, role, enabled, created_at, updated_at
+            "SELECT id, username, display_name, email, password_hash, role, enabled, created_at, updated_at, auth_source
              FROM users WHERE id = ?1",
         )?;
-        let mut rows = stmt.query_map(params![id], |row| {
-            Ok(models::User {
-                id: row.get(0)?,
-                username: row.get(1)?,
-                display_name: row.get(2)?,
-                email: row.get(3)?,
-                password_hash: row.get(4)?,
-                role: row.get(5)?,
-                enabled: row.get::<_, i32>(6)? != 0,
-                created_at: row.get(7)?,
-                updated_at: row.get(8)?,
-            })
-        })?;
+        let mut rows = stmt.query_map(params![id], user_from_row)?;
         match rows.next() {
             Some(Ok(user)) => Ok(Some(user)),
             Some(Err(e)) => Err(e.into()),
@@ -2855,22 +2844,10 @@ impl Database {
     ) -> Result<Option<models::User>, DatabaseError> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id, username, display_name, email, password_hash, role, enabled, created_at, updated_at
+            "SELECT id, username, display_name, email, password_hash, role, enabled, created_at, updated_at, auth_source
              FROM users WHERE username = ?1",
         )?;
-        let mut rows = stmt.query_map(params![username], |row| {
-            Ok(models::User {
-                id: row.get(0)?,
-                username: row.get(1)?,
-                display_name: row.get(2)?,
-                email: row.get(3)?,
-                password_hash: row.get(4)?,
-                role: row.get(5)?,
-                enabled: row.get::<_, i32>(6)? != 0,
-                created_at: row.get(7)?,
-                updated_at: row.get(8)?,
-            })
-        })?;
+        let mut rows = stmt.query_map(params![username], user_from_row)?;
         match rows.next() {
             Some(Ok(user)) => Ok(Some(user)),
             Some(Err(e)) => Err(e.into()),
@@ -2892,25 +2869,13 @@ impl Database {
         // SQLite's lower() folds ASCII only. New LDAP rows store the fully
         // lower-cased name, so that spelling is matched as well.
         let mut stmt = conn.prepare(
-            "SELECT id, username, display_name, email, password_hash, role, enabled, created_at, updated_at
+            "SELECT id, username, display_name, email, password_hash, role, enabled, created_at, updated_at, auth_source
              FROM users
              WHERE lower(username) = lower(?1) OR username = ?2
              ORDER BY (username = ?1) DESC, created_at ASC, id ASC
              LIMIT 1",
         )?;
-        let mut rows = stmt.query_map(params![username, username.to_lowercase()], |row| {
-            Ok(models::User {
-                id: row.get(0)?,
-                username: row.get(1)?,
-                display_name: row.get(2)?,
-                email: row.get(3)?,
-                password_hash: row.get(4)?,
-                role: row.get(5)?,
-                enabled: row.get::<_, i32>(6)? != 0,
-                created_at: row.get(7)?,
-                updated_at: row.get(8)?,
-            })
-        })?;
+        let mut rows = stmt.query_map(params![username, username.to_lowercase()], user_from_row)?;
         match rows.next() {
             Some(Ok(user)) => Ok(Some(user)),
             Some(Err(e)) => Err(e.into()),
@@ -2922,23 +2887,11 @@ impl Database {
     pub fn list_users(&self) -> Result<Vec<models::User>, DatabaseError> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id, username, display_name, email, password_hash, role, enabled, created_at, updated_at
+            "SELECT id, username, display_name, email, password_hash, role, enabled, created_at, updated_at, auth_source
              FROM users ORDER BY username",
         )?;
         let entries = stmt
-            .query_map([], |row| {
-                Ok(models::User {
-                    id: row.get(0)?,
-                    username: row.get(1)?,
-                    display_name: row.get(2)?,
-                    email: row.get(3)?,
-                    password_hash: row.get(4)?,
-                    role: row.get(5)?,
-                    enabled: row.get::<_, i32>(6)? != 0,
-                    created_at: row.get(7)?,
-                    updated_at: row.get(8)?,
-                })
-            })?
+            .query_map([], user_from_row)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(entries)
     }
@@ -2967,6 +2920,63 @@ impl Database {
         }
         debug!(id, "updated user");
         Ok(())
+    }
+
+    /// Record which password signs an account in. Does not touch the hash.
+    pub fn set_user_auth_source(
+        &self,
+        id: &str,
+        source: models::AuthSource,
+    ) -> Result<(), DatabaseError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE users SET auth_source = ?1, updated_at = ?2 WHERE id = ?3",
+            params![source.as_str(), now, id],
+        )?;
+        if changed == 0 {
+            return Err(DatabaseError::NotFound {
+                entity: "user".into(),
+                id: id.into(),
+            });
+        }
+        debug!(id, source = source.as_str(), "set user sign-in source");
+        Ok(())
+    }
+
+    /// Make an account a local one with a new password hash, in one write.
+    pub fn make_user_local_with_password(
+        &self,
+        id: &str,
+        password_hash: &str,
+    ) -> Result<(), DatabaseError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE users SET auth_source = 'local', password_hash = ?1, updated_at = ?2
+             WHERE id = ?3",
+            params![password_hash, now, id],
+        )?;
+        if changed == 0 {
+            return Err(DatabaseError::NotFound {
+                entity: "user".into(),
+                id: id.into(),
+            });
+        }
+        debug!(id, "made user a local account with a new password");
+        Ok(())
+    }
+
+    /// How many enabled administrators sign in with a local password.
+    pub fn count_enabled_local_admins(&self) -> Result<i64, DatabaseError> {
+        let conn = self.conn();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM users
+             WHERE role = 'admin' AND enabled = 1 AND auth_source = 'local'",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count)
     }
 
     /// Update a user's password hash.
@@ -4039,6 +4049,29 @@ pub struct StatusSummary {
 }
 
 /// Parse a datetime string, returning Utc::now() as a fallback if parsing fails.
+/// One `users` row, in the column order every user query selects.
+fn user_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<models::User> {
+    let source: String = row.get(9)?;
+    Ok(models::User {
+        id: row.get(0)?,
+        username: row.get(1)?,
+        display_name: row.get(2)?,
+        email: row.get(3)?,
+        password_hash: row.get(4)?,
+        role: row.get(5)?,
+        enabled: row.get::<_, i32>(6)? != 0,
+        created_at: row.get(7)?,
+        updated_at: row.get(8)?,
+        auth_source: models::AuthSource::parse(&source).ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(
+                9,
+                rusqlite::types::Type::Text,
+                format!("unknown users.auth_source '{source}'").into(),
+            )
+        })?,
+    })
+}
+
 fn parse_datetime(s: &str) -> DateTime<Utc> {
     chrono::DateTime::parse_from_rfc3339(s)
         .map(|dt| dt.with_timezone(&Utc))
@@ -6354,11 +6387,77 @@ mod user_name_case_tests {
             display_name: username.into(),
             email: String::new(),
             password_hash: "x".into(),
+            auth_source: Default::default(),
             role: "user".into(),
             enabled: true,
             created_at: created_at.into(),
             updated_at: created_at.into(),
         }
+    }
+
+    #[test]
+    fn the_sign_in_source_is_stored_read_and_changed_with_the_account() {
+        let db = Database::in_memory().unwrap();
+        db.initialize().unwrap();
+        let mut directory = user("d", "alice", "2026-01-01T00:00:00+00:00");
+        directory.auth_source = models::AuthSource::Ldap;
+        directory.role = "admin".into();
+        db.insert_user(&directory).unwrap();
+        db.insert_user(&user("l", "carol", "2026-01-01T00:00:00+00:00"))
+            .unwrap();
+
+        let source = |id: &str| db.get_user(id).unwrap().unwrap().auth_source;
+        assert_eq!(source("d"), models::AuthSource::Ldap);
+        assert_eq!(source("l"), models::AuthSource::Local);
+        assert_eq!(
+            db.get_user_by_username("alice")
+                .unwrap()
+                .unwrap()
+                .auth_source,
+            models::AuthSource::Ldap
+        );
+        assert_eq!(
+            db.get_user_by_username_ignore_case("ALICE")
+                .unwrap()
+                .unwrap()
+                .auth_source,
+            models::AuthSource::Ldap
+        );
+        let listed: Vec<_> = db
+            .list_users()
+            .unwrap()
+            .into_iter()
+            .map(|u| (u.username, u.auth_source))
+            .collect();
+        assert_eq!(
+            listed,
+            vec![
+                ("alice".to_string(), models::AuthSource::Ldap),
+                ("carol".to_string(), models::AuthSource::Local),
+            ]
+        );
+
+        // The only administrator is a directory account.
+        assert_eq!(db.count_enabled_local_admins().unwrap(), 0);
+
+        db.set_user_auth_source("l", models::AuthSource::Ldap)
+            .unwrap();
+        let carol = db.get_user("l").unwrap().unwrap();
+        assert_eq!(carol.auth_source, models::AuthSource::Ldap);
+        assert_eq!(carol.password_hash, "x", "the stored hash is left alone");
+
+        db.make_user_local_with_password("d", "new-hash").unwrap();
+        let alice = db.get_user("d").unwrap().unwrap();
+        assert_eq!(alice.auth_source, models::AuthSource::Local);
+        assert_eq!(alice.password_hash, "new-hash");
+        assert_eq!(db.count_enabled_local_admins().unwrap(), 1);
+        db.disable_user("d").unwrap();
+        assert_eq!(db.count_enabled_local_admins().unwrap(), 0);
+
+        assert!(db
+            .set_user_auth_source("missing", models::AuthSource::Ldap)
+            .is_err());
+        assert!(db.make_user_local_with_password("missing", "h").is_err());
     }
 
     #[test]

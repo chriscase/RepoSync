@@ -9,6 +9,8 @@ use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use reposync_core::login_route::{login_route, LdapOutcome, LoginRoute, RefusalReason};
+use reposync_core::models::AuthSource;
 use tracing::info;
 
 use crate::api::status::AppError;
@@ -41,6 +43,8 @@ pub struct UserInfo {
     pub display_name: String,
     pub email: String,
     pub role: String,
+    /// `"ldap"`: the account signs in with the directory password.
+    pub auth_source: AuthSource,
 }
 
 #[derive(Deserialize)]
@@ -131,168 +135,183 @@ async fn login(
             return Err(AppError::BadRequest("username is required".into()));
         }
 
+        // An empty password signs nobody in, and is never sent to the
+        // directory: a simple bind with an empty password is an
+        // unauthenticated bind, which many servers answer with success.
+        if body.password.is_empty() {
+            return Err(bad_credentials());
+        }
+
+        let database_error = |e| AppError::Internal(format!("database error: {}", e));
+        let ldap_enabled = state.db.is_ldap_enabled().map_err(database_error)?;
+        let ldap_config = if ldap_enabled {
+            state
+                .db
+                .load_ldap_config()
+                .map_err(|e| AppError::Internal(format!("ldap config error: {}", e)))?
+        } else {
+            None
+        };
+
+        // The stored account is read first, without regard to case, so
+        // the attribute choice can keep what is stored and case variants
+        // of one name reach one row. Its sign-in source is one of the three
+        // facts the route is decided from.
+        let (local_user, attribute_context) = ldap_attribute_context(
+            &state.db,
+            username,
+            state.config.identity.email_domain.as_deref(),
+        )?;
+
         // -------------------------------------------------------------------
-        // Try LDAP authentication first (if enabled)
+        // Ask the directory first (if enabled)
         // -------------------------------------------------------------------
-        let ldap_result = {
-            let db = &state.db;
-            let ldap_enabled = db.is_ldap_enabled().unwrap_or(false);
-            if ldap_enabled {
-                db.load_ldap_config()
-                    .map_err(|e| AppError::Internal(format!("ldap config error: {}", e)))?
-            } else {
-                None
+        let (ldap_outcome, ldap_user) = match (ldap_enabled, ldap_config.as_ref()) {
+            (false, _) => (LdapOutcome::NotAttempted, None),
+            // Switched on without a server to ask.
+            (true, None) => (LdapOutcome::Unavailable, None),
+            (true, Some(ldap_config)) => {
+                tracing::info!(
+                    "Attempting LDAP auth for '{}' against {}",
+                    username,
+                    ldap_config.url
+                );
+                // LDAP auth with a 5-second timeout to prevent blocking the
+                // tokio runtime when the LDAP server is slow or unreachable.
+                let result = match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    ldap_config.authenticate(username, &body.password, &attribute_context),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(reposync_core::ldap_auth::LdapAuthError::ConnectionFailed(
+                        "LDAP connection timed out after 5 seconds".into(),
+                    )),
+                };
+                let outcome = LdapOutcome::from_result(&result);
+                match result {
+                    Ok(ldap_user) => (outcome, Some(ldap_user)),
+                    Err(e) => {
+                        tracing::warn!("LDAP auth failed for '{}': {}", username, e);
+                        (outcome, None)
+                    }
+                }
             }
         };
 
-        if let Some(ref ldap_config) = ldap_result {
-            // The stored account is read first, without regard to case, so
-            // the attribute choice can keep what is stored and case variants
-            // of one name reach one row.
-            let (local_user, attribute_context) = ldap_attribute_context(
-                &state.db,
-                username,
-                state.config.identity.email_domain.as_deref(),
-            )?;
-            tracing::debug!("login: before LDAP authenticate for '{}'", username);
-            tracing::info!(
-                "Attempting LDAP auth for '{}' against {}",
-                username,
-                ldap_config.url
-            );
-            // LDAP auth is async (uses tokio-native-tls) — run directly
-            // LDAP auth with a 5-second timeout to prevent blocking the
-            // tokio runtime when the LDAP server is slow or unreachable.
-            let ldap_auth_result = match tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                ldap_config.authenticate(username, &body.password, &attribute_context),
-            )
-            .await
-            {
-                Ok(result) => result,
-                Err(_) => {
-                    tracing::warn!("LDAP auth timed out after 5s for '{}'", username);
-                    Err(reposync_core::ldap_auth::LdapAuthError::ConnectionFailed(
-                        "LDAP connection timed out after 5 seconds".into(),
-                    ))
+        let route = login_route(
+            ldap_enabled,
+            ldap_outcome,
+            local_user.as_ref().map(|u| u.auth_source),
+        );
+        let user = match (route, ldap_user) {
+            (LoginRoute::AcceptDirectory, Some(ldap_user)) => {
+                // The directory signed the user in: create or update the
+                // one local account, which is a directory account from now.
+                let user = provision_ldap_user(&state.db, local_user, &ldap_user)?;
+                if !user.enabled {
+                    return Err(AppError::Unauthorized("account is disabled".into()));
                 }
-            };
-            match ldap_auth_result {
-                Ok(ldap_user) => {
-                    tracing::debug!(
-                        "login: LDAP auth succeeded for '{}', provisioning user",
-                        username
-                    );
-                    // LDAP auth succeeded — provision or update local user
-                    let (token, expires_at, user_info) = {
-                        let db = &state.db;
-
-                        let user = provision_ldap_user(db, local_user, &ldap_user)?;
-
-                        if !user.enabled {
-                            return Err(AppError::Unauthorized("account is disabled".into()));
-                        }
-
-                        // Create DB session
-                        let token = Uuid::new_v4().to_string();
-                        let now = Utc::now();
-                        let expires_at = now + Duration::hours(24);
-
-                        let session = reposync_core::models::Session {
-                            token: token.clone(),
-                            user_id: user.id.clone(),
-                            expires_at: expires_at.to_rfc3339(),
-                            created_at: now.to_rfc3339(),
-                        };
-
-                        db.insert_session(&session)
-                            .map_err(|e| AppError::Internal(format!("database error: {}", e)))?;
-
-                        let info = UserInfo {
-                            id: user.id,
-                            username: user.username,
-                            display_name: user.display_name,
-                            email: user.email,
-                            role: user.role,
-                        };
-
-                        (token, expires_at, info)
-                    };
-
-                    {
-                        let mut sessions = state.sessions.write().await;
-                        sessions.insert(token.clone(), expires_at);
-                    }
-
-                    return Ok(Json(LoginResponse {
-                        token,
-                        expires_at: expires_at.to_rfc3339(),
-                        user: Some(user_info),
-                    }));
-                }
-                Err(e) => {
-                    // LDAP failed — fall through to local auth
-                    tracing::debug!("login: LDAP auth failed, falling through to local auth");
-                    tracing::warn!("LDAP auth failed for '{}': {}", username, e);
-                }
+                user
             }
-        }
-
-        // -------------------------------------------------------------------
-        // Local bcrypt authentication
-        // -------------------------------------------------------------------
-        let (token, expires_at, user_info) = {
-            let db = &state.db;
-
-            let user = db
-                .get_user_by_username(username)
-                .map_err(|e| AppError::Internal(format!("database error: {}", e)))?
-                .ok_or_else(|| AppError::Unauthorized("invalid username or password".into()))?;
-
-            if !user.enabled {
-                return Err(AppError::Unauthorized("account is disabled".into()));
-            }
-
-            // bcrypt is intentionally CPU-heavy — run on blocking thread
-            let pw = body.password.clone();
-            let hash = user.password_hash.clone();
-            let password_valid = tokio::task::spawn_blocking(move || {
-                reposync_core::crypto::verify_password(&pw, &hash)
-            })
-            .await
-            .map_err(|e| AppError::Internal(format!("spawn_blocking: {}", e)))?
-            .map_err(|e| AppError::Internal(format!("password verification error: {}", e)))?;
-
-            if !password_valid {
-                return Err(AppError::Unauthorized(
-                    "invalid username or password".into(),
+            (LoginRoute::AcceptDirectory, None) => {
+                return Err(AppError::Internal(
+                    "directory sign-in accepted without a directory user".into(),
                 ));
             }
+            (LoginRoute::Refuse(reason), _) => {
+                tracing::warn!(
+                    "login refused for '{}' without trying a local password: {}",
+                    username,
+                    reason.as_str()
+                );
+                // Same answer and comparable time as an ordinary wrong
+                // password, so a refusal does not reveal which names the
+                // directory or the local database has.
+                spend_password_check_time(body.password.clone()).await?;
+                // The name written is the stored account's, or one the
+                // directory itself has. A name neither of them knows is
+                // whatever was typed and is not recorded.
+                let audited_name = match (&local_user, reason) {
+                    (Some(user), _) => Some(user.username.as_str()),
+                    (None, RefusalReason::DirectoryRejected) => Some(username),
+                    (None, _) => None,
+                };
+                if let Some(name) = audited_name {
+                    record_login_audit(
+                        &state.db,
+                        "login_refused_directory",
+                        name,
+                        serde_json::json!({
+                            "reason": reason.as_str(),
+                            "directory": ldap_outcome.as_str(),
+                            "account_source": local_user.as_ref().map(|u| u.auth_source.as_str()),
+                        }),
+                    );
+                }
+                return Err(bad_credentials());
+            }
+            (LoginRoute::TryLocal { fallback }, _) => {
+                // ---------------------------------------------------------------
+                // Local bcrypt authentication
+                // ---------------------------------------------------------------
+                // The local password belongs to the account spelled exactly
+                // as typed, as it always has.
+                let user = local_user
+                    .filter(|user| user.username == username)
+                    .ok_or_else(bad_credentials)?;
 
-            // Create DB session
-            let token = Uuid::new_v4().to_string();
-            let now = Utc::now();
-            let expires_at = now + Duration::hours(24);
+                if !user.enabled {
+                    return Err(AppError::Unauthorized("account is disabled".into()));
+                }
 
-            let session = reposync_core::models::Session {
-                token: token.clone(),
-                user_id: user.id.clone(),
-                expires_at: expires_at.to_rfc3339(),
-                created_at: now.to_rfc3339(),
-            };
+                // bcrypt is intentionally CPU-heavy — run on blocking thread
+                let pw = body.password.clone();
+                let hash = user.password_hash.clone();
+                let password_valid = tokio::task::spawn_blocking(move || {
+                    reposync_core::crypto::verify_password(&pw, &hash)
+                })
+                .await
+                .map_err(|e| AppError::Internal(format!("spawn_blocking: {}", e)))?
+                .map_err(|e| AppError::Internal(format!("password verification error: {}", e)))?;
 
-            db.insert_session(&session)
-                .map_err(|e| AppError::Internal(format!("database error: {}", e)))?;
+                if !password_valid {
+                    return Err(bad_credentials());
+                }
+                if fallback {
+                    record_login_audit(
+                        &state.db,
+                        "login_local_fallback",
+                        &user.username,
+                        serde_json::json!({ "directory": ldap_outcome.as_str() }),
+                    );
+                }
+                user
+            }
+        };
 
-            let info = UserInfo {
-                id: user.id,
-                username: user.username,
-                display_name: user.display_name,
-                email: user.email,
-                role: user.role,
-            };
+        // Create DB session
+        let token = Uuid::new_v4().to_string();
+        let now = Utc::now();
+        let expires_at = now + Duration::hours(24);
 
-            (token, expires_at, info)
+        let session = reposync_core::models::Session {
+            token: token.clone(),
+            user_id: user.id.clone(),
+            expires_at: expires_at.to_rfc3339(),
+            created_at: now.to_rfc3339(),
+        };
+
+        state.db.insert_session(&session).map_err(database_error)?;
+
+        let user_info = UserInfo {
+            id: user.id,
+            username: user.username,
+            display_name: user.display_name,
+            email: user.email,
+            role: user.role,
+            auth_source: user.auth_source,
         };
 
         {
@@ -364,6 +383,49 @@ async fn login(
     }
 }
 
+/// The one answer to a sign-in that is not accepted, whatever the cause.
+fn bad_credentials() -> AppError {
+    AppError::Unauthorized("invalid username or password".into())
+}
+
+/// Do the work of one password comparison and discard the result, so a
+/// sign-in refused without comparing the local password takes about as long
+/// as one refused after comparing it.
+async fn spend_password_check_time(password: String) -> Result<(), AppError> {
+    static REFERENCE_HASH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    tokio::task::spawn_blocking(move || {
+        let reference = REFERENCE_HASH
+            .get_or_init(|| reposync_core::crypto::hash_password(&Uuid::new_v4().to_string()).ok());
+        if let Some(hash) = reference {
+            let _ = reposync_core::crypto::verify_password(&password, hash);
+        }
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("spawn_blocking: {}", e)))
+}
+
+/// Record a sign-in decision in the audit log. `details` never holds a
+/// password. The entry is informational (`success`), so a mistyped password
+/// does not show up as a synchronization error.
+fn record_login_audit(
+    db: &reposync_core::db::Database,
+    action: &str,
+    username: &str,
+    details: serde_json::Value,
+) {
+    if let Err(e) = db.insert_audit_log(
+        action,
+        None,
+        None,
+        None,
+        Some(username),
+        Some(&details.to_string()),
+        true,
+    ) {
+        tracing::warn!("could not record {}: {}", action, e);
+    }
+}
+
 /// Read the local account for an LDAP login and describe it to the attribute
 /// selection: what is stored, and the identity email domain.
 ///
@@ -401,6 +463,12 @@ pub fn ldap_attribute_context(
 /// `local_user` is the row [`ldap_attribute_context`] found. An existing row
 /// keeps its name, role and enabled flag. A new row is stored under the
 /// lower-cased login name with role `user`.
+///
+/// The account is a directory account from this sign-in on
+/// (`auth_source = 'ldap'`): the directory has the name, so only the
+/// directory password signs it in. That also holds for a row that was local
+/// until now, whatever the case of its name, and the change is recorded as
+/// `login_source_changed`. Its stored hash is kept and never used again.
 pub fn provision_ldap_user(
     db: &reposync_core::db::Database,
     local_user: Option<reposync_core::models::User>,
@@ -416,6 +484,21 @@ pub fn provision_ldap_user(
             &existing.role,
             existing.enabled,
         );
+        if existing.auth_source != AuthSource::Ldap {
+            // Not best effort: a sign-in that could not be recorded as a
+            // directory one would leave the local password usable.
+            db.set_user_auth_source(&existing.id, AuthSource::Ldap)?;
+            record_login_audit(
+                db,
+                "login_source_changed",
+                &existing.username,
+                serde_json::json!({
+                    "from": existing.auth_source.as_str(),
+                    "to": AuthSource::Ldap.as_str(),
+                    "cause": "directory_sign_in",
+                }),
+            );
+        }
         db.get_user(&existing.id)
             .map(|found| found.unwrap_or(existing))
     };
@@ -434,6 +517,7 @@ pub fn provision_ldap_user(
             display_name: ldap_user.display_name.clone(),
             email: ldap_user.email.clone(),
             password_hash: random_hash,
+            auth_source: AuthSource::Ldap,
             role: "user".to_string(),
             enabled: true,
             created_at: now.clone(),
@@ -575,6 +659,7 @@ async fn me(
                     "display_name": user.display_name,
                     "email": user.email,
                     "role": user.role,
+                    "auth_source": user.auth_source,
                 }))
             } else {
                 None

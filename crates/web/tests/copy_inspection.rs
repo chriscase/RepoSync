@@ -331,6 +331,7 @@ fn named_session(auth: &AppState, id: &str, token: &str, role: &str) {
             display_name: id.into(),
             email: format!("{id}@example.invalid"),
             password_hash: "fixture-only".into(),
+            auth_source: Default::default(),
             role: role.into(),
             enabled: true,
             created_at: now.clone(),

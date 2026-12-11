@@ -1,8 +1,13 @@
-//! Ordinary startup used by daemon callers: schema v14, no candidate registry.
+//! Ordinary startup used by daemon callers: the current operational schema
+//! (v15), no candidate registry. `STARTUP_V14` and `ordinary_startup_stays_v14`
+//! are case identifiers kept from the version the case was written at.
 //! `Database::new`/`initialize` stays valid without the data-dir lock; exclusive
 //! owner is `Database::open_with_exclusive_owner` (daemon ordinary startup).
 use reposync_core::db::Database;
 use reposync_core::errors::DatabaseError;
+
+/// The operational schema version, written out so a change of it is seen here.
+const CURRENT: i64 = 15;
 
 #[test]
 fn ordinary_startup_stays_v14() {
@@ -16,7 +21,7 @@ fn ordinary_startup_stays_v14() {
             db.conn()
                 .pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))
                 .unwrap(),
-            14
+            CURRENT
         );
         assert_eq!(
             db.conn()
@@ -55,11 +60,11 @@ fn ordinary_startup_stays_v14() {
         db.conn()
             .pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))
             .unwrap(),
-        14
+        CURRENT
     );
     eprintln!(
         "RELIABILITY_EVIDENCE {}",
-        serde_json::json!({"case":"STARTUP_V14","user_version":14,"candidate_tables":0,"git_sha_notnull":1,"repeat_initialize_and_restart":true})
+        serde_json::json!({"case":"STARTUP_V14","user_version":CURRENT,"candidate_tables":0,"git_sha_notnull":1,"repeat_initialize_and_restart":true})
     );
 }
 
@@ -79,7 +84,7 @@ fn future_user_version_is_refused_on_ordinary_open() {
     match err {
         DatabaseError::UnsupportedSchema { found, supported } => {
             assert_eq!(found, 99);
-            assert_eq!(supported, 14);
+            assert_eq!(supported, CURRENT as u32);
         }
         other => panic!("expected UnsupportedSchema, got {other:?}"),
     }
@@ -90,7 +95,7 @@ fn future_user_version_is_refused_on_ordinary_open() {
     assert_eq!(version, 99);
     eprintln!(
         "RELIABILITY_EVIDENCE {}",
-        serde_json::json!({"case":"STARTUP_FUTURE_REFUSED","found":99,"supported":14,"user_version_unchanged":true})
+        serde_json::json!({"case":"STARTUP_FUTURE_REFUSED","found":99,"supported":CURRENT,"user_version_unchanged":true})
     );
 }
 
@@ -102,7 +107,7 @@ fn exclusive_data_dir_owner_blocks_second_startup() {
         db.conn()
             .pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))
             .unwrap(),
-        14
+        CURRENT
     );
     let err = match Database::open_with_exclusive_owner(t.path()) {
         Ok(_) => panic!("expected second exclusive owner to be refused"),
@@ -121,7 +126,7 @@ fn exclusive_data_dir_owner_blocks_second_startup() {
             .conn()
             .pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))
             .unwrap(),
-        14
+        CURRENT
     );
     eprintln!(
         "RELIABILITY_EVIDENCE {}",

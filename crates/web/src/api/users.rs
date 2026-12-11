@@ -9,6 +9,8 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use reposync_core::models::AuthSource;
+
 use crate::api::auth::validate_session_with_role;
 use crate::api::status::AppError;
 use crate::AppState;
@@ -38,6 +40,9 @@ pub struct UpdateUserRequest {
     pub role: Option<String>,
     pub enabled: Option<bool>,
     pub password: Option<String>,
+    /// Administrators only, and only `"local"`, together with `password`:
+    /// turns a directory account into a local one with that new password.
+    pub auth_source: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -48,6 +53,9 @@ struct UserResponse {
     email: String,
     role: String,
     enabled: bool,
+    /// `"ldap"`: signs in with the directory password. `"local"`: with the
+    /// password stored here.
+    auth_source: AuthSource,
     created_at: String,
     updated_at: String,
 }
@@ -61,6 +69,7 @@ impl From<reposync_core::models::User> for UserResponse {
             email: u.email,
             role: u.role,
             enabled: u.enabled,
+            auth_source: u.auth_source,
             created_at: u.created_at,
             updated_at: u.updated_at,
         }
@@ -172,6 +181,23 @@ async fn create_user(
         ));
     }
 
+    // One name is one account, whatever its case: the directory does not
+    // tell `Bob` from `bob`, so a local `Bob` beside a directory `bob` would
+    // be a second password for the same person.
+    if let Some(existing) = state
+        .db
+        .get_user_by_username_ignore_case(&body.username)
+        .map_err(|e| AppError::Internal(format!("database error: {}", e)))?
+    {
+        return Err(AppError::Conflict(match existing.auth_source {
+            AuthSource::Ldap => format!(
+                "a directory account named '{}' already exists; it signs in with the directory password",
+                existing.username
+            ),
+            AuthSource::Local => format!("a user named '{}' already exists", existing.username),
+        }));
+    }
+
     let password_hash = reposync_core::crypto::hash_password(&body.password)
         .map_err(|e| AppError::Internal(format!("password hashing error: {}", e)))?;
 
@@ -182,6 +208,7 @@ async fn create_user(
         display_name: body.display_name,
         email: body.email,
         password_hash,
+        auth_source: AuthSource::Local,
         role: body.role,
         enabled: true,
         created_at: now.clone(),
@@ -261,15 +288,70 @@ async fn update_user(
         .map_err(|e| AppError::Internal(format!("database error: {}", e)))?
         .ok_or_else(|| AppError::NotFound("user not found".into()))?;
 
+    // The sign-in source changes in one direction through this API: an
+    // administrator makes a directory account local by giving it a new
+    // password. Only a directory sign-in makes an account a directory one.
+    let make_local = match body.auth_source.as_deref() {
+        None => false,
+        Some("local") => {
+            if role != "admin" {
+                return Err(AppError::Unauthorized(
+                    "only admins can change how an account signs in".into(),
+                ));
+            }
+            existing.auth_source == AuthSource::Ldap
+        }
+        Some("ldap") => {
+            return Err(AppError::BadRequest(
+                "an account becomes a directory account by signing in with its directory password; it cannot be set here".into(),
+            ));
+        }
+        Some(_) => {
+            return Err(AppError::BadRequest("auth_source must be 'local'".into()));
+        }
+    };
+    if make_local && body.password.is_none() {
+        return Err(AppError::BadRequest(
+            "a new password is required to make a directory account local".into(),
+        ));
+    }
+
     // Update password if provided
     if let Some(ref new_password) = body.password {
         if new_password.is_empty() {
             return Err(AppError::BadRequest("password cannot be empty".into()));
         }
+        if existing.auth_source == AuthSource::Ldap && !make_local {
+            return Err(AppError::BadRequest(
+                "this account signs in with the directory password; a local password cannot be set. Change the password in the directory".into(),
+            ));
+        }
         let hash = reposync_core::crypto::hash_password(new_password)
             .map_err(|e| AppError::Internal(format!("password hashing error: {}", e)))?;
-        db.update_user_password(&id, &hash)
-            .map_err(|e| AppError::Internal(format!("database error: {}", e)))?;
+        if make_local {
+            db.make_user_local_with_password(&id, &hash)
+                .map_err(|e| AppError::Internal(format!("database error: {}", e)))?;
+            let details = serde_json::json!({
+                "from": AuthSource::Ldap.as_str(),
+                "to": AuthSource::Local.as_str(),
+                "cause": "administrator",
+            })
+            .to_string();
+            if let Err(e) = db.insert_audit_log(
+                "login_source_changed",
+                None,
+                None,
+                None,
+                Some(&existing.username),
+                Some(&details),
+                true,
+            ) {
+                tracing::warn!("could not record login_source_changed: {}", e);
+            }
+        } else {
+            db.update_user_password(&id, &hash)
+                .map_err(|e| AppError::Internal(format!("database error: {}", e)))?;
+        }
     }
 
     // Update other fields
@@ -587,8 +669,22 @@ async fn save_ldap_config(
         tls_verify: body.tls_verify.unwrap_or(true),
     };
 
+    // Directory accounts cannot sign in while directory sign-in is off, and
+    // their stored hashes are never used. Switching it off with no local
+    // administrator left would lock every administrator out.
+    let database_error = |e| AppError::Internal(format!("database error: {}", e));
+    if !body.enabled
+        && db.is_ldap_enabled().map_err(database_error)?
+        && db.count_users().map_err(database_error)? > 0
+        && db.count_enabled_local_admins().map_err(database_error)? == 0
+    {
+        return Err(AppError::Conflict(
+            "directory sign-in cannot be switched off: no enabled administrator has a local password, and directory accounts cannot sign in without the directory. Create a local administrator first".into(),
+        ));
+    }
+
     db.save_ldap_config(&config, body.enabled)
-        .map_err(|e| AppError::Internal(format!("database error: {}", e)))?;
+        .map_err(database_error)?;
 
     Ok(Json(serde_json::json!({
         "ok": true,
