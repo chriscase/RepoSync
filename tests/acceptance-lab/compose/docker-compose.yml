@@ -116,6 +116,9 @@ services:
       GITEA__server__HTTP_PORT: "3000"
       GITEA__server__CERT_FILE: /certs/gitea.crt
       GITEA__server__KEY_FILE: /certs/gitea.key
+      # GIT-LFS-ONGOING pushes and pulls Git LFS objects. Gitea serves them at
+      # <repo>.git/info/lfs and writes its own LFS_JWT_SECRET on first start.
+      GITEA__server__LFS_START_SERVER: "true"
       GITEA__security__INSTALL_LOCK: "true"
       GITEA__service__DISABLE_REGISTRATION: "true"
       GITEA__webhook__ALLOWED_HOST_LIST: "*"

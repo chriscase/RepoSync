@@ -704,6 +704,15 @@ impl Database {
         })
     }
 
+    /// Put the operation on hold, or give an operation already on hold a new
+    /// detail.
+    ///
+    /// A hold that is already in place keeps its authorization to resume. That
+    /// is what the engine relies on for the holds it raises before a resumed
+    /// push is attempted (`lfs_upload_failed`, `recorded_remote_tip_unavailable`):
+    /// nothing was pushed, the reconciled outcome still stands, and the next
+    /// cycle tries again. [`Self::note_git_push_reconciliation_reason`] is the
+    /// one that withdraws the authorization.
     pub fn hold_svn_to_git_reconciliation(
         &self,
         repo_id: &str,
@@ -1055,6 +1064,61 @@ mod tests {
             intended_local_git_parent: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
             intended_local_git_tree: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
         }
+    }
+
+    /// The holds raised before a resumed push is attempted
+    /// (`recorded_remote_tip_unavailable`, `lfs_upload_failed`) are written
+    /// with `hold_svn_to_git_reconciliation`: the resume stays authorized and
+    /// the next cycle runs the recorded push again without another
+    /// reconciliation. A reason noted with
+    /// `note_git_push_reconciliation_reason` withdraws it.
+    #[test]
+    fn a_hold_before_a_resumed_push_keeps_the_resume_authorized() {
+        let db = Database::in_memory().unwrap();
+        db.initialize().unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO repositories (id,name,svn_url,svn_branch,svn_username,git_provider,git_api_url,git_repo,git_branch,sync_mode,poll_interval_secs,lfs_threshold_mb,auto_merge,enabled,created_at,updated_at,last_svn_rev,last_git_sha,sync_status,total_syncs,total_errors)
+                 VALUES ('pair','p','file:///svn','','','local','','repo','main','team',5,0,0,1,'t','t',2,'old','idle',0,0)",
+                [],
+            )
+            .unwrap();
+        let op = db.begin_svn_to_git_push(sample_intent()).unwrap();
+        db.hold_svn_to_git_reconciliation("pair", &op.id, "lost reply")
+            .unwrap();
+        db.authorize_svn_to_git_resume("pair", &op.id, "absent and unchanged")
+            .unwrap();
+
+        for detail in [
+            "recorded_remote_tip_unavailable: Git commit bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, which the remote branch is at, is not in the bridge checkout, also after a fetch from origin; the recorded push was not attempted",
+            "lfs_upload_failed: the Git LFS objects of the recorded commit could not be put on the Git remote, and the branch was not pushed",
+        ] {
+            let held = db
+                .hold_svn_to_git_reconciliation("pair", &op.id, detail)
+                .unwrap();
+            assert_eq!(held.state, GitPushOperationState::ReconciliationRequired);
+            assert!(held.resume_authorized, "{detail}: {held:?}");
+            assert_eq!(held.outcome_detail.as_deref(), Some(detail));
+            assert_eq!(held.last_confirmed_git_sha, None);
+            // Still the pair's active operation, and still authorized when read back.
+            let active = db.active_git_push_operation("pair").unwrap().unwrap();
+            assert_eq!(active.id, op.id);
+            assert!(active.resume_authorized, "{detail}");
+        }
+        // The next cycle runs the same recorded push.
+        let running = db.begin_svn_to_git_push(sample_intent()).unwrap();
+        assert_eq!(running.id, op.id);
+        assert_eq!(running.state, GitPushOperationState::Running);
+
+        // A noted reason is the other kind of hold: it needs reconciliation again.
+        db.hold_svn_to_git_reconciliation("pair", &op.id, "lost reply again")
+            .unwrap();
+        db.authorize_svn_to_git_resume("pair", &op.id, "absent and unchanged")
+            .unwrap();
+        let noted = db
+            .note_git_push_reconciliation_reason("pair", &op.id, "remote ref moved")
+            .unwrap();
+        assert!(!noted.resume_authorized);
     }
 
     #[test]

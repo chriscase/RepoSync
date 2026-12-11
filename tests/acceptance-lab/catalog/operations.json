@@ -547,11 +547,11 @@
       "title": "New commit that introduces or modifies a Git LFS object after the pair is already syncing",
       "suite": "full",
       "disposition": "execute",
-      "supports_workflow": false,
+      "supports_workflow": true,
       "r_criteria": [
         "R19"
       ],
-      "contract": "NEEDS_PRODUCT_DECISION",
+      "contract": "SUPPORTED",
       "mode": "team",
       "audit_evidence": "PARTIAL"
     },

@@ -109,6 +109,49 @@ These keys are accepted but have no effect, because PR-gated sync is not impleme
 | `reviewers` | array of strings | `[]` | Reviewers to request |
 | `auto_merge` | boolean | `false` | Merge the PR when checks pass |
 
+## Git LFS and the pair's LFS threshold
+
+`lfs_threshold_mb` is a setting of each pair, not of this file: it is the
+"LFS Threshold" field of the pair's page and of `POST /api/repos`. `0` (the
+default) sets no threshold.
+
+- With a threshold above 0, an SVN file larger than that many MiB is stored
+  in Git as a Git LFS pointer. RepoSync adds a `.gitattributes` rule for that
+  one path; the rule is kept in Git only. A change of the threshold applies to
+  files that SVN adds or changes afterwards. Nothing already in Git is
+  converted either way.
+- Whatever the threshold, a file that a `.gitattributes` rule in Git gives to
+  LFS stays in LFS when SVN edits it, and a Git commit that holds an LFS
+  pointer reaches SVN as the file's real bytes.
+- The Git commit RepoSync makes for an SVN revision changes exactly the paths
+  that revision changed, and `.gitattributes` when RepoSync adds the rule for
+  a file above the threshold. Every other file is in that commit as it was in
+  the commit before. So a file that Git stores whole although a rule gives its
+  path to LFS (the rule was committed later and the file was not converted)
+  stays whole in Git, however many SVN revisions are carried. It becomes a
+  pointer when an SVN revision writes that file, or when someone converts it
+  in Git (`git add --renormalize`); SVN holds the file's bytes in every case.
+- `git-lfs` must be installed on the RepoSync host for any of this
+  (`git lfs version` must answer for the service user). The container image
+  includes it. Without it, a pair with a threshold, or a change that touches
+  an LFS file, is held with `lfs_unavailable` and nothing is written.
+- The Git host must serve Git LFS for the repository, and the pair's token
+  must be allowed to read and write LFS objects. Objects go to the Git
+  remote's own LFS endpoint; a committed `.lfsconfig` does not change that.
+- One LFS object carried to SVN may be at most 1 GiB. It is held in memory
+  while its revision is prepared, and a copy stays in the pair's checkout
+  under `.git/lfs`. The size is read from the pointer: a larger object is
+  never downloaded.
+- The pair's own checkout does not turn pointers into files. After a Git
+  change, an LFS file in `<data_dir>/repos/<pair id>/git-repo` holds the
+  pointer text; SVN gets the object's bytes, which RepoSync downloads and
+  checks itself. Do not run `git lfs pull` there. RepoSync needs only the LFS
+  filters in that checkout and writes no Git hooks for ongoing sync.
+- Pointer text in a file that no `.gitattributes` rule gives to LFS is
+  ordinary text and is carried both ways as it is.
+
+The holds are listed in [Troubleshooting](troubleshooting.md#a-pair-stops-with-could-not-be-applied-or-unsupported_git_semantics).
+
 ## Authors Mapping File
 
 The `authors.toml` file maps SVN usernames to Git identities:

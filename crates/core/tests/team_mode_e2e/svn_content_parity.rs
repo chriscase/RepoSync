@@ -631,6 +631,95 @@ async fn a_line_ending_only_edit_under_a_git_rule_is_not_recorded_as_synced() {
     assert_eq!(no_target, 0);
 }
 
+/// A line-ending rule that arrives from SVN after a CRLF file was stored. The
+/// commit for the revision that adds the rule holds that revision's paths
+/// only, so the engine does not renormalise the CRLF file. Git reports that
+/// file as changed, or not, as its stat cache has it; the file holds its
+/// committed bytes, which are SVN's, so the revision crosses either way and
+/// the pair keeps running. The team stores the file with the rule's line
+/// endings by a commit of its own, which syncs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_ending_rule_added_later_does_not_renormalise_a_stored_file() {
+    let pair = pair("content-eol-later").await;
+    put(&pair, "windows.txt", b"one\r\ntwo\r\n");
+    put(&pair, "other.md", b"one\n");
+    commit(&pair, "a CRLF file");
+    sync_to_git(&pair, 1, "CRLF file").await;
+    let stored = git_output(&pair.bare, &["rev-parse", "refs/heads/main:windows.txt"]);
+
+    put(&pair, ".gitattributes", b"*.txt text eol=lf\n");
+    commit(&pair, "a line-ending rule over the stored file");
+    let stats = pair
+        .engine
+        .run_sync_cycle()
+        .await
+        .expect("the rule crosses to Git");
+    assert_eq!((stats.svn_to_git_count, stats.git_to_svn_count), (1, 0));
+    assert_eq!(
+        git_output(
+            &pair.bare,
+            &[
+                "diff-tree",
+                "--no-commit-id",
+                "--name-only",
+                "-r",
+                "refs/heads/main"
+            ]
+        ),
+        ".gitattributes",
+        "the commit holds the revision's path only"
+    );
+    assert_eq!(
+        git_output(&pair.bare, &["rev-parse", "refs/heads/main:windows.txt"]),
+        stored,
+        "the stored file was not renormalised"
+    );
+    assert_remote_equals_svn(&pair, "rule from SVN");
+    assert_quiet(&pair, "rule from SVN").await;
+    assert_quiet(&pair, "rule from SVN, again").await;
+
+    // The team's own commit stores the file as the rule wants it.
+    developer_pull(&pair);
+    git_cli(&pair.developer, &["add", "--renormalize", "."]);
+    git_cli(
+        &pair.developer,
+        &["commit", "--quiet", "-m", "store LF line endings"],
+    );
+    developer_push(&pair);
+    sync_to_svn(&pair, 1, "normalised in Git").await;
+    assert_eq!(
+        svn_content_at(&pair, svn_youngest(&pair.svn_repo_root))["windows.txt"],
+        b"one\ntwo\n"
+    );
+    assert_quiet(&pair, "normalised in Git").await;
+}
+
+/// SVN's head and the tip of the Git remote hold the same files, and the
+/// engine's checkout is at that tip. Unlike [`assert_sides_equal`] this does
+/// not ask Git whether the checkout is clean: a file stored before a rule that
+/// converts it may be reported as modified while it holds its committed bytes.
+fn assert_remote_equals_svn(pair: &QualifiedPair, step: &str) {
+    let head = svn_youngest(&pair.svn_repo_root);
+    assert_eq!(
+        svn_content_at(pair, head),
+        tracked_tree_at(&pair.bare, "refs/heads/main"),
+        "after {step}, SVN r{head} and the Git remote differ"
+    );
+    assert_eq!(
+        get_head_sha(&pair.bridge),
+        git_output(&pair.bare, &["rev-parse", "refs/heads/main"]),
+        "after {step}, the engine checkout is not at the remote tip"
+    );
+    // Every tracked file of the checkout holds its committed bytes.
+    for (name, bytes) in tracked_tree_at(&pair.bridge, "HEAD") {
+        assert_eq!(
+            std::fs::read(pair.bridge.join(&name)).unwrap(),
+            bytes,
+            "after {step}, '{name}' in the engine checkout"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wide_revision_with_no_common_directory_arrives() {
     let pair = pair("content-wide").await;
@@ -675,17 +764,56 @@ fn enable_lfs(pair: &mut QualifiedPair) {
 /// With Git LFS on, Git's root attributes file is SVN's plus the engine's tracking
 /// lines. Every other path must still equal SVN byte for byte once LFS pointers
 /// are resolved.
+///
+/// The Git side is what the engine published: the tree at the tip of the remote
+/// branch, with each Git LFS pointer replaced by the object the remote's LFS
+/// store holds for it, proven against the pointer's `oid`. It is not read from
+/// the engine's checkout, whose file under an LFS rule may hold either the
+/// object's bytes (after an SVN revision was written there) or the pointer's
+/// (after a reset, which never smudges). That the checkout holds one of the two
+/// is checked for every path as well.
 fn assert_sides_equal_through_lfs(pair: &QualifiedPair, step: &str) -> String {
     let head = svn_youngest(&pair.svn_repo_root);
     let mut svn_side = svn_content_at(pair, head);
     let mut git_side = BTreeMap::new();
-    let names = git_output(&pair.bridge, &["ls-tree", "-r", "--name-only", "HEAD"]);
-    for name in names.lines() {
-        // The checkout holds the real bytes of a file Git stores as a pointer.
-        git_side.insert(
-            name.to_string(),
-            std::fs::read(pair.bridge.join(name)).unwrap(),
+    for (name, blob) in tracked_tree_at(&pair.bare, "refs/heads/main") {
+        let resolved = match reposync_core::lfs::canonical_lfs_pointer(&blob) {
+            Some(pointer) => {
+                let stored = pair
+                    .bare
+                    .join("lfs/objects")
+                    .join(&pointer.oid[..2])
+                    .join(&pointer.oid[2..4])
+                    .join(&pointer.oid);
+                let object = std::fs::read(&stored).unwrap_or_else(|error| {
+                    panic!("after {step}, the Git remote has no LFS object for '{name}': {error}")
+                });
+                assert_eq!(
+                    hex::encode(sha2::Sha256::digest(&object)),
+                    pointer.oid,
+                    "after {step}, the LFS object for '{name}' is not the one its pointer names"
+                );
+                assert_eq!(
+                    object.len() as u64,
+                    pointer.size,
+                    "after {step}, the LFS object for '{name}' has another size than its pointer says"
+                );
+                object
+            }
+            None => {
+                assert!(
+                    !reposync_core::lfs::begins_like_lfs_pointer(&blob),
+                    "after {step}, '{name}' on the Git remote is pointer text Git LFS does not write"
+                );
+                blob.clone()
+            }
+        };
+        let in_checkout = std::fs::read(pair.bridge.join(&name)).unwrap();
+        assert!(
+            in_checkout == resolved || in_checkout == blob,
+            "after {step}, '{name}' in the engine checkout holds neither its content nor its blob"
         );
+        git_side.insert(name, resolved);
     }
     let attributes = String::from_utf8(git_side.remove(".gitattributes").unwrap()).unwrap();
     let from_svn = svn_side
@@ -698,11 +826,33 @@ fn assert_sides_equal_through_lfs(pair: &QualifiedPair, step: &str) -> String {
             "after {step}, SVN's attribute line {line:?} is missing from Git: {attributes}"
         );
     }
-    assert!(svn_side == git_side, "after {step}, the sides differ");
-    assert_eq!(git_output(&pair.bridge, &["status", "--porcelain"]), "");
+    let names: std::collections::BTreeSet<&String> =
+        svn_side.keys().chain(git_side.keys()).collect();
+    let different: Vec<String> = names
+        .into_iter()
+        .filter(|name| svn_side.get(*name) != git_side.get(*name))
+        .map(|name| {
+            format!(
+                "{name}: SVN {} / Git {}",
+                describe(svn_side.get(name)),
+                describe(git_side.get(name))
+            )
+        })
+        .collect();
+    assert!(
+        different.is_empty(),
+        "after {step}, SVN r{head} and the Git remote (through LFS) differ:\n{}",
+        different.join("\n")
+    );
+    assert_eq!(
+        git_output(&pair.bridge, &["status", "--porcelain"]),
+        "",
+        "after {step}, the engine checkout is not clean"
+    );
     assert_eq!(
         get_head_sha(&pair.bridge),
-        git_output(&pair.bare, &["rev-parse", "refs/heads/main"])
+        git_output(&pair.bare, &["rev-parse", "refs/heads/main"]),
+        "after {step}, the engine checkout is not at the remote tip"
     );
     attributes
 }
@@ -2176,6 +2326,543 @@ async fn a_skipped_submodule_replaced_by_a_folder_brings_the_files_to_svn() {
     assert_quiet(&pair, "submodule replaced by a folder").await;
 }
 
+/// The Git remote's entry at `path`, as `ls-tree` prints it (mode, type, object).
+fn remote_entry(pair: &QualifiedPair, path: &str) -> String {
+    git_output(&pair.bare, &["ls-tree", "refs/heads/main", "--", path])
+        .split('\t')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+/// A pair in which SVN holds `seed`, Git holds the same, and a Git commit that
+/// was held and skipped then put a submodule entry at `gitlink`, in place of
+/// whatever Git held there. Returns what the entry points at.
+async fn pair_with_skipped_submodule(
+    label: &str,
+    seed: &[(&str, &[u8])],
+    gitlink: &str,
+) -> (QualifiedPair, String) {
+    let pair = pair(label).await;
+    for (path, bytes) in seed {
+        put(&pair, path, bytes);
+    }
+    commit(&pair, "seed from SVN");
+    sync_to_git(&pair, 1, "seed").await;
+    let pointed_at = skip_submodule_at(&pair, gitlink).await;
+    (pair, pointed_at)
+}
+
+/// A Git commit puts a submodule entry at `gitlink`, in place of the file or
+/// the directory Git held there; it is held and then skipped. Returns what
+/// the entry points at.
+async fn skip_submodule_at(pair: &QualifiedPair, gitlink: &str) -> String {
+    developer_pull(pair);
+    let in_the_way = pair.developer.join(gitlink);
+    if in_the_way.is_dir() {
+        git_cli(
+            &pair.developer,
+            &["rm", "--quiet", "-r", "--cached", gitlink],
+        );
+        std::fs::remove_dir_all(&in_the_way).unwrap();
+    } else if in_the_way.exists() {
+        git_cli(&pair.developer, &["rm", "--quiet", "--cached", gitlink]);
+        std::fs::remove_file(&in_the_way).unwrap();
+    }
+    let pointed_at = "6".repeat(40);
+    let held = push_submodule(pair, gitlink, &pointed_at);
+    assert_held_on_submodule(pair, &held).await;
+    skip_listed(pair, &[&held]);
+    let stats = pair
+        .engine
+        .run_sync_cycle()
+        .await
+        .expect("quiet after the skip");
+    assert_eq!((stats.svn_to_git_count, stats.git_to_svn_count), (0, 0));
+    assert_eq!(
+        remote_entry(pair, gitlink),
+        format!("160000 commit {pointed_at}")
+    );
+    svn(pair, &["update", "--quiet"]);
+    pointed_at
+}
+
+/// The SVN revision `revision` is refused on three cycles in a row with
+/// `message`, and nothing moves: the Git remote keeps its tip and the
+/// submodule entry at `gitlink`, SVN gets no revision from the engine, and the
+/// engine's checkout stays clean at the remote tip.
+async fn assert_refused_with_submodule_untouched(
+    pair: &QualifiedPair,
+    revision: i64,
+    gitlink: &str,
+    pointed_at: &str,
+    message: &str,
+) {
+    let tip = git_output(&pair.bare, &["rev-parse", "refs/heads/main"]);
+    for attempt in ["first", "second", "third"] {
+        let error = pair.engine.run_sync_cycle().await.expect_err(attempt);
+        assert!(
+            matches!(&error, SyncError::GitError(reposync_core::errors::GitError::ApplyFailed(detail))
+                if detail.contains(&format!("r{revision}")) && detail.contains(message)),
+            "{attempt} cycle: unexpected error: {error:?}"
+        );
+        assert_eq!(
+            git_output(&pair.bare, &["rev-parse", "refs/heads/main"]),
+            tip,
+            "{attempt} cycle: the Git remote moved"
+        );
+        assert_eq!(
+            remote_entry(pair, gitlink),
+            format!("160000 commit {pointed_at}"),
+            "{attempt} cycle: the submodule entry"
+        );
+        assert_eq!(
+            svn_youngest(&pair.svn_repo_root),
+            revision,
+            "{attempt} cycle: the engine wrote to SVN"
+        );
+        assert_eq!(
+            git_output(&pair.bridge, &["status", "--porcelain"]),
+            "",
+            "{attempt} cycle: the engine checkout is not clean"
+        );
+        assert_eq!(get_head_sha(&pair.bridge), tip, "{attempt} cycle");
+        assert_eq!(
+            pair.engine
+                .db()
+                .get_repo_watermark(&pair.repo_id)
+                .unwrap()
+                .0,
+            revision - 1,
+            "{attempt} cycle: the revision was recorded as synced"
+        );
+    }
+}
+
+/// SVN holds a file where a skipped Git commit put a submodule. When SVN then
+/// deletes the file, the commit made from that revision must not take the
+/// submodule entry out of Git: the revision is refused on every cycle and Git
+/// is left as it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_svn_delete_does_not_remove_a_git_submodule_of_the_same_name() {
+    let (pair, pointed_at) = pair_with_skipped_submodule(
+        "gitlink-svn-delete",
+        &[("sub", b"a file in SVN\n"), ("plain.txt", b"one\n")],
+        "sub",
+    )
+    .await;
+    svn(&pair, &["rm", "--quiet", "sub"]);
+    let revision = commit(&pair, "delete the file");
+    assert_refused_with_submodule_untouched(
+        &pair,
+        revision,
+        "sub",
+        &pointed_at,
+        "'sub' was deleted in SVN and is still in the Git commit",
+    )
+    .await;
+}
+
+/// The same when the revision that deletes the file also changes another: a
+/// commit is made, read back, refused and removed again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_svn_delete_with_another_change_does_not_remove_a_git_submodule() {
+    let (pair, pointed_at) = pair_with_skipped_submodule(
+        "gitlink-svn-delete-and-edit",
+        &[("sub", b"a file in SVN\n"), ("plain.txt", b"one\n")],
+        "sub",
+    )
+    .await;
+    svn(&pair, &["rm", "--quiet", "sub"]);
+    put(&pair, "plain.txt", b"two\n");
+    let revision = commit(&pair, "delete the file and edit another");
+    assert_refused_with_submodule_untouched(
+        &pair,
+        revision,
+        "sub",
+        &pointed_at,
+        "'sub' was deleted in SVN and is still in the Git commit",
+    )
+    .await;
+    assert_eq!(
+        git_output(&pair.bare, &["show", "refs/heads/main:plain.txt"]),
+        "one"
+    );
+}
+
+/// SVN edits the file whose place in Git a submodule took: nothing is written
+/// over the submodule and the revision is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_svn_edit_does_not_replace_a_git_submodule_of_the_same_name() {
+    let (pair, pointed_at) = pair_with_skipped_submodule(
+        "gitlink-svn-edit",
+        &[("sub", b"a file in SVN\n"), ("plain.txt", b"one\n")],
+        "sub",
+    )
+    .await;
+    put(&pair, "sub", b"edited in SVN\n");
+    put(&pair, "plain.txt", b"two\n");
+    let revision = commit(&pair, "edit the file");
+    assert_refused_with_submodule_untouched(
+        &pair,
+        revision,
+        "sub",
+        &pointed_at,
+        "'sub' is a file in SVN and a Git submodule in Git",
+    )
+    .await;
+    assert_eq!(
+        git_output(&pair.bare, &["show", "refs/heads/main:plain.txt"]),
+        "one"
+    );
+}
+
+/// SVN adds a file at a path that lies inside a Git submodule: nothing is
+/// written there and the revision is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_svn_file_inside_a_git_submodule_is_refused() {
+    let (pair, pointed_at) =
+        pair_with_skipped_submodule("gitlink-svn-inside", &[("plain.txt", b"one\n")], "sub").await;
+    put(&pair, "sub/x.txt", b"from SVN\n");
+    put(&pair, "plain.txt", b"two\n");
+    let revision = commit(&pair, "add a file where Git has a submodule");
+    assert_refused_with_submodule_untouched(
+        &pair,
+        revision,
+        "sub",
+        &pointed_at,
+        "'sub/x.txt' lies inside the Git submodule 'sub'",
+    )
+    .await;
+    assert!(!pair.bridge.join("sub/x.txt").exists());
+    assert_eq!(
+        git_output(&pair.bare, &["show", "refs/heads/main:plain.txt"]),
+        "one"
+    );
+}
+
+/// A team commit in Git that takes the submodule entry out.
+fn developer_removes_submodule(pair: &QualifiedPair, gitlink: &str) {
+    developer_pull(pair);
+    git_cli(&pair.developer, &["rm", "--quiet", "--cached", gitlink]);
+    git_cli(
+        &pair.developer,
+        &["commit", "--quiet", "-m", "remove the submodule"],
+    );
+    developer_push(pair);
+}
+
+/// What releases a refused deletion: a team commit in Git that removes the
+/// submodule. Git then holds nothing at the path, as SVN does, and the
+/// revision is carried.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_svn_delete_is_released_by_removing_the_submodule_in_git() {
+    let (pair, pointed_at) = pair_with_skipped_submodule(
+        "gitlink-svn-delete-release",
+        &[("sub", b"a file in SVN\n"), ("plain.txt", b"one\n")],
+        "sub",
+    )
+    .await;
+    svn(&pair, &["rm", "--quiet", "sub"]);
+    let revision = commit(&pair, "delete the file");
+    assert_refused_with_submodule_untouched(
+        &pair,
+        revision,
+        "sub",
+        &pointed_at,
+        "'sub' was deleted in SVN and is still in the Git commit",
+    )
+    .await;
+
+    developer_removes_submodule(&pair, "sub");
+    let stats = pair
+        .engine
+        .run_sync_cycle()
+        .await
+        .expect("released by the Git commit");
+    // Neither side has anything left to give the other at the path.
+    assert_eq!((stats.svn_to_git_count, stats.git_to_svn_count), (0, 0));
+    assert_eq!(svn_youngest(&pair.svn_repo_root), revision);
+    assert_eq!(
+        pair.engine
+            .db()
+            .get_repo_watermark(&pair.repo_id)
+            .unwrap()
+            .0,
+        revision
+    );
+    assert_sides_equal(&pair, "submodule removed in Git");
+    assert_quiet(&pair, "submodule removed in Git").await;
+}
+
+/// Changing SVN again does not release a refused revision: with the file put
+/// back in SVN, the deletion is still the next revision and is still refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_svn_delete_is_not_released_by_undoing_it_in_svn() {
+    let (pair, pointed_at) = pair_with_skipped_submodule(
+        "gitlink-svn-delete-undone",
+        &[("sub", b"a file in SVN\n"), ("plain.txt", b"one\n")],
+        "sub",
+    )
+    .await;
+    svn(&pair, &["rm", "--quiet", "sub"]);
+    let revision = commit(&pair, "delete the file");
+    put(&pair, "sub", b"a file in SVN\n");
+    commit(&pair, "put the file back");
+    let tip = git_output(&pair.bare, &["rev-parse", "refs/heads/main"]);
+    for attempt in ["first", "second"] {
+        let error = pair.engine.run_sync_cycle().await.expect_err(attempt);
+        assert!(
+            matches!(&error, SyncError::GitError(reposync_core::errors::GitError::ApplyFailed(detail))
+                if detail.contains(&format!("r{revision}"))
+                    && detail.contains("'sub' was deleted in SVN and is still in the Git commit")),
+            "{attempt} cycle: unexpected error: {error:?}"
+        );
+    }
+    assert_eq!(
+        git_output(&pair.bare, &["rev-parse", "refs/heads/main"]),
+        tip
+    );
+    assert_eq!(
+        remote_entry(&pair, "sub"),
+        format!("160000 commit {pointed_at}")
+    );
+    assert_eq!(
+        pair.engine
+            .db()
+            .get_repo_watermark(&pair.repo_id)
+            .unwrap()
+            .0,
+        revision - 1
+    );
+}
+
+/// The pair is stopped with one conflict recorded on `path`.
+async fn assert_conflict_on(pair: &QualifiedPair, path: &str) {
+    for attempt in ["first", "second"] {
+        let error = pair.engine.run_sync_cycle().await.expect_err(attempt);
+        assert!(
+            matches!(&error, SyncError::UnresolvableConflict { file_path, .. } if file_path == path),
+            "{attempt} cycle: unexpected error: {error:?}"
+        );
+    }
+    let recorded: i64 = pair
+        .engine
+        .db()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM conflicts WHERE file_path = ?1",
+            [path],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(recorded, 1, "one conflict on '{path}'");
+}
+
+/// When SVN edited the file whose place the submodule took, removing the
+/// submodule in Git does not let the revision through on its own: both sides
+/// changed the path, and that is recorded as a conflict on it, which a person
+/// resolves like any other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_svn_edit_becomes_a_conflict_when_the_submodule_is_removed_in_git() {
+    let (pair, _) = pair_with_skipped_submodule(
+        "gitlink-svn-edit-release",
+        &[("sub", b"a file in SVN\n"), ("plain.txt", b"one\n")],
+        "sub",
+    )
+    .await;
+    put(&pair, "sub", b"edited in SVN\n");
+    let revision = commit(&pair, "edit the file");
+    let error = pair.engine.run_sync_cycle().await.unwrap_err();
+    assert!(
+        matches!(&error, SyncError::GitError(reposync_core::errors::GitError::ApplyFailed(detail))
+            if detail.contains(&format!("r{revision}"))
+                && detail.contains("'sub' is a file in SVN and a Git submodule in Git")),
+        "unexpected error: {error:?}"
+    );
+
+    developer_removes_submodule(&pair, "sub");
+    assert_conflict_on(&pair, "sub").await;
+    assert_eq!(svn_youngest(&pair.svn_repo_root), revision);
+    assert_eq!(
+        svn_content_at(&pair, revision)["sub"],
+        b"edited in SVN\n",
+        "SVN keeps its edit until the conflict is decided"
+    );
+}
+
+/// The same for a file SVN added inside the submodule: once a team commit
+/// removes the submodule, the two changes meet as a conflict on the
+/// submodule's path.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_svn_file_inside_a_submodule_becomes_a_conflict_when_it_is_removed_in_git() {
+    let (pair, _) = pair_with_skipped_submodule(
+        "gitlink-svn-inside-release",
+        &[("plain.txt", b"one\n")],
+        "sub",
+    )
+    .await;
+    put(&pair, "sub/x.txt", b"from SVN\n");
+    let revision = commit(&pair, "add a file where Git has a submodule");
+    let error = pair.engine.run_sync_cycle().await.unwrap_err();
+    assert!(
+        matches!(&error, SyncError::GitError(reposync_core::errors::GitError::ApplyFailed(detail))
+            if detail.contains(&format!("r{revision}"))
+                && detail.contains("'sub/x.txt' lies inside the Git submodule 'sub'")),
+        "unexpected error: {error:?}"
+    );
+
+    developer_removes_submodule(&pair, "sub");
+    assert_conflict_on(&pair, "sub").await;
+    assert_eq!(svn_youngest(&pair.svn_repo_root), revision);
+}
+
+/// SVN deletes a directory in which a skipped Git commit put a submodule. The
+/// revision syncs: Git loses the files SVN deleted and keeps the submodule
+/// entry, which SVN never held, in the directory that is otherwise empty.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_git_submodule_survives_the_deletion_of_its_svn_directory() {
+    let (pair, pointed_at) = pair_with_skipped_submodule(
+        "gitlink-svn-dir-delete",
+        &[
+            ("dir/a.txt", b"a\n"),
+            ("dir/deep/b.txt", b"b\n"),
+            ("plain.txt", b"one\n"),
+        ],
+        "dir/mod",
+    )
+    .await;
+    svn(&pair, &["rm", "--quiet", "dir"]);
+    let revision = commit(&pair, "delete the directory");
+    let stats = pair
+        .engine
+        .run_sync_cycle()
+        .await
+        .expect("the directory deletion syncs");
+    assert_eq!((stats.svn_to_git_count, stats.git_to_svn_count), (1, 0));
+    assert_eq!(
+        git_output(
+            &pair.bare,
+            &["ls-tree", "-r", "--name-only", "refs/heads/main"]
+        )
+        .lines()
+        .filter(|path| path.starts_with("dir"))
+        .collect::<Vec<_>>(),
+        ["dir/mod"]
+    );
+    assert_eq!(
+        remote_entry(&pair, "dir/mod"),
+        format!("160000 commit {pointed_at}")
+    );
+    assert_eq!(svn_youngest(&pair.svn_repo_root), revision);
+    assert_eq!(git_output(&pair.bridge, &["status", "--porcelain"]), "");
+    let stats = pair.engine.run_sync_cycle().await.expect("quiet after it");
+    assert_eq!((stats.svn_to_git_count, stats.git_to_svn_count), (0, 0));
+    assert_eq!(svn_youngest(&pair.svn_repo_root), revision);
+}
+
+/// SVN deletes a directory at whose own path a skipped Git commit put a
+/// submodule. Git holds nothing of SVN's there any more, so the revision
+/// changes nothing in Git and is recorded as carried, as for any directory
+/// deletion: Git keeps what SVN never held. The submodule's directory in the
+/// engine's checkout is not removed, so the checkout stays clean and the pair
+/// keeps running in both directions.
+async fn svn_deletes_the_directory_a_submodule_replaced(pair: QualifiedPair, pointed_at: &str) {
+    let tip = git_output(&pair.bare, &["rev-parse", "refs/heads/main"]);
+    svn(&pair, &["rm", "--quiet", "sub"]);
+    let revision = commit(&pair, "delete the directory");
+    for attempt in ["first", "second", "third"] {
+        let stats = pair
+            .engine
+            .run_sync_cycle()
+            .await
+            .unwrap_or_else(|error| panic!("{attempt} cycle: {error}"));
+        assert_eq!(
+            (stats.svn_to_git_count, stats.git_to_svn_count),
+            (0, 0),
+            "{attempt} cycle: Git has nothing to lose"
+        );
+        assert_eq!(
+            git_output(&pair.bare, &["rev-parse", "refs/heads/main"]),
+            tip,
+            "{attempt} cycle: the Git remote moved"
+        );
+        assert_eq!(
+            remote_entry(&pair, "sub"),
+            format!("160000 commit {pointed_at}"),
+            "{attempt} cycle: the submodule entry"
+        );
+        assert_eq!(
+            git_output(&pair.bridge, &["status", "--porcelain"]),
+            "",
+            "{attempt} cycle: the engine checkout is not clean"
+        );
+        assert!(pair.bridge.join("sub").is_dir(), "{attempt} cycle");
+        assert_eq!(get_head_sha(&pair.bridge), tip, "{attempt} cycle");
+        assert_eq!(
+            svn_youngest(&pair.svn_repo_root),
+            revision,
+            "{attempt} cycle"
+        );
+        assert_eq!(
+            pair.engine
+                .db()
+                .get_repo_watermark(&pair.repo_id)
+                .unwrap()
+                .0,
+            revision,
+            "{attempt} cycle: the revision is carried"
+        );
+    }
+
+    // Both directions still run.
+    put(&pair, "plain.txt", b"two\n");
+    commit(&pair, "edit after the deletion");
+    let stats = pair.engine.run_sync_cycle().await.expect("SVN to Git");
+    assert_eq!((stats.svn_to_git_count, stats.git_to_svn_count), (1, 0));
+    assert_eq!(
+        git_output(&pair.bare, &["show", "refs/heads/main:plain.txt"]),
+        "two"
+    );
+    assert_eq!(
+        remote_entry(&pair, "sub"),
+        format!("160000 commit {pointed_at}")
+    );
+    assert_eq!(git_output(&pair.bridge, &["status", "--porcelain"]), "");
+    developer_pull(&pair);
+    pair.developer_commit("from-git.txt", "from Git\n", "a Git commit after it");
+    developer_push(&pair);
+    let stats = pair.engine.run_sync_cycle().await.expect("Git to SVN");
+    assert_eq!((stats.svn_to_git_count, stats.git_to_svn_count), (0, 1));
+    let tree = svn_content_at(&pair, svn_youngest(&pair.svn_repo_root));
+    assert_eq!(tree["from-git.txt"], b"from Git\n");
+    assert!(!tree.keys().any(|path| path.starts_with("sub")));
+    assert_eq!(git_output(&pair.bridge, &["status", "--porcelain"]), "");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_svn_delete_of_a_directory_a_submodule_replaced_leaves_the_submodule() {
+    let (pair, pointed_at) = pair_with_skipped_submodule(
+        "gitlink-svn-own-dir-delete",
+        &[("sub/a.txt", b"a\n"), ("plain.txt", b"one\n")],
+        "sub",
+    )
+    .await;
+    svn_deletes_the_directory_a_submodule_replaced(pair, &pointed_at).await;
+}
+
+/// The same when the directory SVN held was empty, which Git never showed.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_svn_delete_of_an_empty_directory_a_submodule_replaced_leaves_the_submodule() {
+    let pair = pair("gitlink-svn-empty-dir-delete").await;
+    put(&pair, "plain.txt", b"one\n");
+    svn(&pair, &["mkdir", "--quiet", "sub"]);
+    commit(&pair, "seed from SVN with an empty directory");
+    sync_to_git(&pair, 1, "seed").await;
+    let pointed_at = skip_submodule_at(&pair, "sub").await;
+    svn_deletes_the_directory_a_submodule_replaced(pair, &pointed_at).await;
+}
+
 /// A Git edit to a file with `svn:keywords` lands in SVN and is verified against what
 /// SVN stores, with other keyword files in the tree untouched. The sides stay equal.
 #[tokio::test(flavor = "multi_thread")]
@@ -2456,4 +3143,120 @@ async fn an_svn_link_named_like_a_git_rules_file_stops_the_pair() {
             "{name}: the checkout is as it was"
         );
     }
+}
+
+/// A line-ending rule that a developer commits in Git after a CRLF file was
+/// stored, without renormalising the file. Git then reports the stored file
+/// as modified in every checkout although nobody changed it: its bytes are
+/// the committed bytes. That is not unpublished local work, so the pair keeps
+/// running: the rule reaches SVN, a later SVN edit of another file crosses
+/// with a commit that holds that file only, and the team's own renormalising
+/// commit crosses to SVN, which then holds LF.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_ending_rule_committed_in_git_over_a_stored_file_does_not_stop_the_pair() {
+    let pair = pair("content-eol-git-rule").await;
+    put(&pair, "windows.txt", b"one\r\ntwo\r\n");
+    put(&pair, "other.md", b"one\n");
+    commit(&pair, "a CRLF file");
+    sync_to_git(&pair, 1, "CRLF file").await;
+    let stored = git_output(&pair.bare, &["rev-parse", "refs/heads/main:windows.txt"]);
+
+    // The rule alone: the stored file is not renormalised.
+    developer_pull(&pair);
+    std::fs::write(pair.developer.join(".gitattributes"), "*.txt text eol=lf\n").unwrap();
+    git_cli(&pair.developer, &["add", ".gitattributes"]);
+    git_cli(
+        &pair.developer,
+        &["commit", "--quiet", "-m", "a line-ending rule"],
+    );
+    developer_push(&pair);
+    let stats = pair
+        .engine
+        .run_sync_cycle()
+        .await
+        .expect("the rule reaches SVN");
+    assert_eq!((stats.svn_to_git_count, stats.git_to_svn_count), (0, 1));
+    assert_remote_equals_svn(&pair, "rule from Git");
+    for attempt in ["first", "second"] {
+        let stats = pair
+            .engine
+            .run_sync_cycle()
+            .await
+            .unwrap_or_else(|error| panic!("{attempt} cycle after the rule: {error}"));
+        assert_eq!(
+            (stats.svn_to_git_count, stats.git_to_svn_count),
+            (0, 0),
+            "{attempt} cycle after the rule"
+        );
+    }
+    let head = svn_youngest(&pair.svn_repo_root);
+    assert_eq!(
+        svn_content_at(&pair, head)["windows.txt"],
+        b"one\r\ntwo\r\n"
+    );
+    assert_eq!(
+        svn_content_at(&pair, head)[".gitattributes"],
+        b"*.txt text eol=lf\n"
+    );
+
+    // An SVN edit of another file crosses, in a commit that holds it alone.
+    svn(&pair, &["update", "--quiet"]);
+    put(&pair, "other.md", b"one\ntwo\n");
+    commit(&pair, "edit the other file");
+    let stats = pair
+        .engine
+        .run_sync_cycle()
+        .await
+        .expect("the SVN edit crosses");
+    assert_eq!((stats.svn_to_git_count, stats.git_to_svn_count), (1, 0));
+    assert_eq!(
+        git_output(
+            &pair.bare,
+            &[
+                "diff-tree",
+                "--no-commit-id",
+                "--name-only",
+                "-r",
+                "refs/heads/main"
+            ]
+        ),
+        "other.md"
+    );
+    assert_eq!(
+        git_output(&pair.bare, &["rev-parse", "refs/heads/main:windows.txt"]),
+        stored,
+        "the stored file was not renormalised by the engine"
+    );
+    assert_remote_equals_svn(&pair, "SVN edit under the rule");
+    let head = svn_youngest(&pair.svn_repo_root);
+    assert_eq!(
+        svn_content_at(&pair, head)["windows.txt"],
+        b"one\r\ntwo\r\n"
+    );
+    assert_quiet(&pair, "SVN edit under the rule").await;
+
+    // A genuine change in the engine checkout is still unpublished local work.
+    std::fs::write(pair.bridge.join("windows.txt"), "one\r\nchanged\r\n").unwrap();
+    let error = pair.engine.run_sync_cycle().await.unwrap_err();
+    assert!(
+        matches!(&error, SyncError::HistoryBlocked { reason, .. } if reason == "local_dirty"),
+        "a modified file must be held: {error:?}"
+    );
+    std::fs::write(pair.bridge.join("windows.txt"), "one\r\ntwo\r\n").unwrap();
+    assert_quiet(&pair, "the checkout holds the committed bytes again").await;
+
+    // The team's renormalising commit crosses to SVN, which then holds LF.
+    developer_pull(&pair);
+    git_cli(&pair.developer, &["add", "--renormalize", "."]);
+    git_cli(
+        &pair.developer,
+        &["commit", "--quiet", "-m", "store LF line endings"],
+    );
+    developer_push(&pair);
+    sync_to_svn(&pair, 1, "renormalised in Git").await;
+    assert_eq!(
+        svn_content_at(&pair, svn_youngest(&pair.svn_repo_root))["windows.txt"],
+        b"one\ntwo\n"
+    );
+    assert_quiet(&pair, "renormalised in Git").await;
 }

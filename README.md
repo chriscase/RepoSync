@@ -69,6 +69,7 @@ reposync personal start --foreground
 
 - SVN client (`svn` CLI) installed
 - Git installed
+- `git-lfs` installed, if any pair has an LFS threshold or its Git repository uses Git LFS
 - Network access to both your SVN server and GitHub
 
 ### Install

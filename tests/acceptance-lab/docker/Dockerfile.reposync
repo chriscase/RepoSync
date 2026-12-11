@@ -57,7 +57,7 @@ RUN host="$(rustc -vV | sed -n 's/^host: //p')" \
 
 FROM ${DEBIAN_IMAGE} AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl git libssl3 sqlite3 subversion util-linux \
+      ca-certificates curl git git-lfs libssl3 sqlite3 subversion util-linux \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --create-home --home-dir /var/lib/reposync --shell /usr/sbin/nologin reposync
 COPY --from=rust /src/target/release/reposync-daemon /usr/local/bin/reposync-daemon

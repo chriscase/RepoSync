@@ -701,15 +701,23 @@ fn smudge_lfs_pointer(
     repo_root: &Path,
     pointer_content: &[u8],
     http_auth_token: Option<&str>,
+    hooks: bool,
 ) -> Result<Vec<u8>, String> {
     // The smudge downloads the object from the remote, so it carries the
     // credential a fetch uses; the origin URL holds none. The header is
     // limited to the origin of the checkout's `origin` remote, and the LFS
     // endpoint is pinned to the one the checkout's Git configuration gives
     // (by default the origin's own): a committed `.lfsconfig` cannot move it.
+    // Git LFS writes its hooks when it runs; a Team pair's checkout gets none
+    // (see [`NO_HOOKS_GIT_OPTIONS`]).
+    let args: Vec<&str> = if hooks {
+        vec!["lfs", "smudge"]
+    } else {
+        git_args_without_hooks(&["lfs", "smudge"])
+    };
     let mut command = crate::git::subprocess_auth::build_git_cli_command(
         repo_root,
-        &["lfs", "smudge"],
+        &args,
         crate::git::subprocess_auth::GitHttpAuth::for_workdir_origin(repo_root, http_auth_token)
             .as_ref(),
     );
@@ -766,7 +774,7 @@ pub fn resolve_lfs_pointer(
         return read_local_lfs_object(repo_root, &pointer.oid);
     }
 
-    let smudged = smudge_lfs_pointer(repo_root, pointer_content, http_auth_token)?;
+    let smudged = smudge_lfs_pointer(repo_root, pointer_content, http_auth_token, true)?;
 
     if smudged == pointer_content && !local_lfs_object_available(repo_root, &pointer.oid) {
         return Err(
@@ -874,6 +882,540 @@ pub fn require_committed_lfs_pointers(
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Team mode: readiness, verified hydration, upload
+// ---------------------------------------------------------------------------
+
+/// The largest LFS object a Team pair carries from Git to SVN.
+///
+/// The object is held in memory while its revision is prepared, as every
+/// other file of the commit is. A pointer that declares more is held with
+/// `lfs_object_too_large` before anything is downloaded.
+pub const TEAM_LFS_OBJECT_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// What the operator is told when the `git lfs` command cannot be run.
+pub const LFS_UNAVAILABLE_ADVICE: &str = "Install git-lfs on the RepoSync host (Debian or Ubuntu: `apt-get install git-lfs`; other systems: https://git-lfs.com) so that `git lfs version` works for the user RepoSync runs as. The pair retries on its next cycle";
+
+/// Git options that switch the Git LFS filter off for one command.
+///
+/// THE INVARIANT OF A TEAM PAIR'S CHECKOUT. No Git command the engine runs
+/// in the pair's checkout (the "bridge") turns a Git LFS pointer into its
+/// object. Every engine command that writes working-tree files (`git reset`,
+/// and any `git checkout` added later) is built with these options, so that:
+///
+/// * the command never contacts the LFS server, never downloads anything and
+///   cannot fail or stop half way because of an object, whatever the blob
+///   holds and whatever Git LFS itself would make of it;
+/// * a file under an LFS rule is written as the exact bytes of its blob. The
+///   working tree then holds, for such a path, either those bytes (after an
+///   engine reset or the library's clone) or the object's own bytes (after an
+///   SVN revision was written there, or after an import that smudged);
+/// * the bytes SVN receives never come from the working tree. They are read
+///   from the commit's blob, and a pointer is replaced by its object only by
+///   [`hydrate_verified_lfs_pointer`], explicitly, bounded by the size cap
+///   and proven against the pointer's `oid` and `size`.
+///
+/// Commands that only read the working tree or stage from it (`git status`,
+/// `git add`) run with the checkout's own filters: `git add` must turn an SVN
+/// file under an LFS rule into its pointer, and the clean filter only hashes
+/// and stores locally. `git status` reports both working-tree forms above as
+/// unchanged, because the clean filter returns pointer text as it is and
+/// turns the object's bytes into the pointer. Where the clean filter would
+/// rewrite the blob itself (a file stored whole under an LFS rule, or pointer
+/// text padded beyond what Git LFS reads), Git may report the untouched file
+/// as modified; [`status_is_only_stored_bytes`] recognises that, as it does
+/// for a line-ending rule over a file stored with other line endings, without
+/// running any filter.
+///
+/// Why these three settings and not `GIT_LFS_SKIP_SMUDGE` or Git LFS's
+/// `--skip` filters: in skip mode Git LFS writes the pointer re-encoded in
+/// its own form, which differs from a blob that holds any other form, and
+/// the outcome would depend on the installed Git LFS. An empty
+/// `filter.lfs.process` makes Git run neither direction of the filter for
+/// the command, so the bytes written are the blob's. `filter.lfs.required`
+/// must then be false, or Git refuses to write the file at all.
+pub const NO_LFS_SMUDGE_GIT_OPTIONS: [&str; 6] = [
+    "-c",
+    "filter.lfs.smudge=",
+    "-c",
+    "filter.lfs.process=",
+    "-c",
+    "filter.lfs.required=false",
+];
+
+/// Git options with which no local hook runs and Git LFS writes none.
+///
+/// Git LFS installs its four hooks (pre-push, post-checkout, post-commit,
+/// post-merge) whenever it runs in a repository, also as the clean filter of a
+/// `git add` or a `git status`, and writes them to `core.hooksPath` when that
+/// is set: a directory that may be shared by every pair on the host. A Team
+/// pair needs none of them (it uploads its objects itself and its push runs no
+/// hook), so every engine command in the pair's checkout that can start Git LFS
+/// carries these options: with a hooks path under which no file can exist, Git
+/// LFS writes nothing and Git runs nothing.
+pub const NO_HOOKS_GIT_OPTIONS: [&str; 2] = [
+    "-c",
+    if cfg!(windows) {
+        "core.hooksPath=NUL"
+    } else {
+        "core.hooksPath=/dev/null"
+    },
+];
+
+/// `args` for `git`, preceded by [`NO_HOOKS_GIT_OPTIONS`].
+pub fn git_args_without_hooks<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut all: Vec<&'a str> = NO_HOOKS_GIT_OPTIONS.to_vec();
+    all.extend_from_slice(args);
+    all
+}
+
+/// `args` for `git`, preceded by [`NO_LFS_SMUDGE_GIT_OPTIONS`].
+pub fn git_args_without_lfs_smudge<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut all: Vec<&'a str> = NO_LFS_SMUDGE_GIT_OPTIONS.to_vec();
+    all.extend_from_slice(args);
+    all
+}
+
+/// Whether the `git lfs` command runs: `git lfs version` answers. `Err` carries
+/// the reason in words. `search_path`, when given, replaces `PATH` for the probe.
+fn git_lfs_runs(repo_root: &Path, search_path: Option<&std::ffi::OsStr>) -> Result<(), String> {
+    let mut probe = Command::new("git");
+    probe.args(["lfs", "version"]).current_dir(repo_root);
+    if let Some(path) = search_path {
+        probe.env("PATH", path);
+    }
+    match probe.output() {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => Err(format!(
+            "`git lfs version` failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+        Err(error) => Err(format!("`git lfs version` could not be run: {error}")),
+    }
+}
+
+/// Make sure Git LFS can be used in the checkout at `repo_root`.
+///
+/// `git lfs version` must run, and the checkout must have its own LFS
+/// clean and smudge filters, which are added when they are missing. Only the
+/// filters are configured (`git lfs install --local --skip-repo`, or the same
+/// four settings written directly when that fails): no hook is written, here
+/// or in a shared `core.hooksPath` directory. A Team pair uploads its objects
+/// itself before each push and pushes without hooks. `Err` carries the reason
+/// in words. Nothing else is changed.
+///
+/// `search_path`, when given, replaces `PATH` for the `git lfs version`
+/// probe alone.
+pub fn ensure_bridge_lfs(
+    repo_root: &Path,
+    search_path: Option<&std::ffi::OsStr>,
+) -> Result<(), String> {
+    git_lfs_runs(repo_root, search_path)?;
+    if repo_lfs_ready(repo_root).is_ok() {
+        return Ok(());
+    }
+    // `--skip-repo` leaves the repository's hooks alone: plain `git lfs
+    // install --local` writes four hooks, into a shared `core.hooksPath`
+    // directory when one is configured, where they would run for every pair.
+    let installed = Command::new("git")
+        .args(NO_HOOKS_GIT_OPTIONS)
+        .args(["lfs", "install", "--local", "--skip-repo"])
+        .current_dir(repo_root)
+        .output()
+        .map_err(|error| format!("git lfs install could not be run: {error}"))
+        .and_then(|output| {
+            if output.status.success() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "git lfs install failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ))
+            }
+        });
+    if installed.is_err() || repo_lfs_ready(repo_root).is_err() {
+        let install = installed
+            .err()
+            .unwrap_or_else(|| "git lfs install left the checkout without filters".to_string());
+        info!(path = %repo_root.display(), reason = %install, "git lfs install did not configure the filters; writing them directly");
+        for (key, value) in [
+            ("filter.lfs.clean", "git-lfs clean -- %f"),
+            ("filter.lfs.smudge", "git-lfs smudge -- %f"),
+            ("filter.lfs.process", "git-lfs filter-process"),
+            ("filter.lfs.required", "true"),
+        ] {
+            let output = Command::new("git")
+                .args(["config", "--local", key, value])
+                .current_dir(repo_root)
+                .output()
+                .map_err(|error| format!("{install}; git config could not be run: {error}"))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "{install}; the Git LFS filters could not be configured either: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+        }
+    }
+    repo_lfs_ready(repo_root).map(|_| ())
+}
+
+/// The three `version` lines Git LFS accepts at the head of a pointer: the
+/// current one and the two from before its public release.
+const LFS_POINTER_VERSION_LINES: [&[u8]; 3] = [
+    b"version https://git-lfs.github.com/spec/v1",
+    b"version https://hawser.github.com/spec/v1",
+    b"version http://git-media.io/v/2",
+];
+
+/// How many leading bytes of a blob Git LFS reads to decide whether the blob
+/// is a pointer.
+const LFS_POINTER_DECISION_BYTES: usize = 1024;
+
+/// Whether `content` begins with one of the `version` lines of a Git LFS
+/// pointer. Text that does is never written to SVN from a path with a filter
+/// unless it is a complete pointer whose object was proven.
+pub fn begins_like_lfs_pointer(content: &[u8]) -> bool {
+    LFS_POINTER_VERSION_LINES
+        .iter()
+        .any(|line| content.starts_with(line))
+}
+
+/// Whether Git LFS could read `content` as a pointer at all.
+///
+/// This is the first test Git LFS itself applies, and nothing more: one of
+/// the words `git-media`, `hawser` or `git-lfs` appears in the bytes it reads.
+/// `false` means Git LFS passes the blob through unchanged under any rule.
+/// `true` decides nothing: [`git_lfs_reads_as_pointer`] asks Git LFS.
+pub fn may_be_lfs_pointer(content: &[u8]) -> bool {
+    let head = &content[..content.len().min(LFS_POINTER_DECISION_BYTES)];
+    [&b"git-media"[..], b"hawser", b"git-lfs"]
+        .iter()
+        .any(|word| head.windows(word.len()).any(|window| window == *word))
+}
+
+/// Whether Git LFS itself reads `content` as a pointer, that is, whether its
+/// smudge filter would replace a blob with these bytes by an object.
+///
+/// The answer is Git LFS's own (`git lfs pointer --check`), not a copy of its
+/// parser: it accepts forms this crate does not treat as pointers (the
+/// pre-release `version` lines, a missing final newline, carriage returns,
+/// blank lines, a size written with leading zeros, extension lines). The same
+/// leading bytes Git LFS's filter reads are given to it. An empty blob is not
+/// a pointer to anything.
+///
+/// Nothing is installed or changed in the repository. `Err` when Git LFS
+/// cannot be asked; `search_path`, when given, replaces `PATH` for the probe
+/// that finds that out.
+pub fn git_lfs_reads_as_pointer(
+    repo_root: &Path,
+    content: &[u8],
+    search_path: Option<&std::ffi::OsStr>,
+) -> Result<bool, String> {
+    if content.is_empty() || !may_be_lfs_pointer(content) {
+        return Ok(false);
+    }
+    // Without the command, `git lfs pointer` exits 1 like "not a pointer".
+    git_lfs_runs(repo_root, search_path)?;
+    let head = &content[..content.len().min(LFS_POINTER_DECISION_BYTES)];
+    let mut file = tempfile::NamedTempFile::new()
+        .map_err(|error| format!("a temporary file could not be created: {error}"))?;
+    file.write_all(head)
+        .and_then(|()| file.flush())
+        .map_err(|error| format!("a temporary file could not be written: {error}"))?;
+    let output = Command::new("git")
+        .args(NO_HOOKS_GIT_OPTIONS)
+        .args(["lfs", "pointer", "--check", "--file"])
+        .arg(file.path())
+        .current_dir(repo_root)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| format!("`git lfs pointer --check` could not be run: {error}"))?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        other => Err(format!(
+            "`git lfs pointer --check` ended with {other:?}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+    }
+}
+
+/// The pointer `content` is, when it is exactly the text Git LFS writes for an
+/// object: the version line, a lower-case SHA-256 `oid` and a `size`, and
+/// nothing else. A pointer that is cut short, carries other lines or names an
+/// `oid` of another form is not one.
+pub fn canonical_lfs_pointer(content: &[u8]) -> Option<LfsPointer> {
+    if content.len() > 512 {
+        return None;
+    }
+    let pointer = parse_lfs_pointer(content)?;
+    if pointer.oid.len() != 64
+        || !pointer
+            .oid
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let canonical = format!(
+        "{LFS_POINTER_PREFIX}oid sha256:{}\nsize {}\n",
+        pointer.oid, pointer.size
+    );
+    (content == canonical.as_bytes()).then_some(pointer)
+}
+
+/// Why the object of an LFS pointer could not be given to SVN.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LfsHydrateError {
+    /// The object could not be obtained from the local store or the remote.
+    Missing(String),
+    /// Bytes were obtained and are not the ones the pointer names.
+    Mismatch(String),
+    /// The pointer declares more than [`TEAM_LFS_OBJECT_MAX_BYTES`].
+    TooLarge { size: u64, max: u64 },
+}
+
+fn object_matches_pointer(bytes: &[u8], pointer: &LfsPointer) -> Result<(), String> {
+    use sha2::Digest;
+    if bytes.len() as u64 != pointer.size {
+        return Err(format!(
+            "the object is {} bytes and the pointer says {}",
+            bytes.len(),
+            pointer.size
+        ));
+    }
+    let oid = hex::encode(sha2::Sha256::digest(bytes));
+    if oid != pointer.oid {
+        return Err(format!(
+            "the object's SHA-256 is {oid} and the pointer says {}",
+            pointer.oid
+        ));
+    }
+    Ok(())
+}
+
+/// The bytes an LFS pointer stands for, proven against the pointer.
+///
+/// The object is read from the checkout's local store or downloaded from the
+/// remote with `git lfs smudge`. Either way its length and SHA-256 must be
+/// the pointer's `size` and `oid` before it is returned: a local copy is not
+/// trusted unread, and one that does not match is removed and fetched again.
+/// The remote and the Git history are only read.
+pub fn hydrate_verified_lfs_pointer(
+    repo_root: &Path,
+    pointer_content: &[u8],
+    http_auth_token: Option<&str>,
+    max_bytes: u64,
+) -> Result<Vec<u8>, LfsHydrateError> {
+    let pointer = canonical_lfs_pointer(pointer_content).ok_or_else(|| {
+        LfsHydrateError::Mismatch("the blob is not a complete Git LFS pointer".to_string())
+    })?;
+    if pointer.size > max_bytes {
+        return Err(LfsHydrateError::TooLarge {
+            size: pointer.size,
+            max: max_bytes,
+        });
+    }
+    if local_lfs_object_available(repo_root, &pointer.oid) {
+        let path = local_lfs_object_path(repo_root, &pointer.oid);
+        let usable = std::fs::metadata(&path).is_ok_and(|meta| meta.len() == pointer.size);
+        if usable {
+            if let Ok(bytes) = std::fs::read(&path) {
+                if object_matches_pointer(&bytes, &pointer).is_ok() {
+                    return Ok(bytes);
+                }
+            }
+        }
+        // A damaged cache entry would be served again by the smudge below.
+        info!(oid = %pointer.oid, "removing a local LFS object that does not match its name");
+        std::fs::remove_file(&path).map_err(|error| {
+            LfsHydrateError::Mismatch(format!(
+                "the local copy of the object is damaged and could not be removed: {error}"
+            ))
+        })?;
+    }
+    let smudged = smudge_lfs_pointer(repo_root, pointer_content, http_auth_token, false)
+        .map_err(LfsHydrateError::Missing)?;
+    if smudged == pointer_content {
+        return Err(LfsHydrateError::Missing(
+            "git lfs smudge returned the pointer itself: the object was not downloaded".to_string(),
+        ));
+    }
+    object_matches_pointer(&smudged, &pointer).map_err(LfsHydrateError::Mismatch)?;
+    Ok(smudged)
+}
+
+/// Upload the named LFS objects from the checkout's local store to `remote`.
+///
+/// Runs `git lfs push --object-id`, which asks the server which of the
+/// objects it lacks and uploads those. Repeating it uploads nothing. The
+/// command carries the pair's token, limited to the remote's origin, with the
+/// LFS endpoint pinned as for every other command.
+pub fn push_lfs_objects(
+    repo_root: &Path,
+    remote: &str,
+    oids: &[String],
+    http_auth_token: Option<&str>,
+) -> Result<(), String> {
+    if oids.is_empty() {
+        return Ok(());
+    }
+    let mut args = git_args_without_hooks(&["lfs", "push", "--object-id", remote]);
+    args.extend(oids.iter().map(String::as_str));
+    let mut command = crate::git::subprocess_auth::build_git_cli_command(
+        repo_root,
+        &args,
+        crate::git::subprocess_auth::GitHttpAuth::for_workdir_push_remote(
+            repo_root,
+            remote,
+            http_auth_token,
+        )
+        .as_ref(),
+    );
+    let output = command
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| format!("git lfs push could not be run: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git lfs push failed (exit {}): {}",
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+/// The value of the `filter` attribute for each path, read from the checkout
+/// at `repo_root` (its working-tree attribute files). A path with no such
+/// attribute is left out.
+pub fn checkout_filter_attributes(
+    repo_root: &Path,
+    paths: &[String],
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut filters = std::collections::BTreeMap::new();
+    if paths.is_empty() {
+        return Ok(filters);
+    }
+    let mut input = Vec::new();
+    for path in paths {
+        input.extend_from_slice(path.as_bytes());
+        input.push(0);
+    }
+    let mut stdin = tempfile::tempfile().map_err(|error| error.to_string())?;
+    stdin
+        .write_all(&input)
+        .and_then(|()| std::io::Seek::rewind(&mut stdin))
+        .map_err(|error| error.to_string())?;
+    let output = Command::new("git")
+        .args(["check-attr", "-z", "--stdin", "filter"])
+        .current_dir(repo_root)
+        .stdin(std::process::Stdio::from(stdin))
+        .output()
+        .map_err(|error| format!("git check-attr could not be run: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git check-attr failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let fields: Vec<&[u8]> = output.stdout.split(|byte| *byte == 0).collect();
+    if fields.len() % 3 != 1 || fields.len() / 3 != paths.len() {
+        return Err("git check-attr gave an incomplete answer".to_string());
+    }
+    for (record, path) in fields.as_chunks::<3>().0.iter().zip(paths) {
+        if record[0] != path.as_bytes() || record[1] != b"filter" {
+            return Err("git check-attr answered for another path".to_string());
+        }
+        let value = String::from_utf8_lossy(record[2]).into_owned();
+        if value != "unspecified" {
+            filters.insert(path.clone(), value);
+        }
+    }
+    Ok(filters)
+}
+
+/// Whether everything `git status --porcelain -z` reports in the checkout at
+/// `repo_root` is a tracked file that holds exactly its committed bytes.
+///
+/// `git status` compares a working file with its blob through the
+/// conversions the path's attributes ask for (a Git LFS or other clean
+/// filter, a `text` or `eol` rule, `core.autocrlf`). When a rule comes into
+/// force over a file that was stored without it, the conversion's output is
+/// not the blob: a file Git stores whole under an LFS rule, pointer text of a
+/// form the clean filter rewrites, a file stored with CRLF under a later
+/// `eol=lf` rule. Git then reports the file as modified in every checkout,
+/// although nobody changed it, and whether it does so in this checkout
+/// depends on what its stat cache happens to hold (an entry written in the
+/// same second as the index is compared by content, an older one is not).
+///
+/// Such an entry is not a local change, and this is decided from the bytes
+/// alone, without running any filter and whatever the stat cache holds: the
+/// entry is ` M` (the index holds what `HEAD` holds), and the working file is
+/// a regular file holding exactly the bytes of the committed blob with the
+/// committed executable bit. A file with any other byte, another executable
+/// bit, a staged change, an untracked file, a deletion or a type change
+/// makes this `false`.
+pub fn status_is_only_stored_bytes(repo_root: &Path, status_z: &[u8]) -> bool {
+    let mut paths = Vec::new();
+    for entry in status_z.split(|byte| *byte == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let Some(path) = entry.strip_prefix(b" M ") else {
+            return false;
+        };
+        let Ok(path) = std::str::from_utf8(path) else {
+            return false;
+        };
+        paths.push(path.to_string());
+    }
+    if paths.is_empty() {
+        return false;
+    }
+    let Ok(repo) = git2::Repository::open(repo_root) else {
+        return false;
+    };
+    let Ok(tree) = repo.head().and_then(|head| head.peel_to_tree()) else {
+        return false;
+    };
+    // Where the checkout cannot hold the executable bit Git does not compare it.
+    let compares_mode = repo
+        .config()
+        .and_then(|config| config.get_bool("core.fileMode"))
+        .unwrap_or(true);
+    paths.iter().all(|path| {
+        let Ok(entry) = tree.get_path(Path::new(path)) else {
+            return false;
+        };
+        if !matches!(entry.filemode(), 0o100644 | 0o100755) {
+            return false;
+        }
+        let Ok(blob) = repo.find_blob(entry.id()) else {
+            return false;
+        };
+        let file = repo_root.join(path);
+        let Ok(meta) = std::fs::symlink_metadata(&file) else {
+            return false;
+        };
+        if !meta.is_file() || meta.len() != blob.content().len() as u64 {
+            return false;
+        }
+        #[cfg(unix)]
+        if compares_mode {
+            use std::os::unix::fs::PermissionsExt;
+            let executable = meta.permissions().mode() & 0o100 != 0;
+            if executable != (entry.filemode() == 0o100755) {
+                return false;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = compares_mode;
+        std::fs::read(&file).is_ok_and(|bytes| bytes == blob.content())
+    })
 }
 
 /// Store a large file as an LFS object and return the pointer content.
@@ -1374,6 +1916,390 @@ mod tests {
         install_lfs_hooks(repo).unwrap();
         let clean = repo_lfs_ready(repo).unwrap();
         assert!(clean.contains("git-lfs"), "{clean}");
+    }
+
+    #[test]
+    fn test_canonical_lfs_pointer_accepts_only_the_exact_text() {
+        let pointer = create_lfs_pointer(b"payload");
+        let parsed = canonical_lfs_pointer(pointer.as_bytes()).unwrap();
+        assert_eq!(parsed.size, 7);
+        // Cut short, extended, or with an oid in another form: not a pointer.
+        assert!(canonical_lfs_pointer(&pointer.as_bytes()[..pointer.len() - 1]).is_none());
+        assert!(canonical_lfs_pointer(format!("{pointer}ext-0 x\n").as_bytes()).is_none());
+        assert!(canonical_lfs_pointer(pointer.to_uppercase().as_bytes()).is_none());
+        assert!(canonical_lfs_pointer(
+            b"version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 1\n"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn test_hydrate_verifies_the_local_object_and_refuses_an_oversized_pointer() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        let payload = b"verified payload";
+        let pointer = create_lfs_pointer(payload);
+        let oid = parse_lfs_pointer(pointer.as_bytes()).unwrap().oid;
+        let object = local_lfs_object_path(dir.path(), &oid);
+        std::fs::create_dir_all(object.parent().unwrap()).unwrap();
+        std::fs::write(&object, payload).unwrap();
+        assert_eq!(
+            hydrate_verified_lfs_pointer(dir.path(), pointer.as_bytes(), None, 1024).unwrap(),
+            payload
+        );
+        assert_eq!(
+            hydrate_verified_lfs_pointer(dir.path(), pointer.as_bytes(), None, 4),
+            Err(LfsHydrateError::TooLarge { size: 16, max: 4 })
+        );
+        // A local copy with other bytes of the same length is not returned: it
+        // is removed, and with no remote to ask the object is missing.
+        std::fs::write(&object, b"tampered payload").unwrap();
+        assert!(matches!(
+            hydrate_verified_lfs_pointer(dir.path(), pointer.as_bytes(), None, 1024),
+            Err(LfsHydrateError::Missing(_) | LfsHydrateError::Mismatch(_))
+        ));
+        assert!(!object.exists());
+        assert!(matches!(
+            hydrate_verified_lfs_pointer(dir.path(), b"not a pointer", None, 1024),
+            Err(LfsHydrateError::Mismatch(_))
+        ));
+    }
+
+    #[test]
+    fn test_ensure_bridge_lfs_installs_filters_and_names_a_missing_git_lfs() {
+        if !git_lfs_available_for_test("test_ensure_bridge_lfs") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        assert!(Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success());
+        // A PATH that holds nothing: `git lfs` is not a command there.
+        let empty = tempfile::tempdir().unwrap();
+        let git = String::from_utf8(
+            Command::new("sh")
+                .args(["-c", "command -v git"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(git.trim(), empty.path().join("git")).unwrap();
+        let refused = ensure_bridge_lfs(dir.path(), Some(empty.path().as_os_str())).unwrap_err();
+        assert!(refused.contains("git lfs version"), "{refused}");
+        assert!(repo_lfs_ready(dir.path()).is_err(), "nothing was installed");
+
+        ensure_bridge_lfs(dir.path(), None).unwrap();
+        assert!(repo_lfs_ready(dir.path()).unwrap().contains("git-lfs"));
+        // A hook of another tool stops `git lfs install`; the filters still arrive.
+        let other = tempfile::tempdir().unwrap();
+        assert!(Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(other.path())
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(
+            other.path().join(".git/hooks/pre-push"),
+            "#!/bin/sh\nexit 0\n",
+        )
+        .unwrap();
+        ensure_bridge_lfs(other.path(), None).unwrap();
+        assert!(repo_lfs_ready(other.path()).is_ok());
+        assert_eq!(
+            std::fs::read_to_string(other.path().join(".git/hooks/pre-push")).unwrap(),
+            "#!/bin/sh\nexit 0\n"
+        );
+    }
+
+    #[test]
+    fn test_git_lfs_decides_which_forms_are_pointers() {
+        if !git_lfs_available_for_test("test_git_lfs_decides_which_forms_are_pointers") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let oid = "a".repeat(64);
+        let v1 = "version https://git-lfs.github.com/spec/v1";
+        let reads =
+            |text: &str| git_lfs_reads_as_pointer(dir.path(), text.as_bytes(), None).unwrap();
+        // The form Git LFS writes, and forms it accepts that this crate does
+        // not treat as pointers.
+        let canonical = format!("{v1}\noid sha256:{oid}\nsize 12\n");
+        assert!(reads(&canonical));
+        assert!(canonical_lfs_pointer(canonical.as_bytes()).is_some());
+        let mut padded = canonical.clone();
+        padded.push_str(&"\n".repeat(3000));
+        for accepted in [
+            format!("version https://hawser.github.com/spec/v1\noid sha256:{oid}\nsize 12\n"),
+            format!("version http://git-media.io/v/2\noid sha256:{oid}\nsize 12\n"),
+            format!("{v1}\noid sha256:{oid}\nsize 12"),
+            format!("{v1}\r\noid sha256:{oid}\r\nsize 12\r\n"),
+            format!("{v1}\noid sha256:{oid}\nsize 12\n\n"),
+            format!("\n{v1}\noid sha256:{oid}\nsize 12\n"),
+            format!("{v1}\noid sha256:{oid}\nsize 012\n"),
+            format!("{v1}\next-0-other sha256:{oid}\noid sha256:{oid}\nsize 12\n"),
+            padded,
+        ] {
+            assert!(
+                reads(&accepted),
+                "Git LFS reads this as a pointer: {accepted:?}"
+            );
+            assert!(may_be_lfs_pointer(accepted.as_bytes()));
+            assert!(
+                canonical_lfs_pointer(accepted.as_bytes()).is_none(),
+                "{accepted:?}"
+            );
+        }
+        // Text Git LFS passes through unchanged.
+        for refused in [
+            format!("{v1}\noid sha256:abc\nsize 1\n"),
+            format!("{v1}\noid sha256:{oid}\n"),
+            format!("{v1}\noid sha256:{oid}\nsize 12\nother line\n"),
+            "install git-lfs to read this file\n".to_string(),
+            "plain text\n".to_string(),
+            String::new(),
+        ] {
+            assert!(!reads(&refused), "{refused:?}");
+        }
+        assert!(may_be_lfs_pointer(b"install git-lfs to read this file\n"));
+        assert!(!may_be_lfs_pointer(b"plain text\n"));
+        assert!(!may_be_lfs_pointer(b""));
+        // Only the bytes Git LFS reads decide.
+        let mut late = vec![b'x'; 2000];
+        late.extend_from_slice(b"git-lfs");
+        assert!(!may_be_lfs_pointer(&late));
+        assert!(begins_like_lfs_pointer(canonical.as_bytes()));
+        assert!(begins_like_lfs_pointer(
+            b"version https://hawser.github.com/spec/v1\noid"
+        ));
+        assert!(!begins_like_lfs_pointer(
+            b"\nversion https://git-lfs.github.com/spec/v1\n"
+        ));
+    }
+
+    fn lfs_test_git(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    #[test]
+    fn test_ensure_bridge_lfs_writes_no_hooks_also_into_a_shared_hooks_directory() {
+        if !git_lfs_available_for_test("test_ensure_bridge_lfs_writes_no_hooks") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        lfs_test_git(dir.path(), &["init", "--quiet"]);
+        ensure_bridge_lfs(dir.path(), None).unwrap();
+        assert!(repo_lfs_ready(dir.path()).is_ok());
+        for hook in ["pre-push", "post-checkout", "post-commit", "post-merge"] {
+            assert!(!dir.path().join(".git/hooks").join(hook).exists(), "{hook}");
+        }
+        let shared = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        lfs_test_git(other.path(), &["init", "--quiet"]);
+        lfs_test_git(
+            other.path(),
+            &["config", "core.hooksPath", shared.path().to_str().unwrap()],
+        );
+        ensure_bridge_lfs(other.path(), None).unwrap();
+        assert!(repo_lfs_ready(other.path()).is_ok());
+        assert_eq!(std::fs::read_dir(shared.path()).unwrap().count(), 0);
+    }
+
+    /// A reset with [`NO_LFS_SMUDGE_GIT_OPTIONS`] writes each blob's own bytes
+    /// whatever Git LFS would make of it and although no object exists, and
+    /// `git status` stays clean.
+    #[test]
+    fn test_a_reset_without_the_lfs_filter_writes_blob_bytes_and_stays_clean() {
+        if !git_lfs_available_for_test("test_a_reset_without_the_lfs_filter") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        lfs_test_git(repo, &["init", "--quiet"]);
+        std::fs::write(repo.join(".gitattributes"), "*.bin filter=lfs -text\n").unwrap();
+        lfs_test_git(repo, &["add", "."]);
+        lfs_test_git(repo, &["commit", "--quiet", "-m", "rule"]);
+        let oid = "b".repeat(64);
+        let forms = [
+            (
+                "canonical.bin",
+                format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 3221225472\n"),
+            ),
+            (
+                "hawser.bin",
+                format!("version https://hawser.github.com/spec/v1\noid sha256:{oid}\nsize 12\n"),
+            ),
+            (
+                "crlf.bin",
+                format!("version https://git-lfs.github.com/spec/v1\r\noid sha256:{oid}\r\nsize 12\r\n"),
+            ),
+            (
+                "nonl.bin",
+                format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 12"),
+            ),
+        ];
+        for (name, text) in &forms {
+            std::fs::write(repo.join(name), text).unwrap();
+        }
+        // Stored as they are: no filter yet.
+        lfs_test_git(repo, &["add", "."]);
+        lfs_test_git(repo, &["commit", "--quiet", "-m", "pointers"]);
+        let tip = lfs_test_git(repo, &["rev-parse", "HEAD"]);
+        lfs_test_git(repo, &["reset", "--quiet", "--hard", "HEAD~1"]);
+        ensure_bridge_lfs(repo, None).unwrap();
+
+        // With the filter on, the reset fails: no object can be had.
+        let smudging = Command::new("git")
+            .args(["reset", "--hard", tip.trim()])
+            .current_dir(repo)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .unwrap();
+        assert!(
+            !smudging.status.success(),
+            "the fixture needs a failing smudge"
+        );
+        lfs_test_git(repo, &["reset", "--quiet", "--hard", "HEAD"]);
+        lfs_test_git(repo, &["clean", "--quiet", "-fd"]);
+
+        let args = git_args_without_lfs_smudge(&["reset", "--quiet", "--hard", tip.trim()]);
+        lfs_test_git(repo, &args);
+        for (name, text) in &forms {
+            assert_eq!(
+                &std::fs::read_to_string(repo.join(name)).unwrap(),
+                text,
+                "{name}"
+            );
+        }
+        assert_eq!(lfs_test_git(repo, &["status", "--porcelain"]), "");
+        // Also when Git compares the files' content again.
+        for (name, text) in &forms {
+            std::fs::write(repo.join(name), text).unwrap();
+        }
+        assert_eq!(lfs_test_git(repo, &["status", "--porcelain"]), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_stored_bytes_status_compares_bytes_and_the_executable_bit() {
+        use std::os::unix::fs::PermissionsExt;
+        if !git_lfs_available_for_test("test_stored_bytes_status") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        lfs_test_git(repo, &["init", "--quiet"]);
+        std::fs::write(repo.join("whole.bin"), b"stored whole\n").unwrap();
+        std::fs::write(repo.join("plain.txt"), b"plain\n").unwrap();
+        lfs_test_git(repo, &["add", "."]);
+        lfs_test_git(repo, &["commit", "--quiet", "-m", "files"]);
+        ensure_bridge_lfs(repo, None).unwrap();
+        std::fs::write(repo.join(".gitattributes"), "*.bin filter=lfs -text\n").unwrap();
+        lfs_test_git(repo, &["add", ".gitattributes"]);
+        lfs_test_git(repo, &["commit", "--quiet", "-m", "rule"]);
+        // Written again so that Git compares it: the clean filter makes a
+        // pointer of it, which is not the blob.
+        std::fs::write(repo.join("whole.bin"), b"stored whole\n").unwrap();
+        let status = || {
+            Command::new("git")
+                .args(["status", "--porcelain", "-z", "--untracked-files=all"])
+                .current_dir(repo)
+                .output()
+                .unwrap()
+                .stdout
+        };
+        assert_eq!(status(), b" M whole.bin\0");
+        assert!(status_is_only_stored_bytes(repo, &status()));
+        // The same bytes with another executable bit are a change.
+        std::fs::set_permissions(
+            repo.join("whole.bin"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        assert_eq!(status(), b" M whole.bin\0");
+        assert!(!status_is_only_stored_bytes(repo, &status()));
+        std::fs::set_permissions(
+            repo.join("whole.bin"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(status_is_only_stored_bytes(repo, &status()));
+        // Other bytes, or any other entry, are local work.
+        std::fs::write(repo.join("whole.bin"), b"stored whale\n").unwrap();
+        assert!(!status_is_only_stored_bytes(repo, &status()));
+        std::fs::write(repo.join("whole.bin"), b"stored whole\n").unwrap();
+        std::fs::write(repo.join("plain.txt"), b"edited\n").unwrap();
+        assert!(!status_is_only_stored_bytes(repo, &status()));
+        assert!(!status_is_only_stored_bytes(repo, b""));
+    }
+
+    /// A line-ending rule over a file stored with other line endings: Git
+    /// reports the untouched file as modified, and only its bytes decide.
+    #[test]
+    fn test_stored_bytes_status_under_a_line_ending_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        lfs_test_git(repo, &["init", "--quiet"]);
+        lfs_test_git(repo, &["config", "core.autocrlf", "false"]);
+        std::fs::write(repo.join("windows.txt"), b"one\r\ntwo\r\n").unwrap();
+        std::fs::write(repo.join("unix.txt"), b"one\ntwo\n").unwrap();
+        lfs_test_git(repo, &["add", "."]);
+        lfs_test_git(repo, &["commit", "--quiet", "-m", "files"]);
+        std::fs::write(repo.join(".gitattributes"), "*.txt text eol=lf\n").unwrap();
+        lfs_test_git(repo, &["add", ".gitattributes"]);
+        lfs_test_git(repo, &["commit", "--quiet", "-m", "rule"]);
+        let status = || {
+            Command::new("git")
+                .args(["status", "--porcelain", "-z", "--untracked-files=all"])
+                .current_dir(repo)
+                .output()
+                .unwrap()
+                .stdout
+        };
+        // Written again so that Git compares the content whatever its stat
+        // cache held: staged under the rule the file would lose its CRs.
+        std::fs::write(repo.join("windows.txt"), b"one\r\ntwo\r\n").unwrap();
+        assert_eq!(status(), b" M windows.txt\0");
+        assert!(status_is_only_stored_bytes(repo, &status()));
+        // The form the rule asks for is not what is committed: a change.
+        std::fs::write(repo.join("windows.txt"), b"one\ntwo\n").unwrap();
+        assert_eq!(status(), b" M windows.txt\0");
+        assert!(!status_is_only_stored_bytes(repo, &status()));
+        // An edit that keeps the length is a change too.
+        std::fs::write(repo.join("windows.txt"), b"one\r\ntwa\r\n").unwrap();
+        assert_eq!(status(), b" M windows.txt\0");
+        assert!(!status_is_only_stored_bytes(repo, &status()));
+        std::fs::write(repo.join("windows.txt"), b"one\r\ntwo\r\n").unwrap();
+        assert!(status_is_only_stored_bytes(repo, &status()));
+        // Another file really edited, a staged change, an untracked file, a
+        // deletion: each is local work beside the untouched file.
+        std::fs::write(repo.join("unix.txt"), b"one\nedited\n").unwrap();
+        assert!(!status_is_only_stored_bytes(repo, &status()));
+        lfs_test_git(repo, &["add", "unix.txt"]);
+        assert!(!status_is_only_stored_bytes(repo, &status()));
+        lfs_test_git(repo, &["reset", "--quiet", "--hard", "HEAD"]);
+        std::fs::write(repo.join("stray.txt"), b"stray\n").unwrap();
+        assert!(!status_is_only_stored_bytes(repo, &status()));
+        std::fs::remove_file(repo.join("stray.txt")).unwrap();
+        std::fs::remove_file(repo.join("unix.txt")).unwrap();
+        assert!(!status_is_only_stored_bytes(repo, &status()));
     }
 
     #[test]

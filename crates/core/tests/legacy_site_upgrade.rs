@@ -779,7 +779,15 @@ fn verified_proof(
 /// again. A developer ported it to SVN by hand, and the company later
 /// changed the same file.
 fn strand_a_team_commit(site: &Site, pair: &str) -> String {
-    let stranded = site.git_commit(pair, "shared.txt", "team version\n");
+    // The message names the pair. The branches still share their parent here,
+    // so the same change with the same message made within one second would
+    // be the same commit on each of them.
+    let stranded = site.git_commit_with_message(
+        pair,
+        "shared.txt",
+        "team version\n",
+        &format!("team change to shared.txt on {pair}"),
+    );
     site.svn_commit(pair, "other.txt", &format!("company {pair}\n"));
     site.legacy_cycle_git_half_fails(pair);
     site.svn_commit(pair, "shared.txt", "team version\n");

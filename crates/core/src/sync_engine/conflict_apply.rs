@@ -33,13 +33,13 @@ fn svn_says_path_is_missing(stderr: &str) -> bool {
 }
 
 /// Write each decided content (or deletion) into the Git checkout at `repo_path`.
-/// Returns whether the checkout now differs from its commit.
+/// Nothing is staged: the caller stages the decided paths by name.
 ///
 /// Stops at the first path it will not write; paths before it are already written.
 fn write_decided_content(
     repo_path: &Path,
     overrides: &[(String, Option<String>)],
-) -> Result<bool, SyncError> {
+) -> Result<(), SyncError> {
     let io = |error: std::io::Error| SyncError::GitError(crate::errors::GitError::IoError(error));
     for (path, content) in overrides {
         crate::svn::operand::validate_relative_path(path).map_err(SyncError::SvnError)?;
@@ -80,18 +80,7 @@ fn write_decided_content(
             std::fs::write(&current, content.as_bytes()).map_err(io)?;
         }
     }
-    let status = std::process::Command::new("git")
-        .current_dir(repo_path)
-        .args(["status", "--porcelain", "--untracked-files=all"])
-        .output()
-        .map_err(io)?;
-    if !status.status.success() {
-        return Err(io(std::io::Error::other(format!(
-            "git status failed after writing decided content: {}",
-            String::from_utf8_lossy(&status.stderr)
-        ))));
-    }
-    Ok(!status.stdout.is_empty())
+    Ok(())
 }
 
 impl SyncEngine {
@@ -393,12 +382,12 @@ impl SyncEngine {
     }
 
     /// Write the decided content into the Git checkout after an SVN revision's other
-    /// changes were applied. Returns whether the checkout now differs from its commit.
+    /// changes were applied. The caller stages the decided paths.
     pub(super) fn write_conflict_overrides_to_git(
         &self,
         repo_path: &Path,
         overrides: &[(String, Option<String>)],
-    ) -> Result<bool, SyncError> {
+    ) -> Result<(), SyncError> {
         write_decided_content(repo_path, overrides)
     }
 
@@ -584,23 +573,43 @@ mod tests {
         std::fs::read_to_string(root.join(path)).unwrap()
     }
 
+    /// Write the decided content, stage the decided path by name as the engine
+    /// does, and say whether that leaves anything to commit.
+    fn write_and_stage(root: &Path, path: &str, content: Option<&str>) -> bool {
+        write_decided_content(root, &decided(path, content)).unwrap();
+        super::super::svn_content::stage_decided_paths(root, &[path.to_string()]).unwrap();
+        super::super::svn_content::index_differs(root).unwrap()
+    }
+
     #[test]
     fn decided_content_is_written_and_reported_only_when_the_checkout_changes() {
         let dir = checkout();
         let root = dir.path();
-        assert!(!write_decided_content(root, &decided("kept.txt", Some("kept\n"))).unwrap());
-        assert!(write_decided_content(root, &decided("kept.txt", Some("decided\n"))).unwrap());
+        // Another file changed in the checkout is not the decided path's
+        // business: it is not staged and does not count.
+        std::fs::write(root.join("docs/guide.txt"), "edited by nobody\n").unwrap();
+        assert!(!write_and_stage(root, "kept.txt", Some("kept\n")));
+        assert!(write_and_stage(root, "kept.txt", Some("decided\n")));
         assert_eq!(read(root, "kept.txt"), "decided\n");
         // A file below directories the checkout does not have yet.
-        assert!(write_decided_content(root, &decided("new/deep/file.txt", Some("x\n"))).unwrap());
+        assert!(write_and_stage(root, "new/deep/file.txt", Some("x\n")));
         assert_eq!(read(root, "new/deep/file.txt"), "x\n");
+        let staged = std::process::Command::new("git")
+            .current_dir(root)
+            .args(["diff", "--cached", "--name-only"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&staged.stdout),
+            "kept.txt\nnew/deep/file.txt\n"
+        );
     }
 
     #[test]
     fn a_decided_deletion_removes_the_file_and_tolerates_one_already_gone() {
         let dir = checkout();
         let root = dir.path();
-        assert!(write_decided_content(root, &decided("docs/guide.txt", None)).unwrap());
+        assert!(write_and_stage(root, "docs/guide.txt", None));
         assert!(!root.join("docs/guide.txt").exists());
         // Already gone, and below a directory that does not exist: nothing to do,
         // and no directory is created for it.
