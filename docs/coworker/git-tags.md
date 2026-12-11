@@ -42,8 +42,16 @@ With tag sync on for your pair:
   **not** written over. The Git tag is held with `tag_exists_in_svn`; the
   SVN copy is left exactly as it is.
 - A copy RepoSync made that someone changed in SVN since (a commit into the
-  tag, or a replacement) is no longer touched: a move or delete of the Git
-  tag is held with `svn_tag_changed_outside`.
+  tag, or a replacement) is no longer touched: a move of the Git tag is held
+  with `svn_tag_changed_outside`. When the Git tag is deleted, that hold is
+  reported once and RepoSync stops tracking the copy; the copy stays in SVN.
+- Each move or delete names the SVN revision RepoSync checked the copy at
+  as the base of the commit (`svnmucc --revision`). If someone changes the
+  copy between the check and the write, SVN refuses the commit and the tag
+  is held with `svn_tag_changed_outside`; nothing is written.
+- Nothing is written under a tags path that is, contains, or lies inside
+  another pair's SVN branch in the same repository: every tag of the pair is
+  held with `tags_path_overlaps_pair`.
 - Turning tag sync off stops new tag writes. The copies already in SVN stay.
 - Changing the tags path does not move copies already made. Tags written
   after the change use the new path.
@@ -52,9 +60,11 @@ With tag sync on for your pair:
 
 The pair page shows a **Git tags to SVN** section listing every held or
 waiting tag with its reason. A held tag is reported once in the audit log
-(`tag_held`), not at every cycle. It is retried at every cycle, so it clears
-by itself when its cause goes away (for example, when a hand-made SVN tag in
-the way is removed, or the tag is moved to a commit on the branch).
+(`tag_held`), not at every cycle. It is looked at again whenever something
+it depends on changes (the Git tags, SVN's youngest revision, the commits
+synced, the settings), so it clears by itself when its cause goes away (for
+example, when a hand-made SVN tag in the way is removed, or the tag is moved
+to a commit on the branch).
 
 | Reason | Meaning | What to do |
 | --- | --- | --- |
@@ -66,6 +76,7 @@ the way is removed, or the tag is moved to a commit on the branch).
 | `tag_name_nested` | The tag name contains `/`. | Use a plain name, or ignore: nested names are not carried. |
 | `tag_name_not_svn_safe` | The name has characters tag sync does not carry. | Use a plain name. |
 | `tag_not_a_commit` | The tag points at a tree or a blob. | Nothing to carry. |
+| `tags_path_overlaps_pair` | The tags path is, contains, or lies inside another pair's SVN branch in the same repository. | Set a tags path apart from every pair's branch. |
 
 The same list is in [Troubleshooting](../troubleshooting.md#a-git-tag-does-not-reach-svn).
 
@@ -98,16 +109,31 @@ Left empty, the tags path is derived from the pair's SVN branch path in a
 standard layout: `trunk` and `branches/NAME` use the sibling `tags`
 (`project/trunk` uses `project/tags`). For any other branch path, set it.
 The path is relative to the pair's SVN address and must not be, contain, or
-lie inside the pair's branch path. Tag sync cannot be turned on while no
+lie inside the pair's branch path, nor the SVN branch of any other pair of
+the same repository (compared as repository URLs, so pairs registered at
+different addresses of one repository are compared too; the same repository
+reached through two different host names is not recognised). Tag sync cannot be turned on while no
 valid path exists. Missing parent directories are created in the same
 revision as the first copy.
 
-### Fetching tags
+### Fetching tags, and what a cycle costs
 
 With tag sync off, the tag step fetches nothing and reads no tags. With it
 on, each cycle fetches the remote's tags explicitly into a private namespace
 of the pair's bridge clone (`refs/reposync/tags/*`); the clone's own
 `refs/tags` are not written by this fetch.
+
+The tag step runs at the end of the cycle, inside the cycle's writer window
+(its SVN writes are RepoSync's, and a pair refresh must not start while it
+reads the commit mapping). When nothing changed since the last completed
+pass (the fetched tags, SVN's youngest revision, the commits synced, the
+settings and the tag records), it costs the fetch, one Git listing and one
+`svn info`, however many tags are held. Otherwise it lists the SVN tags
+directory once and asks Git each reachability question once for all tags;
+only the writes themselves cost a command per tag.
+
+`svnmucc` (part of Subversion) is required: every tag write is one
+`svnmucc` commit based on the revision it was checked at.
 
 ### The `[sync] sync_tags` service key
 
@@ -135,9 +161,10 @@ made over an existing path, so no tag is ever written twice.
 ### Upgrading to schema version 16
 
 Tag sync needs schema version 16, which the daemon applies at startup. It
-adds two pair columns, `repositories.sync_tags` (0 for every existing pair,
-so tag sync stays off) and `repositories.svn_tags_path` (empty), and the
-`pair_tags` table, which starts empty. No existing record is changed and
+adds three pair columns, `repositories.sync_tags` (0 for every existing pair,
+so tag sync stays off), `repositories.svn_tags_path` (empty) and
+`repositories.tag_sync_fingerprint` (empty: what the last tag pass saw), and
+the `pair_tags` table, which starts empty. No existing record is changed and
 nothing is written to SVN or Git by the upgrade. Existing SVN tags are left
 alone; when tag sync is turned on, a Git tag whose name an existing SVN tag
 already has is held with `tag_exists_in_svn`, not written over.

@@ -2,7 +2,8 @@
 //!
 //! `GET /api/repos/:id/tags` reads the settings, the SVN tags path in use
 //! and every tag row with its state and reason; any signed-in user. `PUT`
-//! changes the settings; administrators only.
+//! changes the settings; administrators only. A tags path (set or derived)
+//! that is, contains or lies inside another pair's SVN branch is refused.
 
 use std::sync::Arc;
 
@@ -13,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use reposync_core::db::pair_tags::{PairTag, TagSyncSettings};
 use reposync_core::db::queries::AuditLogInput;
-use reposync_core::tag_sync::{effective_tags_path, tags_path_problem};
+use reposync_core::tag_sync::{effective_tags_path, tags_path_overlap, tags_path_problem};
 
 use crate::api::auth::{validate_session, validate_session_with_role};
 use crate::api::status::AppError;
@@ -46,6 +47,16 @@ struct TagSyncUpdate {
     svn_tags_path: Option<String>,
 }
 
+/// Why `tags_path` overlaps another pair's SVN branch, if it does.
+fn overlap(
+    db: &reposync_core::db::Database,
+    repo: &reposync_core::models::Repository,
+    tags_path: &str,
+) -> Result<Option<String>, AppError> {
+    tags_path_overlap(db, &repo.id, &repo.svn_url, tags_path)
+        .map_err(|e| AppError::Internal(format!("database error: {e}")))
+}
+
 fn view(state: &AppState, id: &str) -> Result<TagSyncView, AppError> {
     let db = &state.db;
     let repo = db
@@ -58,7 +69,10 @@ fn view(state: &AppState, id: &str) -> Result<TagSyncView, AppError> {
         .ok_or_else(|| AppError::NotFound("repository not found".into()))?;
     let (effective, problem) =
         match effective_tags_path(&repo.svn_branch, settings.svn_tags_path.as_deref()) {
-            Ok(path) => (Some(path), None),
+            Ok(path) => match overlap(db, &repo, &path)? {
+                Some(problem) => (None, Some(problem)),
+                None => (Some(path), None),
+            },
             Err(problem) => (None, Some(problem)),
         };
     Ok(TagSyncView {
@@ -119,11 +133,22 @@ async fn put_tags(
         if let Some(problem) = tags_path_problem(&repo.svn_branch, path) {
             return Err(AppError::BadRequest(format!("svn_tags_path {problem}")));
         }
+        if let Some(problem) = overlap(db, &repo, path)? {
+            return Err(AppError::BadRequest(format!(
+                "svn_tags_path refused: {problem}"
+            )));
+        }
     }
     if body.sync_tags {
-        effective_tags_path(&repo.svn_branch, path.as_deref()).map_err(|problem| {
-            AppError::BadRequest(format!("tag sync cannot be turned on: {problem}"))
-        })?;
+        let effective =
+            effective_tags_path(&repo.svn_branch, path.as_deref()).map_err(|problem| {
+                AppError::BadRequest(format!("tag sync cannot be turned on: {problem}"))
+            })?;
+        if let Some(problem) = overlap(db, &repo, &effective)? {
+            return Err(AppError::BadRequest(format!(
+                "tag sync cannot be turned on: {problem}"
+            )));
+        }
     }
     let settings = TagSyncSettings {
         sync_tags: body.sync_tags,

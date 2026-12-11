@@ -10,7 +10,7 @@
 | 13 | Durable `repositories.scope_uuid` | Echo/receipt/checkpoint KV scope; intermediate committed state |
 | 14 | Canonical lineage + typed directional checkpoints | `canonical_*` tables; zero `pair_%` tables; `commit_map.git_sha` stays NOT NULL (#54 deferred) |
 | 15 | `users.auth_source` (`local`/`ldap`) | Added once, then filled from the traces earlier versions left; see [identity-mapping.md](../identity-mapping.md#upgrading-to-schema-version-15) |
-| 16 | **Current.** `repositories.sync_tags` (0/1, default 0), `repositories.svn_tags_path`, table `pair_tags` (#416) | Columns added once; existing pairs keep tag sync off; `pair_tags` starts empty; see [git-tags.md](../coworker/git-tags.md#upgrading-to-schema-version-16) |
+| 16 | **Current.** `repositories.sync_tags` (0/1, default 0), `repositories.svn_tags_path`, `repositories.tag_sync_fingerprint`, table `pair_tags` (#416) | Columns added once; existing pairs keep tag sync off; `pair_tags` starts empty; see [git-tags.md](../coworker/git-tags.md#upgrading-to-schema-version-16) |
 | >16 | Refused | `UnsupportedSchema`; no write; `user_version` unchanged |
 
 Each registered migration SQL batch and its `PRAGMA user_version` bump run in **one** SQLite transaction. Mixed-version policy: one `{data_dir}/reposync.lock` owner. An old executable is not a safe writer after new records exist. Honest rollback is restore of a pre-upgrade snapshot **only before** new SVN/Git effects; after remote writes, inspect and roll forward. No destructive down migration.

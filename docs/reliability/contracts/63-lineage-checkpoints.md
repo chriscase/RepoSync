@@ -4,7 +4,7 @@
 `user_version=16` with durable `repositories.scope_uuid` (v13) plus typed
 canonical lineage/checkpoint tables (v14). v15 only adds `users.auth_source`
 (web sign-in, #415) and v16 only adds per-pair Git tag sync
-(`repositories.sync_tags`, `repositories.svn_tags_path`, table `pair_tags`,
+(`repositories.sync_tags`, `svn_tags_path`, `tag_sync_fingerprint`, table `pair_tags`,
 #416); both leave lineage and checkpoints unchanged. Candidate CopySession tables
 `pair_lineages` / `pair_frontiers` / `pair_outcomes` remain fixture-only and
 must stay absent from ordinary `STARTUP`. `#54` nullable `commit_map.git_sha`
@@ -24,7 +24,7 @@ second migration directory. Current migrations are embedded in
 | 13 | Durable `repositories.scope_uuid` plus scoped echo/receipt/checkpoint KV. Intermediate committed state if v14 has not yet applied. | Same exclusive owner. A v12 executable is not a safe concurrent writer. |
 | 14 | v13 plus `canonical_lineage`, `canonical_checkpoints`, `canonical_mapping_outcomes`. Zero `pair_%` tables. | Current executable with exclusive owner. |
 | 15 | v14 plus `users.auth_source` (#415). Lineage and checkpoints unchanged. | Current executable with exclusive owner. |
-| 16 | Current. v15 plus `repositories.sync_tags`, `repositories.svn_tags_path` and the operational `pair_tags` table (#416). No candidate `pair_%` tables. Lineage and checkpoints unchanged. | Current executable with exclusive owner. |
+| 16 | Current. v15 plus `repositories.sync_tags`, `repositories.svn_tags_path`, `repositories.tag_sync_fingerprint` and the operational `pair_tags` table (#416). No candidate `pair_%` tables. Lineage and checkpoints unchanged. | Current executable with exclusive owner. |
 | >16 | Unsupported. | Refused before any migration write (`UnsupportedSchema`). `user_version` is left unchanged. |
 
 Candidate CopySession v13/v14 (`candidate_migration.rs`) is a sealed-copy

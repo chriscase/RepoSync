@@ -638,3 +638,313 @@ async fn a_set_tags_path_is_used_and_turning_tag_sync_off_leaves_copies() {
     assert_eq!(svn_last_changed(&pair, "releases/tags/v1"), created);
     assert_eq!(row(&pair, "v1").unwrap().state, state::CREATED);
 }
+
+fn last_report(pair: &QualifiedPair) -> reposync_core::tag_sync::TagSyncReport {
+    pair.engine
+        .last_tag_sync_report()
+        .expect("a tag sync pass ran")
+}
+
+fn svnmucc(args: &[&str]) {
+    let output = Command::new("svnmucc")
+        .arg("--non-interactive")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A hook that, once, commits a directory inside the copy about to be
+/// replaced or deleted: someone changing it between the check and the write.
+fn change_once_before_write(pair: &QualifiedPair) -> reposync_core::tag_sync::BeforeTagWrite {
+    let root = pair.svn_repo_root.clone();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    std::sync::Arc::new(move |path: &str| {
+        if done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        svn_text(&[
+            "mkdir",
+            "-m",
+            "by hand meanwhile",
+            &format!("{root}/{path}/hand"),
+        ])
+        .unwrap();
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_steady_cycle_with_many_held_tags_does_no_per_tag_work() {
+    const HELD: usize = 40;
+    let pair = pair("tags-steady").await;
+    enable(&pair, None);
+    let c1 = pair.developer_commit("a.txt", "one\n", "first");
+    developer_push(&pair);
+    git_cli(&pair.developer, &["checkout", "--quiet", "-b", "side"]);
+    let side = pair.developer_commit("side.txt", "side\n", "side work");
+    git_cli(&pair.developer, &["push", "--quiet", "origin", "side"]);
+    git_cli(&pair.developer, &["checkout", "--quiet", "main"]);
+    // HELD hand-made SVN tags in the way, and HELD tags on another branch.
+    let trunk = svn_url(&pair, "trunk");
+    let hand: Vec<String> = (0..HELD)
+        .map(|i| svn_url(&pair, &format!("tags/hand-{i}")))
+        .collect();
+    let mut actions = vec!["-m", "hand tags", "mkdir"];
+    let tags = svn_url(&pair, "tags");
+    actions.push(&tags);
+    for url in &hand {
+        actions.extend(["cp", "HEAD", &trunk, url]);
+    }
+    svnmucc(&actions);
+    for i in 0..HELD {
+        tag(&pair, &[&format!("hand-{i}"), &c1]);
+        tag(&pair, &[&format!("side-{i}"), &side]);
+    }
+    tag(&pair, &["ok", &c1]);
+    push_tags(&pair);
+
+    sync_to_svn(&pair, 1, "commit beside many tags").await;
+    let first = last_report(&pair);
+    assert_eq!((first.created, first.held), (1, 2 * HELD), "{first:?}");
+    assert_copy(&pair, "ok", mapped(&pair, &c1));
+    let held_audits = audit_count(&pair, "tag_held");
+    assert_eq!(held_audits, 2 * HELD as i64);
+
+    // The pass after a write looks again, with one SVN listing and one Git
+    // reachability question per commit asked about, whatever the tags.
+    let youngest = svn_youngest(&pair.svn_repo_root);
+    assert_eq!(cycle(&pair).await, (0, 0));
+    let looked = last_report(&pair);
+    assert_eq!(looked.skipped, None, "{looked:?}");
+    assert_eq!(
+        (looked.git_commands, looked.svn_commands),
+        (4, 2),
+        "fetch, listing, two reachability questions; svn info, svn list: {looked:?}"
+    );
+    assert_eq!(looked.held, 0, "nothing new to report");
+
+    // Nothing changed since: the fetch, one listing and `svn info`, no more.
+    for _ in 0..2 {
+        assert_eq!(cycle(&pair).await, (0, 0));
+        let steady = last_report(&pair);
+        assert_eq!(steady.skipped.as_deref(), Some("unchanged"), "{steady:?}");
+        assert_eq!(
+            (steady.git_commands, steady.svn_commands),
+            (2, 1),
+            "{steady:?}"
+        );
+    }
+    assert_eq!(svn_youngest(&pair.svn_repo_root), youngest);
+    assert_eq!(audit_count(&pair, "tag_held"), held_audits);
+
+    // Anything else in SVN moves the youngest revision: the pass looks
+    // again, still at a cost that does not grow with the tags.
+    svn_text(&["mkdir", "-m", "elsewhere", &svn_url(&pair, "elsewhere")]).unwrap();
+    assert_eq!(cycle(&pair).await, (0, 0));
+    let again = last_report(&pair);
+    assert_eq!(again.skipped, None, "{again:?}");
+    assert_eq!(
+        (again.git_commands, again.svn_commands),
+        (4, 2),
+        "{again:?}"
+    );
+    assert_eq!(cycle(&pair).await, (0, 0));
+    assert_eq!(last_report(&pair).skipped.as_deref(), Some("unchanged"));
+    assert_eq!(audit_count(&pair, "tag_held"), held_audits);
+    for i in [0, HELD - 1] {
+        let side_row = row(&pair, &format!("side-{i}")).unwrap();
+        assert_eq!(
+            side_row.reason.as_deref(),
+            Some(reason::COMMIT_NOT_ON_PAIR_BRANCH)
+        );
+        let hand_row = row(&pair, &format!("hand-{i}")).unwrap();
+        assert_eq!(hand_row.reason.as_deref(), Some(reason::TAG_EXISTS_IN_SVN));
+    }
+
+    // A moved tag is seen at once.
+    let c2 = pair.developer_commit("b.txt", "two\n", "second");
+    developer_push(&pair);
+    sync_to_svn(&pair, 1, "second").await;
+    tag(&pair, &["-f", "ok", &c2]);
+    push_tags(&pair);
+    assert_eq!(cycle(&pair).await, (0, 0));
+    assert_eq!(last_report(&pair).moved, 1);
+    assert_copy(&pair, "ok", mapped(&pair, &c2));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tags_path_inside_another_pairs_branch_holds_every_tag() {
+    let pair = pair("tags-overlap").await;
+    enable(&pair, None);
+    let c1 = pair.developer_commit("a.txt", "one\n", "first");
+    developer_push(&pair);
+    tag(&pair, &["v1", &c1]);
+    push_tags(&pair);
+    // Another pair of the same repository syncs `tags` as its branch, with
+    // the repository address spelled with a trailing slash.
+    let mut other = pair
+        .engine
+        .db()
+        .get_repository(&pair.repo_id)
+        .unwrap()
+        .unwrap();
+    other.id = "tags-as-branch".into();
+    other.name = "tags-as-branch".into();
+    other.git_repo = "other/tags-as-branch".into();
+    other.svn_url = format!("{}/", pair.svn_repo_root);
+    other.svn_branch = "tags".into();
+    pair.engine.db().insert_repository(&other).unwrap();
+
+    sync_to_svn(&pair, 1, "commit beside an overlapping tags path").await;
+    let held = row(&pair, "v1").unwrap();
+    assert_eq!(
+        (held.state.as_str(), held.reason.as_deref()),
+        (state::HELD, Some(reason::TAGS_PATH_OVERLAPS_PAIR))
+    );
+    assert!(!svn_exists(&pair, "tags"));
+    assert_eq!(audit_count(&pair, "tag_held"), 1);
+    assert_eq!(cycle(&pair).await, (0, 0));
+    assert_eq!(audit_count(&pair, "tag_held"), 1);
+    assert!(!svn_exists(&pair, "tags"));
+
+    // The other pair moves to a branch beside the tags: the tag is copied.
+    pair.engine
+        .db()
+        .conn()
+        .execute(
+            "UPDATE repositories SET svn_branch = 'branches/other' WHERE id = 'tags-as-branch'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(cycle(&pair).await, (0, 0));
+    assert_copy(&pair, "v1", mapped(&pair, &c1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn svn_refuses_a_move_or_delete_when_the_copy_changed_after_the_check() {
+    let pair = pair("tags-race").await;
+    enable(&pair, None);
+    let c1 = pair.developer_commit("a.txt", "one\n", "first");
+    developer_push(&pair);
+    tag(&pair, &["rel", &c1]);
+    tag(&pair, &["gone", &c1]);
+    push_tags(&pair);
+    sync_to_svn(&pair, 1, "first").await;
+    let rel = assert_copy(&pair, "rel", mapped(&pair, &c1));
+    assert_copy(&pair, "gone", mapped(&pair, &c1));
+
+    // Move: someone commits into tags/rel between the check and the write.
+    let c2 = pair.developer_commit("a.txt", "two\n", "second");
+    developer_push(&pair);
+    sync_to_svn(&pair, 1, "second").await;
+    tag(&pair, &["-f", "rel", &c2]);
+    push_tags(&pair);
+    pair.engine
+        .set_tag_sync_before_write(Some(change_once_before_write(&pair)));
+    assert_eq!(cycle(&pair).await, (0, 0));
+    let held = row(&pair, "rel").unwrap();
+    assert_eq!(
+        (
+            held.state.as_str(),
+            held.reason.as_deref(),
+            held.intent.is_none()
+        ),
+        (state::HELD, Some(reason::SVN_TAG_CHANGED_OUTSIDE), true)
+    );
+    assert!(svn_exists(&pair, "tags/rel/hand"), "the hand change stays");
+    let touching = revisions_touching(&pair, rel, "tags/rel");
+    assert_eq!(touching.len(), 1, "only the hand change: {touching:?}");
+    assert_eq!(audit_count(&pair, "tag_moved"), 0);
+    // And it stays held: the next pass sees the change itself.
+    assert_eq!(cycle(&pair).await, (0, 0));
+    assert_eq!(
+        row(&pair, "rel").unwrap().reason.as_deref(),
+        Some(reason::SVN_TAG_CHANGED_OUTSIDE)
+    );
+    assert_eq!(revisions_touching(&pair, rel, "tags/rel"), touching);
+
+    // Delete: the same race. The Git tag is gone, so the row goes too.
+    let gone = svn_last_changed(&pair, "tags/gone");
+    pair.engine
+        .set_tag_sync_before_write(Some(change_once_before_write(&pair)));
+    delete_remote_tag(&pair, "gone");
+    assert_eq!(cycle(&pair).await, (0, 0));
+    pair.engine.set_tag_sync_before_write(None);
+    assert!(svn_exists(&pair, "tags/gone/hand"));
+    assert_eq!(revisions_touching(&pair, gone, "tags/gone").len(), 1);
+    assert!(row(&pair, "gone").is_none());
+    assert_eq!(audit_count(&pair, "tag_deleted"), 0);
+    assert_eq!(cycle(&pair).await, (0, 0));
+    assert!(svn_exists(&pair, "tags/gone/hand"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_whose_git_tag_is_gone_goes_once_its_copy_is_deleted_or_changed() {
+    let pair = pair("tags-rows-go").await;
+    enable(&pair, None);
+    let c1 = pair.developer_commit("a.txt", "one\n", "first");
+    developer_push(&pair);
+    tag(&pair, &["remade", &c1]);
+    tag(&pair, &["changed", &c1]);
+    push_tags(&pair);
+    sync_to_svn(&pair, 1, "first").await;
+    assert_copy(&pair, "remade", mapped(&pair, &c1));
+    assert_copy(&pair, "changed", mapped(&pair, &c1));
+
+    // The delete reaches SVN, the engine stops before recording it, and
+    // someone makes tags/remade again by hand before the next cycle.
+    delete_remote_tag(&pair, "remade");
+    pair.engine
+        .set_tag_sync_test_fault(Some(TagSyncFault::StopAfterWrite));
+    assert_eq!(cycle(&pair).await, (0, 0));
+    pair.engine.set_tag_sync_test_fault(None);
+    assert!(!svn_exists(&pair, "tags/remade"));
+    svn_text(&[
+        "copy",
+        "-m",
+        "made again by hand",
+        &svn_url(&pair, "trunk"),
+        &svn_url(&pair, "tags/remade"),
+    ])
+    .unwrap();
+    let remade = svn_last_changed(&pair, "tags/remade");
+    assert_eq!(cycle(&pair).await, (0, 0));
+    assert!(row(&pair, "remade").is_none(), "the delete is confirmed");
+    assert_eq!(audit_count(&pair, "tag_deleted"), 1);
+    assert_eq!(svn_last_changed(&pair, "tags/remade"), remade);
+
+    // A copy changed by hand whose Git tag is then deleted: reported once,
+    // left as it is, and the row goes.
+    svn_text(&[
+        "mkdir",
+        "-m",
+        "into the tag",
+        &svn_url(&pair, "tags/changed/extra"),
+    ])
+    .unwrap();
+    let changed = svn_last_changed(&pair, "tags/changed");
+    let held = audit_count(&pair, "tag_held");
+    delete_remote_tag(&pair, "changed");
+    assert_eq!(cycle(&pair).await, (0, 0));
+    assert!(row(&pair, "changed").is_none());
+    assert_eq!(audit_count(&pair, "tag_held"), held + 1);
+    assert_eq!(svn_last_changed(&pair, "tags/changed"), changed);
+
+    // Nothing is left to look at: no SVN command beyond `svn info`.
+    assert_eq!(cycle(&pair).await, (0, 0));
+    let steady = last_report(&pair);
+    assert_eq!(steady.skipped.as_deref(), Some("unchanged"), "{steady:?}");
+    assert_eq!(steady.svn_commands, 1);
+    assert!(pair
+        .engine
+        .db()
+        .pair_tags(&pair.repo_id)
+        .unwrap()
+        .is_empty());
+    assert_eq!(svn_last_changed(&pair, "tags/remade"), remade);
+    assert_eq!(svn_last_changed(&pair, "tags/changed"), changed);
+}

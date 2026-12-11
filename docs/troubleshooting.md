@@ -663,7 +663,8 @@ Tag sync is off for every pair until an administrator turns it on for the
 pair (pair page, **Git tags to SVN**). With it on, the same section lists each
 held or waiting tag with its reason, and `reposync audit` shows one
 `tag_held` entry when a tag is first held. Tags never hold commit sync. A held
-tag is retried at every cycle and clears by itself once its cause is gone.
+tag is looked at again whenever the tags, SVN or the synced commits change,
+and clears by itself once its cause is gone.
 
 - **`commit_not_synced_yet`** (waiting): the commit is on the pair's branch
   but not in SVN yet. Nothing to do; if it stays, see "Commits not syncing".
@@ -672,9 +673,11 @@ tag is retried at every cycle and clears by itself once its cause is gone.
   tag name, or remove it in SVN if it should not exist; the next cycle then
   copies the Git tag.
 - **`svn_tag_changed_outside`**: the copy RepoSync made was committed to or
-  replaced in SVN since, so RepoSync will not move or delete it. Decide in SVN
-  what that tag should hold. Removing the path in SVN lets the next cycle copy
-  the Git tag again.
+  replaced in SVN since (or between RepoSync's check and its write, which SVN
+  then refused), so RepoSync will not move or delete it. Decide in SVN what
+  that tag should hold. Removing the path in SVN lets the next cycle copy the
+  Git tag again. If the Git tag is deleted meanwhile, RepoSync stops tracking
+  the copy and leaves it in SVN.
 - **`commit_not_on_pair_branch`**: the tagged commit is not on the pair's Git
   branch. Such a tag never reaches SVN; tag a commit on the branch instead.
 - **`commit_has_no_svn_revision`**: the commit was synced without an SVN
@@ -684,11 +687,14 @@ tag is retried at every cycle and clears by itself once its cause is gone.
 - **`tag_name_not_svn_safe`**: only letters, digits, `.`, `_`, `+` and `-`
   (first a letter or digit, at most 200 characters) are carried.
 - **`tag_not_a_commit`**: the tag names a tree or a blob.
+- **`tags_path_overlaps_pair`**: the tags path is, contains, or lies inside
+  another pair's SVN branch in the same repository. Set a tags path apart
+  from every pair's branch.
 - **No tag at all is written** and the daemon log has `tag sync pass ended early`: the
   pair's tags path is not valid (set it in **Git tags to SVN**), or an SVN
   write failed (for example the service account may not write under the tags
-  path). A failed write is checked against SVN at the next cycle and never
-  repeated blindly.
+  path, or `svnmucc` is not installed). A failed write is checked against
+  SVN at the next cycle and never repeated blindly.
 
 See [Git tags in SVN](coworker/git-tags.md).
 

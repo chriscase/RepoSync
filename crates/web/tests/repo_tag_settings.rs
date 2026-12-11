@@ -1,8 +1,9 @@
 //! `/api/repos/:id/tags`: a pair's Git→SVN tag sync settings (#416).
 //!
 //! Off by default; only an administrator changes it; the SVN tags path must
-//! lie inside the repository, beside the pair's branch, and tag sync cannot
-//! be turned on without one (set, or derived from a standard layout).
+//! lie inside the repository, beside the pair's branch and apart from every
+//! other pair's branch, and tag sync cannot be turned on without one (set,
+//! or derived from a standard layout).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -112,13 +113,20 @@ token_env = ""
     let db_path = tmp.path().join("reposync.db");
     let db = Database::new(&db_path).unwrap();
     db.initialize().unwrap();
-    for (id, branch) in [
-        ("trunk-pair", "trunk"),
-        ("branch-pair", "branches/feature"),
-        ("plain-pair", "main"),
-        ("root-pair", ""),
+    for (id, svn_url, branch) in [
+        ("trunk-pair", "file:///nonexistent/svn", "trunk"),
+        ("branch-pair", "file:///nonexistent/svn", "branches/feature"),
+        // Another pair of the same repository, registered at a subdirectory.
+        ("sub-pair", "file:///nonexistent/svn/sub/", "lib"),
+        ("plain-pair", "file:///nonexistent/plain", "main"),
+        ("root-pair", "file:///nonexistent/root", ""),
+        // A repository where another pair syncs the derived tags path.
+        ("derived-pair", "file:///nonexistent/two", "trunk"),
+        ("tags-branch-pair", "file:///nonexistent/two/", "tags"),
     ] {
-        db.insert_repository(&repo(id, branch)).unwrap();
+        let mut repo = repo(id, branch);
+        repo.svn_url = svn_url.into();
+        db.insert_repository(&repo).unwrap();
     }
     add_user(&db, "boss", "admin");
     add_user(&db, "reader", "user");
@@ -396,5 +404,95 @@ async fn held_tags_are_listed_with_their_reason_and_counted() {
     assert_eq!(body["tags"][0]["state"], "held");
     assert_eq!(body["tags"][0]["reason"], "tag_exists_in_svn");
     assert_eq!(body["tags"][1]["state"], "waiting");
+    fx.server.abort();
+}
+
+#[tokio::test]
+async fn a_tags_path_overlapping_another_pairs_branch_is_refused() {
+    let fx = fixture().await;
+    for path in [
+        // Is, contains, or lies inside branch-pair's branches/feature.
+        "branches/feature",
+        "branches",
+        "branches/feature/tags",
+        // sub-pair's branch is sub/lib of the same repository.
+        "sub",
+        "sub/lib",
+        "sub/lib/tags",
+    ] {
+        for on in [false, true] {
+            let (status, body) = fx
+                .call(
+                    "boss",
+                    "PUT",
+                    "trunk-pair",
+                    Some(json!({"sync_tags": on, "svn_tags_path": path})),
+                )
+                .await;
+            assert_eq!(status, 400, "{path}: {body}");
+            assert!(
+                body["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("SVN branch of pair"),
+                "{body}"
+            );
+        }
+    }
+    // Beside them is fine.
+    let (status, body) = fx
+        .call(
+            "boss",
+            "PUT",
+            "trunk-pair",
+            Some(json!({"sync_tags": true, "svn_tags_path": "sub/tags"})),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+
+    // A derived path another pair syncs as its branch.
+    let (_, body) = fx.call("reader", "GET", "derived-pair", None).await;
+    assert_eq!(body["effective_svn_tags_path"], Value::Null);
+    assert!(
+        body["svn_tags_path_problem"]
+            .as_str()
+            .unwrap()
+            .contains("is the SVN branch of pair tags-branch-pair"),
+        "{body}"
+    );
+    let (status, body) = fx
+        .call(
+            "boss",
+            "PUT",
+            "derived-pair",
+            Some(json!({"sync_tags": true})),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("tag sync cannot be turned on"),
+        "{body}"
+    );
+    // Off, with the derived path, is stored: nothing is written then.
+    let (status, _) = fx
+        .call(
+            "boss",
+            "PUT",
+            "derived-pair",
+            Some(json!({"sync_tags": false})),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert!(
+        !fx.state
+            .db
+            .tag_sync_settings("derived-pair")
+            .unwrap()
+            .unwrap()
+            .sync_tags
+    );
     fx.server.abort();
 }

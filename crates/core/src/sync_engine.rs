@@ -243,6 +243,11 @@ pub struct SyncEngine {
     /// Fixture-only: stop tag sync where a crash would.
     #[cfg(debug_assertions)]
     tag_sync_test_fault: std::sync::Mutex<Option<crate::tag_sync::TagSyncFault>>,
+    /// Fixture-only: called between a tag write's check and the write.
+    #[cfg(debug_assertions)]
+    tag_sync_before_write: std::sync::Mutex<Option<crate::tag_sync::BeforeTagWrite>>,
+    /// What the last tag sync pass of this engine did.
+    last_tag_sync_report: std::sync::Mutex<Option<crate::tag_sync::TagSyncReport>>,
 }
 
 /// What SVN receives for a regular file of a Git commit.
@@ -779,6 +784,9 @@ impl SyncEngine {
             lfs_object_max_bytes_override: std::sync::Mutex::new(None),
             #[cfg(debug_assertions)]
             tag_sync_test_fault: std::sync::Mutex::new(None),
+            #[cfg(debug_assertions)]
+            tag_sync_before_write: std::sync::Mutex::new(None),
+            last_tag_sync_report: std::sync::Mutex::new(None),
         }
     }
 
@@ -791,8 +799,32 @@ impl SyncEngine {
             .unwrap_or_else(|p| p.into_inner()) = fault;
     }
 
+    /// Call `hook` with the SVN path of each tag replace or delete, after
+    /// it was checked and before it is written (fixture tests).
+    #[cfg(debug_assertions)]
+    pub fn set_tag_sync_before_write(&self, hook: Option<crate::tag_sync::BeforeTagWrite>) {
+        *self
+            .tag_sync_before_write
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = hook;
+    }
+
+    /// What the last tag sync pass of this engine did, if one ran.
+    pub fn last_tag_sync_report(&self) -> Option<crate::tag_sync::TagSyncReport> {
+        self.last_tag_sync_report
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
     /// Git→SVN tag sync after the cycle's commits (#416). Off unless the
     /// pair turned it on; it never fails the cycle.
+    ///
+    /// It runs inside the cycle's writer window, before the window is
+    /// finished: its SVN writes are the engine's, it reads the commit mapping
+    /// a pair refresh rewrites, and refresh admission must not start while
+    /// either is in flight. What it costs there when nothing changed is the
+    /// tag fetch, one listing and one `svn info` (see [`crate::tag_sync`]).
     async fn sync_tags_after_commits(&self) {
         let Some(rid) = self.effective_repo_id() else {
             return;
@@ -813,16 +845,23 @@ impl SyncEngine {
             .unwrap_or_else(|p| p.into_inner());
         #[cfg(not(debug_assertions))]
         let fault = None;
-        let context = crate::tag_sync::TagSyncContext {
-            db: &self.db,
-            repo_id: rid,
-            svn,
-            git_dir,
-            git_token,
-            fault,
-        };
+        let mut context =
+            crate::tag_sync::TagSyncContext::new(&self.db, rid, svn, git_dir, git_token);
+        context.fault = fault;
+        #[cfg(debug_assertions)]
+        {
+            context.before_write = self
+                .tag_sync_before_write
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+        }
         let report = crate::tag_sync::run(&context).await;
         debug!(repo_id = rid, ?report, "tag sync");
+        *self
+            .last_tag_sync_report
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(report);
     }
 
     /// Force credential reload to fail before authenticated transport (fixture tests).

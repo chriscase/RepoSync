@@ -437,11 +437,11 @@ static MIGRATIONS: &[(u32, &str, &str)] = &[
     ),
     (
         16,
-        "Git tag sync: repositories.sync_tags and svn_tags_path; pair_tags",
+        "Git tag sync: repositories.sync_tags, svn_tags_path and tag_sync_fingerprint; pair_tags",
         // The two repository columns are added by [`add_repository_tag_columns`],
         // which looks first, for the same reason as v15: this migration can be
         // applied again on the v13 upgrade path.
-        r#"-- repositories.sync_tags, repositories.svn_tags_path: see add_repository_tag_columns
+        r#"-- repositories.sync_tags, svn_tags_path, tag_sync_fingerprint: see add_repository_tag_columns
 
         -- One row for each Git tag name of a pair that tag sync has seen:
         -- the SVN copy the engine created for it (svn_path and
@@ -721,9 +721,10 @@ fn add_users_auth_source(conn: &Connection) -> Result<(), rusqlite::Error> {
     Ok(())
 }
 
-/// v16: `repositories.sync_tags` (off unless an administrator turns it on)
-/// and `repositories.svn_tags_path` (NULL: derived from a standard layout),
-/// each unless the column is already there.
+/// v16: `repositories.sync_tags` (off unless an administrator turns it on),
+/// `repositories.svn_tags_path` (NULL: derived from a standard layout) and
+/// `repositories.tag_sync_fingerprint` (what the last completed tag pass
+/// saw; NULL: none), each unless the column is already there.
 fn add_repository_tag_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
     let has = |column: &str| -> Result<bool, rusqlite::Error> {
         conn.query_row(
@@ -740,6 +741,9 @@ fn add_repository_tag_columns(conn: &Connection) -> Result<(), rusqlite::Error> 
     }
     if !has("svn_tags_path")? {
         conn.execute_batch("ALTER TABLE repositories ADD COLUMN svn_tags_path TEXT;")?;
+    }
+    if !has("tag_sync_fingerprint")? {
+        conn.execute_batch("ALTER TABLE repositories ADD COLUMN tag_sync_fingerprint TEXT;")?;
     }
     Ok(())
 }
@@ -1172,8 +1176,17 @@ mod tests {
             )
             .unwrap()
         };
-        // An existing pair keeps tag sync off and has no tags path.
+        // An existing pair keeps tag sync off and has no tags path, and no
+        // tag pass has run for it.
         assert_eq!(settings(&conn), (0, None));
+        let fingerprint: Option<String> = conn
+            .query_row(
+                "SELECT tag_sync_fingerprint FROM repositories WHERE id = 'pair'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(fingerprint, None);
         assert!(conn
             .execute(
                 "UPDATE repositories SET sync_tags = 2 WHERE id = 'pair'",

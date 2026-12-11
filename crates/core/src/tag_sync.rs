@@ -12,6 +12,15 @@
 //! Tags never affect commit sync: this runs after the cycle's commits, and
 //! any failure here is logged and left for the next cycle.
 //!
+//! Cost: the pass runs at the end of the cycle, inside the cycle's writer
+//! window (its SVN writes are the engine's, and it reads the commit mapping
+//! that a pair refresh would rewrite). Every cycle fetches the tags and reads
+//! SVN's youngest revision; when those, the mapping, the settings and the
+//! tag rows are what the last completed pass saw (a fingerprint kept on the
+//! pair), the pass stops there. Otherwise it reads SVN once for the whole
+//! tags directory and Git once per reachability question, whatever the
+//! number of tags; only writes cost a command per tag.
+//!
 //! Crash safety: each SVN write is recorded in its `pair_tags` row (an
 //! intent with its own id) before it is issued, and the id is written into
 //! the SVN log message. The row is confirmed after SVN answers. A row left
@@ -20,8 +29,15 @@
 //! revision carries the id (the write is there: confirm it), or it does not
 //! (the write is not there: drop the intent and plan again). A create never
 //! overwrites a path, so a settled intent never leads to a second copy.
+//!
+//! Every check reads SVN at one revision, and every write names that
+//! revision as its base (`svnmucc --revision`), so SVN itself refuses a
+//! write whose path changed after the check.
 
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -30,7 +46,8 @@ use tracing::{debug, info, warn};
 use crate::db::pair_tags::{state, PairTag, TagWriteAction, TagWriteIntent};
 use crate::db::queries::AuditLogInput;
 use crate::db::Database;
-use crate::errors::SvnError;
+use crate::errors::{DatabaseError, SvnError};
+use crate::svn::client::{is_out_of_date, SvnNodeAtHead};
 use crate::svn::operand::configured_branch_url;
 use crate::svn::SvnClient;
 
@@ -53,6 +70,8 @@ pub mod reason {
     pub const TAG_NAME_NOT_SVN_SAFE: &str = "tag_name_not_svn_safe";
     /// The tag points at a tree or a blob, not a commit.
     pub const TAG_NOT_A_COMMIT: &str = "tag_not_a_commit";
+    /// The tags path is, contains or lies inside another pair's SVN branch.
+    pub const TAGS_PATH_OVERLAPS_PAIR: &str = "tags_path_overlaps_pair";
 }
 
 /// The private namespace the bridge fetches the remote's tags into. The
@@ -136,6 +155,52 @@ pub fn effective_tags_path(svn_branch: &str, configured: Option<&str>) -> Result
     }
 }
 
+/// The repository URL of `path` under the SVN address `svn_url`, spelled
+/// one way (scheme and host as the URL parser writes them, no trailing `/`).
+fn normalised_url(svn_url: &str, path: &str) -> Option<String> {
+    configured_branch_url(svn_url, path.trim_matches('/'))
+        .ok()
+        .map(|url| url.trim_end_matches('/').to_string())
+}
+
+/// Why `tags_path` of the pair `repo_id` (SVN address `svn_url`) cannot
+/// hold its tags because of another pair: it is, contains or lies inside
+/// another pair's SVN branch in the same repository. Paths are compared as
+/// full repository URLs, so pairs registered with different SVN addresses
+/// in one repository are compared too.
+pub fn tags_path_overlap(
+    db: &Database,
+    repo_id: &str,
+    svn_url: &str,
+    tags_path: &str,
+) -> Result<Option<String>, DatabaseError> {
+    let Some(tags) = normalised_url(svn_url, tags_path) else {
+        return Ok(None);
+    };
+    for other in db.list_repositories()? {
+        if other.id == repo_id {
+            continue;
+        }
+        let Some(branch) = normalised_url(&other.svn_url, &other.svn_branch) else {
+            continue;
+        };
+        let how = if branch == tags {
+            "is"
+        } else if branch.starts_with(&format!("{tags}/")) {
+            "contains"
+        } else if tags.starts_with(&format!("{branch}/")) {
+            "lies inside"
+        } else {
+            continue;
+        };
+        return Ok(Some(format!(
+            "SVN tags path {tags_path} {how} the SVN branch of pair {}",
+            other.name
+        )));
+    }
+    Ok(None)
+}
+
 /// The hold reason for a Git tag name tag sync does not carry, if any.
 /// Nested names (`a/b`) are held rather than mapped to nested SVN
 /// directories. Other names are carried when they are one plain segment:
@@ -161,7 +226,8 @@ pub fn tag_name_problem(name: &str) -> Option<&'static str> {
 /// What one tag sync pass did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct TagSyncReport {
-    /// Why the pass did nothing, when it did nothing.
+    /// Why the pass did nothing, when it did nothing: `off`, `unchanged`
+    /// (nothing changed since the last completed pass), or why it ended early.
     pub skipped: Option<String>,
     pub created: usize,
     pub moved: usize,
@@ -169,18 +235,60 @@ pub struct TagSyncReport {
     /// Holds reported in this pass (new or changed).
     pub held: usize,
     pub waiting: usize,
+    /// Git commands the pass ran, the tag fetch included.
+    pub git_commands: usize,
+    /// SVN commands the pass ran (reads and writes).
+    pub svn_commands: usize,
 }
+
+/// A test seam called with the SVN path a replace or delete is about to
+/// write, after it was checked and before the write is sent.
+pub type BeforeTagWrite = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Everything a pass needs from the engine.
 pub struct TagSyncContext<'a> {
     pub db: &'a Database,
     pub repo_id: &'a str,
-    /// The engine's SVN client: its credentials and timeouts.
+    /// The engine's SVN client: its credentials, timeouts and cancellation.
     pub svn: SvnClient,
     /// The engine's Git bridge.
     pub git_dir: PathBuf,
     pub git_token: Option<String>,
+    /// Stops the pass's Git commands (the SVN client carries its own).
+    pub cancel: Option<Arc<AtomicBool>>,
     pub fault: Option<TagSyncFault>,
+    pub before_write: Option<BeforeTagWrite>,
+    git_commands: AtomicUsize,
+    svn_commands: AtomicUsize,
+}
+
+impl<'a> TagSyncContext<'a> {
+    pub fn new(
+        db: &'a Database,
+        repo_id: &'a str,
+        svn: SvnClient,
+        git_dir: PathBuf,
+        git_token: Option<String>,
+    ) -> Self {
+        Self {
+            cancel: svn.cancel_signal().cloned(),
+            db,
+            repo_id,
+            svn,
+            git_dir,
+            git_token,
+            fault: None,
+            before_write: None,
+            git_commands: AtomicUsize::new(0),
+            svn_commands: AtomicUsize::new(0),
+        }
+    }
+
+    /// The SVN client, for one command (counted).
+    fn svn_cmd(&self) -> &SvnClient {
+        self.svn_commands.fetch_add(1, Ordering::Relaxed);
+        &self.svn
+    }
 }
 
 /// A Git tag of the remote as fetched.
@@ -206,8 +314,8 @@ impl From<SvnError> for Stop {
     }
 }
 
-impl From<crate::errors::DatabaseError> for Stop {
-    fn from(error: crate::errors::DatabaseError) -> Self {
+impl From<DatabaseError> for Stop {
+    fn from(error: DatabaseError) -> Self {
         Stop::Pass(format!("tag records could not be written: {error}"))
     }
 }
@@ -225,6 +333,8 @@ pub async fn run(ctx: &TagSyncContext<'_>) -> TagSyncReport {
             Stop::Fault => report.skipped = Some("fault".into()),
         }
     }
+    report.git_commands = ctx.git_commands.load(Ordering::Relaxed);
+    report.svn_commands = ctx.svn_commands.load(Ordering::Relaxed);
     report
 }
 
@@ -239,6 +349,167 @@ impl Pair {
     fn url(&self, path: &str) -> Result<String, SvnError> {
         configured_branch_url(&self.svn_url, path)
     }
+}
+
+/// SVN as one revision shows it: every check of a pass reads this revision,
+/// and every write of the pass names it as its base, so SVN refuses a write
+/// whose path changed after the check.
+struct SvnView {
+    rev: i64,
+    /// The tags directory's entries, listed once (`None` inside: no such
+    /// directory).
+    tags: Option<Option<BTreeMap<String, SvnNodeAtHead>>>,
+    /// Directories this pass created.
+    made: BTreeSet<String>,
+    /// This pass wrote to SVN.
+    wrote: bool,
+}
+
+impl SvnView {
+    fn new(rev: i64) -> Self {
+        Self {
+            rev,
+            tags: None,
+            made: BTreeSet::new(),
+            wrote: false,
+        }
+    }
+
+    /// The tags directory's entries, listed once for the pass; `None` when
+    /// there is no such directory.
+    async fn tags_dir(
+        &mut self,
+        ctx: &TagSyncContext<'_>,
+        pair: &Pair,
+    ) -> Result<Option<&BTreeMap<String, SvnNodeAtHead>>, Stop> {
+        if self.tags.is_none() {
+            let listed = ctx
+                .svn_cmd()
+                .children_at(&pair.url(&pair.tags_path)?, self.rev)
+                .await?;
+            self.tags = Some(listed);
+        }
+        Ok(self.tags.as_ref().and_then(Option::as_ref))
+    }
+
+    /// The node at `path`. A name directly under the tags path comes from
+    /// the one listing of the tags directory; any other path is read alone.
+    async fn node(
+        &mut self,
+        ctx: &TagSyncContext<'_>,
+        pair: &Pair,
+        path: &str,
+    ) -> Result<Option<SvnNodeAtHead>, Stop> {
+        let name = path
+            .strip_prefix(&pair.tags_path)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .filter(|name| !name.is_empty() && !name.contains('/'));
+        if let Some(name) = name {
+            return Ok(self
+                .tags_dir(ctx, pair)
+                .await?
+                .and_then(|children| children.get(name).cloned()));
+        }
+        if self.made.contains(path)
+            || (path == pair.tags_path && self.tags_dir(ctx, pair).await?.is_some())
+        {
+            return Ok(Some(SvnNodeAtHead {
+                kind: "dir".into(),
+                last_changed_rev: self.rev,
+            }));
+        }
+        Ok(ctx
+            .svn_cmd()
+            .node_at(&pair.url(path)?, Some(self.rev))
+            .await?)
+    }
+}
+
+/// Which fetched tags' commits Git can reach from a commit: one
+/// `for-each-ref --merged` for each commit asked about, for every tag.
+#[derive(Default)]
+struct Reach {
+    from: BTreeMap<String, HashSet<String>>,
+}
+
+impl Reach {
+    async fn reaches(&mut self, ctx: &TagSyncContext<'_>, from: &str, tag: &str) -> bool {
+        if !self.from.contains_key(from) {
+            let merged = format!("--merged={from}");
+            let names = git(
+                ctx,
+                &[
+                    "for-each-ref",
+                    &merged,
+                    "--format=%(refname)",
+                    TAG_NAMESPACE,
+                ],
+            )
+            .await
+            .filter(|output| output.status.success())
+            .map(|output| {
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .filter_map(|line| line.strip_prefix(TAG_NAMESPACE))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+            self.from.insert(from.to_string(), names);
+        }
+        self.from.get(from).is_some_and(|names| names.contains(tag))
+    }
+}
+
+/// What the fetch found: the tags, and the listing as Git printed it.
+struct Fetched {
+    tags: Vec<GitTag>,
+    listing: String,
+    /// Tags of a tag, not peeled yet.
+    nested: Vec<usize>,
+}
+
+/// The fingerprint of everything a pass decides from: when it equals the
+/// one the last completed pass left, the pass would change nothing.
+#[allow(clippy::too_many_arguments)]
+fn fingerprint(
+    pair: &Pair,
+    overlap: Option<&str>,
+    listing: &str,
+    youngest: i64,
+    watermark: &str,
+    mapping: &str,
+    rows: &[PairTag],
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let mut part = |value: &str| {
+        hash.update(value.len().to_le_bytes());
+        hash.update(value.as_bytes());
+    };
+    part("tag-sync-fingerprint-v1");
+    part(&pair.svn_url);
+    part(&pair.branch_path);
+    part(&pair.tags_path);
+    part(overlap.unwrap_or_default());
+    part(listing);
+    part(&youngest.to_string());
+    part(watermark);
+    part(mapping);
+    for row in rows {
+        part(&format!(
+            "{}\0{:?}\0{:?}\0{:?}\0{:?}\0{:?}\0{:?}\0{:?}",
+            row.name,
+            row.state,
+            row.reason,
+            row.git_target_sha,
+            row.svn_path,
+            row.svn_revision_created,
+            row.svn_copy_git_sha,
+            row.intent.as_ref().map(|intent| &intent.id)
+        ));
+    }
+    hex::encode(hash.finalize())
 }
 
 async fn pass(ctx: &TagSyncContext<'_>, report: &mut TagSyncReport) -> Result<(), Stop> {
@@ -268,30 +539,86 @@ async fn pass(ctx: &TagSyncContext<'_>, report: &mut TagSyncReport) -> Result<()
         tags_path,
     };
 
-    let tags = fetch_tags(ctx).await?;
+    // What every cycle pays: the fetch, one listing, SVN's youngest revision.
+    let mut fetched = fetch_tags(ctx).await?;
+    let listing = std::mem::take(&mut fetched.listing);
+    let youngest = ctx.svn_cmd().info().await?.latest_rev;
+    let overlap = tags_path_overlap(ctx.db, ctx.repo_id, &pair.svn_url, &pair.tags_path)?;
+    let watermark = ctx.db.get_repo_watermark(ctx.repo_id)?.1;
+    let mapping = ctx.db.tag_sync_mapping_progress(ctx.repo_id)?;
+    let rows = ctx.db.pair_tags(ctx.repo_id)?;
+    let inputs = |rows: &[PairTag]| {
+        fingerprint(
+            &pair,
+            overlap.as_deref(),
+            &listing,
+            youngest,
+            &watermark,
+            &mapping,
+            rows,
+        )
+    };
+    let settled = rows.iter().all(|row| row.intent.is_none());
+    if settled && ctx.db.tag_sync_fingerprint(ctx.repo_id)? == Some(inputs(&rows)) {
+        report.skipped = Some("unchanged".into());
+        return Ok(());
+    }
+    ctx.db.set_tag_sync_fingerprint(ctx.repo_id, None)?;
+    peel_nested(ctx, &mut fetched).await;
 
+    let mut view = SvnView::new(youngest);
     // Settle what an earlier pass left in flight before planning anything.
-    for row in ctx.db.pair_tags(ctx.repo_id)? {
+    for row in &rows {
         if let Some(intent) = &row.intent {
-            settle(ctx, &pair, &row, intent, report).await?;
+            settle(ctx, &pair, &mut view, row, intent, report).await?;
         }
     }
-
-    let rows: std::collections::BTreeMap<String, PairTag> = ctx
+    let rows: BTreeMap<String, PairTag> = ctx
         .db
         .pair_tags(ctx.repo_id)?
         .into_iter()
         .map(|row| (row.name.clone(), row))
         .collect();
-    let watermark = ctx.db.get_repo_watermark(ctx.repo_id)?.1;
-    for tag in &tags {
-        plan_tag(ctx, &pair, tag, rows.get(&tag.name), &watermark, report).await?;
-    }
-    for (name, row) in &rows {
-        if row.intent.is_some() || tags.iter().any(|tag| &tag.name == name) {
-            continue;
+
+    if let Some(problem) = &overlap {
+        // Nothing is written under a path another pair syncs as its branch.
+        warn!(repo_id = ctx.repo_id, problem, "tag sync holds every tag");
+        for tag in &fetched.tags {
+            let row = rows.get(&tag.name);
+            if row.is_some_and(|row| row.intent.is_some()) {
+                continue;
+            }
+            hold(
+                ctx,
+                row,
+                &tag.name,
+                tag.commit.as_deref(),
+                state::HELD,
+                reason::TAGS_PATH_OVERLAPS_PAIR,
+                report,
+            )?;
         }
-        plan_removed(ctx, &pair, row, report).await?;
+    } else {
+        let mut reach = Reach::default();
+        for tag in &fetched.tags {
+            plan_tag(
+                ctx,
+                &pair,
+                &mut view,
+                &mut reach,
+                tag,
+                rows.get(&tag.name),
+                &watermark,
+                report,
+            )
+            .await?;
+        }
+        for (name, row) in &rows {
+            if row.intent.is_some() || fetched.tags.iter().any(|tag| &tag.name == name) {
+                continue;
+            }
+            plan_removed(ctx, &pair, &mut view, row, report).await?;
+        }
     }
     if report.created + report.moved + report.deleted + report.held > 0 {
         info!(
@@ -304,10 +631,21 @@ async fn pass(ctx: &TagSyncContext<'_>, report: &mut TagSyncReport) -> Result<()
             "tag sync pass"
         );
     }
+    // A pass that wrote nothing leaves the fingerprint of what it saw, with
+    // the rows as it left them: the next cycle stops early unless something
+    // changes. After a write, SVN's youngest revision moved anyway.
+    if !view.wrote {
+        let rows = ctx.db.pair_tags(ctx.repo_id)?;
+        if rows.iter().all(|row| row.intent.is_none()) {
+            ctx.db
+                .set_tag_sync_fingerprint(ctx.repo_id, Some(&inputs(&rows)))?;
+        }
+    }
     Ok(())
 }
 
 async fn git(ctx: &TagSyncContext<'_>, args: &[&str]) -> Option<std::process::Output> {
+    ctx.git_commands.fetch_add(1, Ordering::Relaxed);
     let auth = crate::git::subprocess_auth::GitHttpAuth::for_workdir_origin(
         &ctx.git_dir,
         ctx.git_token.as_deref(),
@@ -319,16 +657,20 @@ async fn git(ctx: &TagSyncContext<'_>, args: &[&str]) -> Option<std::process::Ou
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    crate::process::run(tokio::process::Command::from(command), GIT_TIMEOUT, None)
-        .await
-        .ok()
+    crate::process::run(
+        tokio::process::Command::from(command),
+        GIT_TIMEOUT,
+        ctx.cancel.as_ref(),
+    )
+    .await
+    .ok()
 }
 
 /// Fetch the remote's tags into the private namespace, pruning tags the
 /// remote no longer has and following tags it moved, then list them. The
 /// branch fetches elsewhere keep `--no-tags`; so does this one, which takes
 /// tags only through its explicit refspec.
-async fn fetch_tags(ctx: &TagSyncContext<'_>) -> Result<Vec<GitTag>, Stop> {
+async fn fetch_tags(ctx: &TagSyncContext<'_>) -> Result<Fetched, Stop> {
     let refspec = format!("+refs/tags/*:{TAG_NAMESPACE}*");
     let fetched = git(
         ctx,
@@ -355,19 +697,23 @@ async fn fetch_tags(ctx: &TagSyncContext<'_>) -> Result<Vec<GitTag>, Stop> {
         }
         None => return Err(Stop::Pass("Git tags could not be fetched".into())),
     }
+    // The inspected branch tip is listed too: whether a tag waits depends on it.
     let listed = git(
         ctx,
         &[
             "for-each-ref",
             "--format=%(refname)%00%(objecttype)%00%(objectname)%00%(*objecttype)%00%(*objectname)",
             TAG_NAMESPACE,
+            INSPECTED_TIP,
         ],
     )
     .await
     .filter(|output| output.status.success())
     .ok_or_else(|| Stop::Pass("fetched Git tags could not be listed".into()))?;
+    let listing = String::from_utf8_lossy(&listed.stdout).to_string();
     let mut tags = Vec::new();
-    for line in String::from_utf8_lossy(&listed.stdout).lines() {
+    let mut nested = Vec::new();
+    for line in listing.lines() {
         let fields: Vec<&str> = line.split('\0').collect();
         let [refname, kind, object, peeled_kind, peeled] = fields.as_slice() else {
             continue;
@@ -379,13 +725,8 @@ async fn fetch_tags(ctx: &TagSyncContext<'_>) -> Result<Vec<GitTag>, Stop> {
             ("commit", _) => (Some(object.to_string()), None),
             ("tag", "commit") => (Some(peeled.to_string()), Some(object.to_string())),
             ("tag", "tag") => {
-                // A tag of a tag: peel it the long way.
-                let target = format!("{object}^{{commit}}");
-                let commit = git(ctx, &["rev-parse", "--verify", "--quiet", &target])
-                    .await
-                    .filter(|output| output.status.success())
-                    .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string());
-                (commit, Some(object.to_string()))
+                nested.push(tags.len());
+                (None, Some(object.to_string()))
             }
             ("tag", _) => (None, Some(object.to_string())),
             _ => (None, None),
@@ -396,13 +737,26 @@ async fn fetch_tags(ctx: &TagSyncContext<'_>) -> Result<Vec<GitTag>, Stop> {
             tag_object,
         });
     }
-    Ok(tags)
+    Ok(Fetched {
+        tags,
+        listing,
+        nested,
+    })
 }
 
-async fn is_ancestor(ctx: &TagSyncContext<'_>, commit: &str, of: &str) -> bool {
-    git(ctx, &["merge-base", "--is-ancestor", commit, of])
-        .await
-        .is_some_and(|output| output.status.success())
+/// Peel each tag of a tag the long way. Only such tags cost a command each,
+/// and only in a pass that runs.
+async fn peel_nested(ctx: &TagSyncContext<'_>, fetched: &mut Fetched) {
+    for index in std::mem::take(&mut fetched.nested) {
+        let Some(object) = fetched.tags[index].tag_object.clone() else {
+            continue;
+        };
+        let target = format!("{object}^{{commit}}");
+        fetched.tags[index].commit = git(ctx, &["rev-parse", "--verify", "--quiet", &target])
+            .await
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string());
+    }
 }
 
 /// The SVN log message of a tag write: the annotated tag's message when
@@ -464,25 +818,54 @@ async fn tagger(ctx: &TagSyncContext<'_>, tag: &GitTag) -> Option<String> {
     })
 }
 
+fn carries(message: &str, intent_id: &str) -> bool {
+    message
+        .lines()
+        .any(|line| line.trim() == format!("{LOG_TRAILER} {intent_id}"))
+}
+
 /// Settle a write an earlier pass recorded and did not confirm.
 async fn settle(
     ctx: &TagSyncContext<'_>,
     pair: &Pair,
+    view: &mut SvnView,
     row: &PairTag,
     intent: &TagWriteIntent,
     report: &mut TagSyncReport,
 ) -> Result<(), Stop> {
     let url = pair.url(&intent.svn_path)?;
-    let node = ctx.svn.node_at_head(&url).await?;
+    let node = view.node(ctx, pair, &intent.svn_path).await?;
     let ours = match &node {
-        Some(node) => ctx
-            .svn
-            .revision_message(&url, node.last_changed_rev)
-            .await?
-            .lines()
-            .any(|line| line.trim() == format!("{LOG_TRAILER} {}", intent.id)),
+        Some(node) => carries(
+            &ctx.svn_cmd()
+                .revision_message(&url, node.last_changed_rev)
+                .await?,
+            &intent.id,
+        ),
         None => false,
     };
+    // A delete whose path holds a node again: SVN has the delete when a
+    // revision since the intent, on the parent directory, carries its id
+    // (the path was made again by hand after it).
+    let deleted_then_made_again = match (intent.action, &node) {
+        (TagWriteAction::Delete, Some(_)) => {
+            let parent = intent
+                .svn_path
+                .rsplit_once('/')
+                .map(|(parent, _)| parent)
+                .unwrap_or_default();
+            view.rev > intent.pre_write_revision
+                && ctx
+                    .svn_cmd()
+                    .revision_messages(&pair.url(parent)?, intent.pre_write_revision + 1, view.rev)
+                    .await?
+                    .iter()
+                    .any(|(_, message)| carries(message, &intent.id))
+        }
+        _ => false,
+    };
+    let delete_done =
+        intent.action == TagWriteAction::Delete && (node.is_none() || deleted_then_made_again);
     match (intent.action, node, ours) {
         (TagWriteAction::Create | TagWriteAction::Replace, Some(node), true) => {
             ctx.db.confirm_pair_tag_write(
@@ -494,7 +877,9 @@ async fn settle(
             info!(repo_id = ctx.repo_id, tag = %row.name, revision = node.last_changed_rev, "recorded tag write confirmed from SVN");
             audit_write(ctx, row, intent, node.last_changed_rev, None, report);
         }
-        (TagWriteAction::Delete, None, _) => {
+        (TagWriteAction::Delete, _, _) if delete_done => {
+            // The row goes with the confirmation: a path made again by hand
+            // is not the engine's and is never looked at for this row again.
             ctx.db.confirm_pair_tag_write(
                 ctx.repo_id,
                 &row.name,
@@ -575,18 +960,27 @@ fn audit_write(
     });
 }
 
-/// Record a hold or a wait; a new or changed hold is audited once.
+/// Record a hold or a wait; a new or changed hold is audited once. Nothing
+/// is written when `row` already says so.
 fn hold(
     ctx: &TagSyncContext<'_>,
+    row: Option<&PairTag>,
     name: &str,
     commit: Option<&str>,
     state_value: &str,
     why: &str,
     report: &mut TagSyncReport,
 ) -> Result<(), Stop> {
-    let changed = ctx
-        .db
-        .set_pair_tag_status(ctx.repo_id, name, commit, state_value, Some(why))?;
+    let same = row.is_some_and(|row| {
+        row.intent.is_none()
+            && row.state == state_value
+            && row.reason.as_deref() == Some(why)
+            && row.git_target_sha.as_deref() == commit
+    });
+    let changed = !same
+        && ctx
+            .db
+            .set_pair_tag_status(ctx.repo_id, name, commit, state_value, Some(why))?;
     if state_value == state::WAITING {
         report.waiting += 1;
         return Ok(());
@@ -613,9 +1007,12 @@ fn hold(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn plan_tag(
     ctx: &TagSyncContext<'_>,
     pair: &Pair,
+    view: &mut SvnView,
+    reach: &mut Reach,
     tag: &GitTag,
     row: Option<&PairTag>,
     watermark: &str,
@@ -623,11 +1020,12 @@ async fn plan_tag(
 ) -> Result<(), Stop> {
     let commit = tag.commit.as_deref();
     if let Some(why) = tag_name_problem(&tag.name) {
-        return hold(ctx, &tag.name, commit, state::HELD, why, report);
+        return hold(ctx, row, &tag.name, commit, state::HELD, why, report);
     }
     let Some(commit) = commit else {
         return hold(
             ctx,
+            row,
             &tag.name,
             None,
             state::HELD,
@@ -642,14 +1040,14 @@ async fn plan_tag(
         // Not mapped: handled without an SVN revision, still to come, or
         // not on the branch at all. The engine's copy, if any, stays.
         let (state_value, why) =
-            if !watermark.is_empty() && is_ancestor(ctx, commit, watermark).await {
+            if !watermark.is_empty() && reach.reaches(ctx, watermark, &tag.name).await {
                 (state::HELD, reason::COMMIT_HAS_NO_SVN_REVISION)
-            } else if is_ancestor(ctx, commit, INSPECTED_TIP).await {
+            } else if reach.reaches(ctx, INSPECTED_TIP, &tag.name).await {
                 (state::WAITING, reason::COMMIT_NOT_SYNCED_YET)
             } else {
                 (state::HELD, reason::COMMIT_NOT_ON_PAIR_BRANCH)
             };
-        return hold(ctx, &tag.name, Some(commit), state_value, why, report);
+        return hold(ctx, row, &tag.name, Some(commit), state_value, why, report);
     };
 
     let target_path = format!("{}/{}", pair.tags_path, tag.name);
@@ -670,87 +1068,54 @@ async fn plan_tag(
         }
     }
 
+    let held = |why: &'static str| (state::HELD, why);
     let action = match engine_copy {
-        Some((path, created)) => {
-            match ctx.svn.node_at_head(&pair.url(path)?).await? {
-                Some(node) if node.last_changed_rev != created => {
-                    return hold(
-                        ctx,
-                        &tag.name,
-                        Some(commit),
-                        state::HELD,
-                        reason::SVN_TAG_CHANGED_OUTSIDE,
-                        report,
-                    );
-                }
-                Some(_) => {
-                    if path != target_path
-                        && ctx
-                            .svn
-                            .node_at_head(&pair.url(&target_path)?)
-                            .await?
-                            .is_some()
-                    {
-                        return hold(
-                            ctx,
-                            &tag.name,
-                            Some(commit),
-                            state::HELD,
-                            reason::TAG_EXISTS_IN_SVN,
-                            report,
-                        );
-                    }
-                    TagWriteAction::Replace
-                }
-                // The copy is gone from SVN: start again with a new one.
-                None => {
-                    if ctx
-                        .svn
-                        .node_at_head(&pair.url(&target_path)?)
-                        .await?
-                        .is_some()
-                    {
-                        return hold(
-                            ctx,
-                            &tag.name,
-                            Some(commit),
-                            state::HELD,
-                            reason::TAG_EXISTS_IN_SVN,
-                            report,
-                        );
-                    }
-                    TagWriteAction::Create
+        Some((path, created)) => match view.node(ctx, pair, path).await? {
+            Some(node) if node.last_changed_rev != created => {
+                Err(held(reason::SVN_TAG_CHANGED_OUTSIDE))
+            }
+            Some(_) => {
+                if path != target_path && view.node(ctx, pair, &target_path).await?.is_some() {
+                    Err(held(reason::TAG_EXISTS_IN_SVN))
+                } else {
+                    Ok(TagWriteAction::Replace)
                 }
             }
-        }
+            // The copy is gone from SVN: start again with a new one.
+            None => {
+                if view.node(ctx, pair, &target_path).await?.is_some() {
+                    Err(held(reason::TAG_EXISTS_IN_SVN))
+                } else {
+                    Ok(TagWriteAction::Create)
+                }
+            }
+        },
         None => {
-            if ctx
-                .svn
-                .node_at_head(&pair.url(&target_path)?)
-                .await?
-                .is_some()
-            {
-                return hold(
-                    ctx,
-                    &tag.name,
-                    Some(commit),
-                    state::HELD,
-                    reason::TAG_EXISTS_IN_SVN,
-                    report,
-                );
+            if view.node(ctx, pair, &target_path).await?.is_some() {
+                Err(held(reason::TAG_EXISTS_IN_SVN))
+            } else {
+                Ok(TagWriteAction::Create)
             }
-            TagWriteAction::Create
         }
     };
+    let action = match action {
+        Ok(action) => action,
+        Err((state_value, why)) => {
+            return hold(ctx, row, &tag.name, Some(commit), state_value, why, report);
+        }
+    };
+    let replaced = match action {
+        TagWriteAction::Replace => engine_copy.map(|(path, _)| path.to_string()),
+        _ => None,
+    };
 
-    let pre_write_revision = ctx.svn.info().await?.latest_rev;
     let intent = TagWriteIntent {
         id: uuid::Uuid::new_v4().to_string(),
         action,
         git_sha: Some(commit.to_string()),
         svn_path: target_path.clone(),
         source_revision: Some(source_revision),
-        pre_write_revision,
+        pre_write_revision: view.rev,
     };
     let row_before = row.cloned().unwrap_or_else(|| PairTag {
         name: tag.name.clone(),
@@ -770,15 +1135,12 @@ async fn plan_tag(
         "created"
     };
     let message = tag_message(ctx, tag, commit, &intent.id, label).await;
-    ctx.db
-        .record_pair_tag_write(ctx.repo_id, &tag.name, Some(commit), &intent)?;
-    if ctx.fault == Some(TagSyncFault::StopAfterIntent) {
-        return Err(Stop::Fault);
+    let made = missing_parents(ctx, pair, view, &target_path).await?;
+    let mut actions = Vec::new();
+    for parent in &made {
+        actions.extend(["mkdir".to_string(), pair.url(parent)?]);
     }
-
-    let mut actions = missing_parents(ctx, pair, &target_path).await?;
-    if action == TagWriteAction::Replace {
-        let (old, _) = engine_copy.expect("a replace has the engine's copy");
+    if let Some(old) = &replaced {
         actions.extend(["rm".to_string(), pair.url(old)?]);
     }
     actions.extend([
@@ -787,39 +1149,23 @@ async fn plan_tag(
         pair.branch_url.clone(),
         pair.url(&target_path)?,
     ]);
-    let written = match ctx.svn.url_operations(&actions, &message).await {
-        Err(SvnError::BinaryNotFound(_)) => {
-            // Without svnmucc a move is two revisions: the delete, then the
-            // copy. Both carry the write's id.
-            if action == TagWriteAction::Replace {
-                let (old, _) = engine_copy.expect("a replace has the engine's copy");
-                ctx.svn.url_delete(&pair.url(old)?, &message).await?;
-            }
-            ctx.svn
-                .url_copy(
-                    &pair.branch_url,
-                    source_revision,
-                    &pair.url(&target_path)?,
-                    &message,
-                )
-                .await
-        }
-        other => other,
+    let Some(revision) = write(
+        ctx,
+        view,
+        &tag.name,
+        Some(commit),
+        &intent,
+        replaced.as_deref(),
+        &actions,
+        &message,
+        report,
+    )
+    .await?
+    else {
+        return Ok(());
     };
-    let revision = match written {
-        Ok(revision) => revision,
-        Err(error) => {
-            // The write may or may not be in SVN; the next pass settles it
-            // from SVN before anything else is written for this tag.
-            return Err(Stop::Pass(format!(
-                "SVN write for tag {} failed; settled at the next cycle: {error}",
-                tag.name
-            )));
-        }
-    };
-    if ctx.fault == Some(TagSyncFault::StopAfterWrite) {
-        return Err(Stop::Fault);
-    }
+    // The parents this write made exist for the pass's later writes.
+    view.made.extend(made);
     if ctx
         .db
         .confirm_pair_tag_write(ctx.repo_id, &tag.name, &intent.id, revision)?
@@ -838,34 +1184,113 @@ async fn plan_tag(
     Ok(())
 }
 
-/// `svnmucc mkdir` actions for the parents of `path` that HEAD lacks,
-/// outermost first (svnmucc has no `--parents`).
+/// Record the intent, then send one `svnmucc` commit based on the view's
+/// revision. `Some(revision)` when SVN took it; `None` when SVN refused it
+/// because a path changed after the check: nothing was written, the intent
+/// is dropped, and a replace or delete is held with
+/// [`reason::SVN_TAG_CHANGED_OUTSIDE`].
+#[allow(clippy::too_many_arguments)]
+async fn write(
+    ctx: &TagSyncContext<'_>,
+    view: &mut SvnView,
+    name: &str,
+    commit: Option<&str>,
+    intent: &TagWriteIntent,
+    changed_path: Option<&str>,
+    actions: &[String],
+    message: &str,
+    report: &mut TagSyncReport,
+) -> Result<Option<i64>, Stop> {
+    ctx.db
+        .record_pair_tag_write(ctx.repo_id, name, commit, intent)?;
+    if ctx.fault == Some(TagSyncFault::StopAfterIntent) {
+        return Err(Stop::Fault);
+    }
+    if let (Some(path), Some(before_write)) = (changed_path, &ctx.before_write) {
+        before_write(path);
+    }
+    let written = ctx
+        .svn_cmd()
+        .url_operations(actions, message, view.rev)
+        .await;
+    let revision = match written {
+        Ok(revision) => revision,
+        Err(error) if is_out_of_date(&error) => {
+            // SVN refused the whole commit: nothing of it is in SVN.
+            ctx.db
+                .abandon_pair_tag_write(ctx.repo_id, name, &intent.id, false)?;
+            if changed_path.is_some() {
+                warn!(repo_id = ctx.repo_id, tag = name, %error, "SVN refused a tag write: the copy changed after it was checked");
+                let row = ctx.db.pair_tag(ctx.repo_id, name)?;
+                hold(
+                    ctx,
+                    row.as_ref(),
+                    name,
+                    commit,
+                    state::HELD,
+                    reason::SVN_TAG_CHANGED_OUTSIDE,
+                    report,
+                )?;
+            } else {
+                info!(repo_id = ctx.repo_id, tag = name, %error, "SVN refused a tag copy: the path changed after it was checked; planning again");
+            }
+            return Ok(None);
+        }
+        Err(error @ SvnError::BinaryNotFound(_)) => {
+            // Nothing was sent. Without svnmucc no write can name its base.
+            ctx.db
+                .abandon_pair_tag_write(ctx.repo_id, name, &intent.id, false)?;
+            return Err(Stop::Pass(format!(
+                "tag sync needs svnmucc (part of Subversion): {error}"
+            )));
+        }
+        Err(error) => {
+            // The write may or may not be in SVN; the next pass settles it
+            // from SVN before anything else is written for this tag.
+            return Err(Stop::Pass(format!(
+                "SVN write for tag {name} failed; settled at the next cycle: {error}"
+            )));
+        }
+    };
+    view.wrote = true;
+    if ctx.fault == Some(TagSyncFault::StopAfterWrite) {
+        return Err(Stop::Fault);
+    }
+    Ok(Some(revision))
+}
+
+/// The parents of `path`, outermost first.
+fn parent_paths(path: &str) -> Vec<String> {
+    let parts: Vec<&str> = path.split('/').collect();
+    (1..parts.len()).map(|end| parts[..end].join("/")).collect()
+}
+
+/// The parents of `path` that the view lacks, outermost first: `svnmucc`
+/// has no `--parents`, so each gets a `mkdir` action.
 async fn missing_parents(
     ctx: &TagSyncContext<'_>,
     pair: &Pair,
+    view: &mut SvnView,
     path: &str,
 ) -> Result<Vec<String>, Stop> {
-    let parts: Vec<&str> = path.split('/').collect();
     let mut missing = Vec::new();
-    for end in (1..parts.len()).rev() {
-        let parent = parts[..end].join("/");
-        if ctx.svn.node_at_head(&pair.url(&parent)?).await?.is_some() {
+    for parent in parent_paths(path).into_iter().rev() {
+        if view.node(ctx, pair, &parent).await?.is_some() {
             break;
         }
         missing.push(parent);
     }
-    let mut actions = Vec::new();
-    for parent in missing.iter().rev() {
-        actions.extend(["mkdir".to_string(), pair.url(parent)?]);
-    }
-    Ok(actions)
+    missing.reverse();
+    Ok(missing)
 }
 
 /// A tag row whose Git tag is gone: delete the engine's copy, if SVN still
-/// holds it as the engine left it; forget the row otherwise.
+/// holds it as the engine left it. Otherwise the row goes: the copy is gone,
+/// or someone changed it (held once, reported, and never touched again).
 async fn plan_removed(
     ctx: &TagSyncContext<'_>,
     pair: &Pair,
+    view: &mut SvnView,
     row: &PairTag,
     report: &mut TagSyncReport,
 ) -> Result<(), Stop> {
@@ -873,21 +1298,23 @@ async fn plan_removed(
         ctx.db.forget_pair_tag(ctx.repo_id, &row.name)?;
         return Ok(());
     };
-    let url = pair.url(path)?;
-    match ctx.svn.node_at_head(&url).await? {
+    match view.node(ctx, pair, path).await? {
         None => {
             ctx.db.forget_pair_tag(ctx.repo_id, &row.name)?;
             return Ok(());
         }
         Some(node) if node.last_changed_rev != created => {
-            return hold(
+            hold(
                 ctx,
+                Some(row),
                 &row.name,
                 None,
                 state::HELD,
                 reason::SVN_TAG_CHANGED_OUTSIDE,
                 report,
-            );
+            )?;
+            ctx.db.forget_pair_tag(ctx.repo_id, &row.name)?;
+            return Ok(());
         }
         Some(_) => {}
     }
@@ -897,34 +1324,31 @@ async fn plan_removed(
         git_sha: None,
         svn_path: path.to_string(),
         source_revision: None,
-        pre_write_revision: ctx.svn.info().await?.latest_rev,
+        pre_write_revision: view.rev,
     };
     let message = format!(
         "Delete tag {}\n\n[reposync] deleted tag {} (deleted in Git)\n{LOG_TRAILER} {}",
         row.name, row.name, intent.id
     );
-    ctx.db
-        .record_pair_tag_write(ctx.repo_id, &row.name, None, &intent)?;
-    if ctx.fault == Some(TagSyncFault::StopAfterIntent) {
-        return Err(Stop::Fault);
-    }
-    let written = match ctx
-        .svn
-        .url_operations(&["rm".to_string(), url.clone()], &message)
-        .await
-    {
-        Err(SvnError::BinaryNotFound(_)) => ctx.svn.url_delete(&url, &message).await,
-        other => other,
+    let actions = ["rm".to_string(), pair.url(path)?];
+    let Some(revision) = write(
+        ctx,
+        view,
+        &row.name,
+        None,
+        &intent,
+        Some(path),
+        &actions,
+        &message,
+        report,
+    )
+    .await?
+    else {
+        // Refused: held as changed outside. The Git tag is gone, so the
+        // row has nothing left to wait for.
+        ctx.db.forget_pair_tag(ctx.repo_id, &row.name)?;
+        return Ok(());
     };
-    let revision = written.map_err(|error| {
-        Stop::Pass(format!(
-            "SVN delete for tag {} failed; settled at the next cycle: {error}",
-            row.name
-        ))
-    })?;
-    if ctx.fault == Some(TagSyncFault::StopAfterWrite) {
-        return Err(Stop::Fault);
-    }
     if ctx
         .db
         .confirm_pair_tag_write(ctx.repo_id, &row.name, &intent.id, revision)?
@@ -972,6 +1396,63 @@ mod tests {
         assert!(tags_path_problem("trunk", "tags//x").is_some());
         assert!(tags_path_problem("trunk", "https://other/tags").is_some());
         assert!(tags_path_problem("", "tags").is_some());
+    }
+
+    #[test]
+    fn another_pairs_branch_is_compared_as_a_repository_url() {
+        let db = Database::in_memory().unwrap();
+        db.initialize().unwrap();
+        for (id, url, branch) in [
+            ("self", "file:///svn/repo", "trunk"),
+            ("feature", "FILE:///svn/repo/", "branches/feature"),
+            ("lib", "file:///svn/repo/sub", "lib"),
+            ("elsewhere", "file:///svn/other", "tags"),
+        ] {
+            db.conn()
+                .execute(
+                    "INSERT INTO repositories (id, name, svn_url, svn_branch, created_at, updated_at)
+                     VALUES (?1, ?1, ?2, ?3, 't', 't')",
+                    rusqlite::params![id, url, branch],
+                )
+                .unwrap();
+        }
+        let overlap =
+            |path: &str| tags_path_overlap(&db, "self", "file:///svn/repo", path).unwrap();
+        assert_eq!(overlap("tags"), None);
+        assert_eq!(overlap("sub/tags"), None);
+        assert_eq!(overlap("branches/feature-tags"), None);
+        for (path, how) in [
+            ("branches/feature", "is"),
+            ("branches", "contains"),
+            ("branches/feature/tags", "lies inside"),
+            ("sub", "contains"),
+            ("sub/lib/x", "lies inside"),
+        ] {
+            let problem = overlap(path).unwrap_or_else(|| panic!("{path}"));
+            assert!(
+                problem.contains(&format!(" {how} the SVN branch of pair ")),
+                "{problem}"
+            );
+        }
+    }
+
+    #[test]
+    fn svn_refusals_for_a_changed_path_are_told_apart() {
+        let refused = |stderr: &str| {
+            is_out_of_date(&SvnError::CommandFailed {
+                exit_code: 1,
+                stderr: stderr.into(),
+            })
+        };
+        assert!(refused(
+            "svnmucc: E160028: Directory '/tags/v1' is out of date"
+        ));
+        assert!(refused(
+            "svnmucc: E160020: File already exists: path '/tags'"
+        ));
+        assert!(refused("svnmucc: E170004: Item '/tags/v1' is out of date"));
+        assert!(!refused("svnmucc: E170001: Authorization failed"));
+        assert!(!is_out_of_date(&SvnError::BinaryNotFound("svnmucc".into())));
     }
 
     #[test]

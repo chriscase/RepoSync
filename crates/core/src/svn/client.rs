@@ -1391,24 +1391,28 @@ impl SvnClient {
             .and_then(|text| text.trim().parse().ok()))
     }
 
-    // -- Repository URL writes for tag sync ----------------------------------
+    // -- Repository URL reads and writes for tag sync -------------------------
 
-    /// The node at `url` in HEAD: its kind and the revision that last changed
-    /// it, or `None` when HEAD has no such path. `url` is a full repository
-    /// URL, not relative to this client's address.
-    pub async fn node_at_head(&self, url: &str) -> Result<Option<SvnNodeAtHead>, SvnError> {
+    /// The cancellation signal this client's commands honour, if any.
+    pub fn cancel_signal(&self) -> Option<&Arc<AtomicBool>> {
+        self.cancel.as_ref()
+    }
+
+    /// The node at `url` in revision `rev` (HEAD when `None`): its kind and
+    /// the revision that last changed it, or `None` when there is no such
+    /// path. `url` is a full repository URL, not relative to this client's
+    /// address.
+    pub async fn node_at(
+        &self,
+        url: &str,
+        rev: Option<i64>,
+    ) -> Result<Option<SvnNodeAtHead>, SvnError> {
         let output = match self
-            .run_svn(&["info", "--xml", "--", &literal_url(url, None)?])
+            .run_svn(&["info", "--xml", "--", &literal_url(url, rev)?])
             .await
         {
             Ok(output) => output,
-            Err(SvnError::CommandFailed { stderr, .. })
-                if stderr.contains("W170000")
-                    || stderr.contains("E170000")
-                    || stderr.contains("E200009")
-                    || stderr.contains("W160013")
-                    || stderr.contains("E160013") =>
-            {
+            Err(SvnError::CommandFailed { stderr, .. }) if path_absent(&stderr) => {
                 return Ok(None);
             }
             Err(error) => return Err(error),
@@ -1418,25 +1422,61 @@ impl SvnClient {
         let Some(entry) = document.descendants().find(|n| n.has_tag_name("entry")) else {
             return Ok(None);
         };
-        let kind = entry
-            .attribute("kind")
-            .ok_or_else(|| SvnError::XmlParseError("svn info entry has no kind".into()))?
-            .to_string();
-        let last_changed_rev = entry
-            .descendants()
-            .find(|n| n.has_tag_name("commit"))
-            .and_then(|n| n.attribute("revision"))
-            .and_then(|r| r.parse().ok())
-            .ok_or_else(|| SvnError::XmlParseError("svn info entry has no commit".into()))?;
-        Ok(Some(SvnNodeAtHead {
-            kind,
-            last_changed_rev,
-        }))
+        Ok(Some(node_of_entry(entry, "svn info")?))
+    }
+
+    /// The entries directly inside the directory `url` in revision `rev`,
+    /// by name, each with its kind and the revision that last changed it:
+    /// one `svn list`. `None` when there is no such path.
+    pub async fn children_at(
+        &self,
+        url: &str,
+        rev: i64,
+    ) -> Result<Option<std::collections::BTreeMap<String, SvnNodeAtHead>>, SvnError> {
+        let output = match self
+            .run_svn(&["list", "--xml", "--", &literal_url(url, Some(rev))?])
+            .await
+        {
+            Ok(output) => output,
+            Err(SvnError::CommandFailed { stderr, .. }) if path_absent(&stderr) => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let document = roxmltree::Document::parse(&output)
+            .map_err(|e| SvnError::XmlParseError(e.to_string()))?;
+        let mut children = std::collections::BTreeMap::new();
+        for entry in document.descendants().filter(|n| n.has_tag_name("entry")) {
+            let name = entry
+                .children()
+                .find(|n| n.has_tag_name("name"))
+                .and_then(|n| n.text())
+                .ok_or_else(|| SvnError::XmlParseError("svn list entry has no name".into()))?
+                .to_string();
+            children.insert(name, node_of_entry(entry, "svn list")?);
+        }
+        Ok(Some(children))
     }
 
     /// The log message of revision `rev`, read through `url` as it was then.
     pub async fn revision_message(&self, url: &str, rev: i64) -> Result<String, SvnError> {
-        let range = rev.to_string();
+        self.revision_messages(url, rev, rev)
+            .await?
+            .into_iter()
+            .find(|(revision, _)| *revision == rev)
+            .map(|(_, message)| message)
+            .ok_or(SvnError::RevisionNotFound(rev))
+    }
+
+    /// Each revision from `from` to `to` that changed `url` (as it was at
+    /// `to`) or anything below it, with its log message: one `svn log`.
+    pub async fn revision_messages(
+        &self,
+        url: &str,
+        from: i64,
+        to: i64,
+    ) -> Result<Vec<(i64, String)>, SvnError> {
+        let range = format!("{from}:{to}");
         let output = self
             .run_svn(&[
                 "log",
@@ -1444,21 +1484,29 @@ impl SvnClient {
                 "-r",
                 &range,
                 "--",
-                &literal_url(url, Some(rev))?,
+                &literal_url(url, Some(to))?,
             ])
             .await?;
-        parse_svn_log(&output)?
+        Ok(parse_svn_log(&output)?
             .into_iter()
-            .find(|entry| entry.revision == rev)
-            .map(|entry| entry.message)
-            .ok_or(SvnError::RevisionNotFound(rev))
+            .map(|entry| (entry.revision, entry.message))
+            .collect())
     }
 
     /// Commit URL operations as one revision with `svnmucc` and return it.
     /// Each action is `svnmucc` syntax with full URLs (no peg revisions:
     /// `svnmucc` takes `@` literally). The message goes through standard
     /// input, never the argument list.
-    pub async fn url_operations(&self, actions: &[String], message: &str) -> Result<i64, SvnError> {
+    ///
+    /// `base_revision` is the revision the caller checked SVN at: SVN refuses
+    /// the commit (see [`is_out_of_date`]) when a path it deletes or adds was
+    /// changed after it.
+    pub async fn url_operations(
+        &self,
+        actions: &[String],
+        message: &str,
+        base_revision: i64,
+    ) -> Result<i64, SvnError> {
         let mut cmd = Command::new("svnmucc");
         cmd.arg("--non-interactive")
             .arg("--no-auth-cache")
@@ -1466,6 +1514,8 @@ impl SvnClient {
             .arg(&self.username)
             .arg("--password")
             .arg(&self.password)
+            .arg("--revision")
+            .arg(base_revision.to_string())
             .arg("--file")
             .arg("-")
             .stdin(Stdio::from(crate::commit_message::input(message)?))
@@ -1473,7 +1523,7 @@ impl SvnClient {
             .stderr(Stdio::piped());
         self.apply_refresh_configuration(&mut cmd);
         cmd.args(actions);
-        debug!(actions = actions.len(), "running svnmucc");
+        debug!(actions = actions.len(), base_revision, "running svnmucc");
         let output = crate::process::run(cmd, SVN_COMMAND_TIMEOUT, self.cancel.as_ref())
             .await
             .map_err(|e| {
@@ -1502,92 +1552,6 @@ impl SvnClient {
                 exit_code: 0,
                 stderr: "could not read the committed revision from svnmucc".into(),
             })
-    }
-
-    /// Copy `source_url` at `source_rev` to the absent `target_url` with
-    /// `svn copy --parents`, as one revision. Used where `svnmucc` is not
-    /// installed; the caller has seen that the target is absent.
-    pub async fn url_copy(
-        &self,
-        source_url: &str,
-        source_rev: i64,
-        target_url: &str,
-        message: &str,
-    ) -> Result<i64, SvnError> {
-        let rev = source_rev.to_string();
-        self.run_url_write(
-            &[
-                "copy",
-                "--parents",
-                "-r",
-                &rev,
-                "--file",
-                "-",
-                "--encoding",
-                "UTF-8",
-                "--",
-                &literal_url(source_url, Some(source_rev))?,
-                &literal_url(target_url, None)?,
-            ],
-            message,
-        )
-        .await
-    }
-
-    /// Delete `url` with `svn rm`, as one revision.
-    pub async fn url_delete(&self, url: &str, message: &str) -> Result<i64, SvnError> {
-        self.run_url_write(
-            &[
-                "rm",
-                "--file",
-                "-",
-                "--encoding",
-                "UTF-8",
-                "--",
-                &literal_url(url, None)?,
-            ],
-            message,
-        )
-        .await
-    }
-
-    async fn run_url_write(&self, args: &[&str], message: &str) -> Result<i64, SvnError> {
-        let mut cmd = self.svn_command();
-        let (verb, rest) = args
-            .split_first()
-            .ok_or_else(|| SvnError::XmlParseError("missing SVN command".into()))?;
-        cmd.arg(verb)
-            .arg("--non-interactive")
-            .arg("--no-auth-cache")
-            .arg("--username")
-            .arg(&self.username)
-            .arg("--password")
-            .arg(&self.password)
-            .stdin(Stdio::from(crate::commit_message::input(message)?))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        self.apply_refresh_configuration(&mut cmd);
-        cmd.args(rest);
-        let output = crate::process::run(cmd, SVN_COMMAND_TIMEOUT, self.cancel.as_ref())
-            .await
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    SvnError::BinaryNotFound("svn".into())
-                } else {
-                    SvnError::IoError(e)
-                }
-            })?;
-        if !output.status.success() {
-            let stderr = self.command_stderr(&output.stderr);
-            let exit_code = output.status.code().unwrap_or(-1);
-            warn!(exit_code, %stderr, "svn URL write failed");
-            return Err(SvnError::CommandFailed { exit_code, stderr });
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        parse_committed_revision(&stdout).ok_or_else(|| SvnError::CommandFailed {
-            exit_code: 0,
-            stderr: "could not read the committed revision of an SVN URL write".into(),
-        })
     }
 
     // -- Internal helpers ----------------------------------------------------
@@ -1769,6 +1733,46 @@ impl SvnClient {
 
 /// When `REPOSYNC_SVN_DIAG_LOG` is set, append the program and argv.
 /// Password values are replaced. The command result is unchanged.
+/// SVN's answer for a path that is not there (`svn info`, `svn list`).
+fn path_absent(stderr: &str) -> bool {
+    ["W170000", "E170000", "E200009", "W160013", "E160013"]
+        .iter()
+        .any(|code| stderr.contains(code))
+}
+
+fn node_of_entry(entry: roxmltree::Node<'_, '_>, what: &str) -> Result<SvnNodeAtHead, SvnError> {
+    let kind = entry
+        .attribute("kind")
+        .ok_or_else(|| SvnError::XmlParseError(format!("{what} entry has no kind")))?
+        .to_string();
+    let last_changed_rev = entry
+        .descendants()
+        .find(|n| n.has_tag_name("commit"))
+        .and_then(|n| n.attribute("revision"))
+        .and_then(|r| r.parse().ok())
+        .ok_or_else(|| SvnError::XmlParseError(format!("{what} entry has no commit")))?;
+    Ok(SvnNodeAtHead {
+        kind,
+        last_changed_rev,
+    })
+}
+
+/// SVN refused a commit because a path it changes was changed after the
+/// commit's base revision (out of date), or a path it adds exists by now.
+/// Nothing of the commit is in SVN then.
+pub fn is_out_of_date(error: &SvnError) -> bool {
+    let SvnError::CommandFailed { stderr, .. } = error else {
+        return false;
+    };
+    [
+        "E160028", "E160020", "E160024", "E155011", "E170004", "E175005",
+    ]
+    .iter()
+    .any(|code| stderr.contains(code))
+        || stderr.contains("out of date")
+        || stderr.contains("out-of-date")
+}
+
 fn record_svn_diag(cmd: &Command) {
     let Ok(path) = std::env::var("REPOSYNC_SVN_DIAG_LOG") else {
         return;

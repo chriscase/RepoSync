@@ -166,7 +166,8 @@ impl Database {
     ) -> Result<bool, DatabaseError> {
         let conn = self.conn();
         let changed = conn.execute(
-            "UPDATE repositories SET sync_tags = ?1, svn_tags_path = ?2, updated_at = ?3 WHERE id = ?4",
+            "UPDATE repositories SET sync_tags = ?1, svn_tags_path = ?2, tag_sync_fingerprint = NULL,
+                updated_at = ?3 WHERE id = ?4",
             params![
                 i64::from(settings.sync_tags),
                 settings.svn_tags_path,
@@ -175,6 +176,47 @@ impl Database {
             ],
         )?;
         Ok(changed == 1)
+    }
+
+    /// The fingerprint the pair's last completed tag sync pass left, if any.
+    pub fn tag_sync_fingerprint(&self, repo_id: &str) -> Result<Option<String>, DatabaseError> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT tag_sync_fingerprint FROM repositories WHERE id = ?1",
+                [repo_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// Keep (or clear) the fingerprint of a completed tag sync pass. The
+    /// pair's `updated_at` stays: this is the engine's bookkeeping.
+    pub fn set_tag_sync_fingerprint(
+        &self,
+        repo_id: &str,
+        fingerprint: Option<&str>,
+    ) -> Result<(), DatabaseError> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE repositories SET tag_sync_fingerprint = ?1 WHERE id = ?2",
+            params![fingerprint, repo_id],
+        )?;
+        Ok(())
+    }
+
+    /// A cheap summary of the pair's applied commit mapping: it changes
+    /// whenever a mapping is applied, so tag sync knows to look again.
+    pub fn tag_sync_mapping_progress(&self, repo_id: &str) -> Result<String, DatabaseError> {
+        let conn = self.conn();
+        let (count, last, total): (i64, Option<i64>, f64) = conn.query_row(
+            "SELECT COUNT(*), MAX(rowid), TOTAL(svn_rev) FROM sync_records
+              WHERE repo_id = ?1 AND status = 'applied'",
+            [repo_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        Ok(format!("{count}:{}:{total}", last.unwrap_or_default()))
     }
 
     /// Every tag row of a pair, by name.
@@ -466,6 +508,39 @@ mod tests {
         assert_eq!(db.tag_sync_settings("pair").unwrap(), Some(on.clone()));
         assert!(!db.set_tag_sync_settings("other", &on).unwrap());
         assert_eq!(db.tag_sync_settings("other").unwrap(), None);
+    }
+
+    #[test]
+    fn the_pass_fingerprint_is_kept_until_the_settings_change() {
+        let db = db_with_pair();
+        assert_eq!(db.tag_sync_fingerprint("pair").unwrap(), None);
+        db.set_tag_sync_fingerprint("pair", Some("f1")).unwrap();
+        assert_eq!(
+            db.tag_sync_fingerprint("pair").unwrap().as_deref(),
+            Some("f1")
+        );
+        let settings = db.tag_sync_settings("pair").unwrap().unwrap();
+        db.set_tag_sync_settings("pair", &settings).unwrap();
+        assert_eq!(db.tag_sync_fingerprint("pair").unwrap(), None);
+        assert_eq!(db.tag_sync_fingerprint("other").unwrap(), None);
+
+        // The mapping summary moves with each applied record of the pair.
+        let empty = db.tag_sync_mapping_progress("pair").unwrap();
+        db.conn()
+            .execute_batch(
+                "INSERT INTO sync_records (id, repo_id, svn_rev, git_sha, direction, timestamp, synced_at, status)
+                 VALUES ('1', 'pair', 3, 'aaa', 'git_to_svn', 't', 't1', 'failed'),
+                        ('2', 'other', 4, 'bbb', 'git_to_svn', 't', 't2', 'applied');",
+            )
+            .unwrap();
+        assert_eq!(db.tag_sync_mapping_progress("pair").unwrap(), empty);
+        db.conn()
+            .execute(
+                "UPDATE sync_records SET status = 'applied' WHERE id = '1'",
+                [],
+            )
+            .unwrap();
+        assert_ne!(db.tag_sync_mapping_progress("pair").unwrap(), empty);
     }
 
     #[test]
