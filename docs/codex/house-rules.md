@@ -7,7 +7,8 @@ You are working in the GitHub repository `chriscase/RepoSync`: a Rust workspace 
 - Run `git fetch origin {{BASE}}` and branch from `origin/{{BASE}}`. Name the branch `{{BRANCH}}`.
 - Open a **draft** pull request from `{{BRANCH}}` into `{{BASE}}`. Never target `main`, `candidate/reliability-61-20261124` or `epic/reposync-partial-52`, and never merge the Partial and Reliability branches into each other.
 - One complete story per PR. Do not split it into small PRs and do not add unrelated refactors.
-- If `{{BASE}}` moves while you work, merge it into your branch (`git merge origin/{{BASE}}`). Do not rebase or force-push once the PR is open: the reviewer pushes fixes to the same branch.
+- If `{{BASE}}` moves while you work, merge it into your branch (`git merge origin/{{BASE}}`). Do not rebase or force-push once the PR is open: the reviewer pushes fixes to the same branch. Do not rebase onto `main`: it is far behind `{{BASE}}`, and the CI and agent rules on `main` (`AGENTS.md`, "CI and pull requests") apply here as written below.
+- Push fewer, complete commits. Every push re-runs hosted CI, so batch fixes instead of pushing each small change.
 - Do not merge the PR. Do not create tags or releases. Do not touch any live installation, self-hosted runner, deployment, or `.github/workflows/*`. The owner reviews and merges.
 
 ### Checks: run all of them, not only focused tests
@@ -37,6 +38,10 @@ Shipped images run **Git 2.39**: use no Git option or command newer than that (f
 
 Hosted checks on your PR are the `CI` workflow ("Build & Test", on every push) and `Docker UI qualification` (on the pull request). The reviewer may also start the hand-run acceptance lab on your branch. Known sandbox-only failures, to report and not "fix": four `pair_refresh` real-engine driver tests that fail on a Git `ls-remote` preflight in some sandboxes; an occasional 5 s timeout in `notify::teams` `interleaved_pair_events`.
 
+**Before every push**, run the fast gate at least: `cargo clippy --workspace -- -D warnings`, `cargo fmt --check` and `cargo test --workspace` (that is `make test-fast` on `main`). Run the full list above before you open the PR and before you ask for review.
+
+**Local test receipt.** The PR body must have a heading `Local test receipt` giving the full 40-character SHA of the commit you tested and every command you ran with its result. Update it when you push again.
+
 **If a local check cannot run** (no Docker, no network, a missing tool), publish the draft PR anyway and say exactly which commands you could not run and why. Never claim a check passed that you did not run, and never claim hosted CI passed before it has.
 
 ### Tests
@@ -61,4 +66,4 @@ The schema is a numbered, embedded migration registry in `crates/core/src/db/sch
 
 ### Pull request description
 
-Start with `Closes #{{ISSUE}}` and `Refs #61`. Then: what changed and why; the design in a few sentences; the files you own and any call-site change in a file you do not own; every command you ran with pass/fail counts, and every one you could not run; acceptance-lab rows the change affects; known limits; any schema or `kv_state` format change and its rollback effect.
+Start with `Closes #{{ISSUE}}` and `Refs #61`. Include the `Local test receipt` heading described above. Then: what changed and why; the design in a few sentences; the files you own and any call-site change in a file you do not own; every command you ran with pass/fail counts, and every one you could not run; acceptance-lab rows the change affects; known limits; any schema or `kv_state` format change and its rollback effect.
