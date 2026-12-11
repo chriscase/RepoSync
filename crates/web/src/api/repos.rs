@@ -404,6 +404,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         )
         .route("/api/repos/:id/retry", post(retry_repo))
         .route("/api/repos/:id/hooks/pre-commit", get(get_pre_commit_hook))
+        .merge(super::repo_tags::routes())
 }
 
 // ---------------------------------------------------------------------------
@@ -600,7 +601,7 @@ fn require_valid_git_branch(name: &str) -> Result<(), AppError> {
     }
 }
 
-fn repository_settings_writable(db: &Database, id: &str) -> Result<(), AppError> {
+pub(crate) fn repository_settings_writable(db: &Database, id: &str) -> Result<(), AppError> {
     db.require_repository_import_released(id)
         .map_err(|e| save_error(e.into()))?;
     if db

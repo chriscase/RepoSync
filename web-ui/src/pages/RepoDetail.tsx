@@ -53,6 +53,7 @@ import {
   clearManagedRemovalReceipt,
 } from '../managedRemoval';
 import ServerMonitor from '../components/ServerMonitor';
+import TagSyncPanel from '../components/TagSyncPanel';
 import {
   ArrowLeft, RefreshCw, Settings, Database, GitBranch, Clock,
   Activity, Zap, Save, X, Trash2, Power, AlertTriangle, CheckCircle,
@@ -1455,6 +1456,11 @@ function RepositoryDetailEditor() {
             </div>
           </div>
         )}
+      </div>
+
+      {/* Git tags to SVN (#416) */}
+      <div {...region('tags', 'settings')}>
+        <TagSyncPanel repoId={repo.id} isAdmin={isAdmin} />
       </div>
 
       {/* Quick Stats */}
