@@ -1,6 +1,6 @@
 import { expect } from "@playwright/test";
 import { cancelOutcome, contentIntegrityOutcome, egressOutcome, generationOutcome, linearPublicationOutcome, linearReceiptEvidence, NUL_SAMPLE_SHA256, restorePrewriteOutcome, type Outcome } from "./oracles.ts";
-import { assertAuthRefusal, assertCompletedPublishRefusal, assertLdapUser, assertReplayEndpoints, importOperationId, LFS_CLIENT_SETUP, loginError, readFaultStats, Lab, sharedPair, type LabOp, type Pair, type Snap } from "./runtime.ts";
+import { assertAuthRefusal, assertCompletedPublishRefusal, assertLdapUser, assertReplayEndpoints, importOperationId, LFS_CLIENT_SETUP, loginError, readFaultStats, Lab, sharedPair, type CopyOrigin, type LabOp, type Pair, type Snap } from "./runtime.ts";
 
 function slug(id: string): string {
   return id.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 24);
@@ -275,6 +275,111 @@ const MIB = 1024 * 1024;
 // and length of the bytes SVN stores, a new clone can pull every object and
 // `git lfs fsck` passes, the step made exactly one SVN revision, one Git commit
 // and one mapping, and a repeat trigger does nothing.
+type TagRow = {name: string; state: string; reason: string | null; svn_path: string | null; svn_revision_created: number | null};
+type TagView = {sync_tags: boolean; svn_tags_path: string | null; effective_svn_tags_path: string | null; held_count: number; tags: TagRow[]};
+
+// GIT-TAG-LIFECYCLE (#416). With the default settings a tag on the paired
+// commit leaves SVN and the paired branch alone and is not needed for sync.
+// With tag sync turned on for the pair, a tag becomes an SVN copy of trunk at
+// the tagged commit's mapped revision; moving it replaces that copy in one
+// revision; deleting it deletes the copy. A hand-made SVN tag of another name
+// is untouched, and a hand-made tags/NAME is held while commits keep syncing.
+async function gitTagLifecycle(lab: Lab, op: LabOp): Promise<void> {
+  const pair = await own(lab, op);
+  await lab.admin();
+  const route = `/api/repos/${pair.id}/tags`;
+  const readTags = async (): Promise<TagView> => {
+    const read = await lab.api("GET", route);
+    if (read.status !== 200) throw new Error(`tag settings could not be read (${read.status})`);
+    return read.json as TagView;
+  };
+  const setTags = async (on: boolean): Promise<TagView> => {
+    const saved = await lab.api("PUT", route, {sync_tags: on, svn_tags_path: null});
+    if (saved.status !== 200) throw new Error(`tag sync could not be turned ${on ? "on" : "off"} (${saved.status}) ${saved.text.slice(0, 300)}`);
+    return saved.json as TagView;
+  };
+  const trigger = async (): Promise<void> => {
+    const status = await lab.triggerGit(pair.gitRepo);
+    if (status !== 200) throw new Error(`git webhook ${status}`);
+  };
+  const stamp = (label: string): string => `date +%s%N > tag-${label}.txt\ngit add tag-${label}.txt\ngit commit -m 'tag lifecycle ${label}'\n`;
+
+  // (1) The default. A rerun after a failure may find the pair left on.
+  const initial = await readTags();
+  const fresh = initial.tags.length === 0;
+  if (fresh && initial.sync_tags) throw new Error("tag sync is on for a pair nobody turned it on for");
+  if (initial.sync_tags) await setTags(false);
+  if (initial.effective_svn_tags_path !== "tags") throw new Error(`the derived SVN tags path is ${initial.effective_svn_tags_path}, not tags`);
+  const before = await lab.snap(pair);
+  const labtagBefore = await lab.svnCopyOrigin(pair, "tags/labtag");
+  if (fresh && labtagBefore !== null) throw new Error("SVN has tags/labtag before any tag was synced");
+  let tagged = "";
+  await lab.expectNoWrite(pair, async () => {
+    tagged = await lab.commitGit(pair, "git tag -f -a labtag -m 'lab tag'\ngit push -f origin refs/tags/labtag\n");
+    await trigger();
+  });
+  if (tagged !== before.git) throw new Error("the annotated tag is not on the paired commit");
+  if (JSON.stringify(await lab.svnCopyOrigin(pair, "tags/labtag")) !== JSON.stringify(labtagBefore)) throw new Error("tag sync off: SVN tags/labtag changed");
+  const afterDefault = await lab.syncGitChange(pair, stamp("default"));
+  if (JSON.stringify(await lab.svnCopyOrigin(pair, "tags/labtag")) !== JSON.stringify(labtagBefore)) throw new Error("tag sync off: a commit cycle wrote tags/labtag");
+
+  // (2) On for this pair.
+  const on = await setTags(true);
+  if (!on.sync_tags || on.effective_svn_tags_path !== "tags") throw new Error(`tag sync did not turn on with the derived path: ${JSON.stringify(on)}`);
+  await lab.svnCopyByHand(pair, "trunk", "tags/handmade");
+  await lab.svnCopyByHand(pair, "trunk", "tags/collide");
+  const handmade = await lab.svnLastChanged(pair, "tags/handmade");
+  const collide = await lab.svnLastChanged(pair, "tags/collide");
+
+  // Create: the tag still names the commit it was put on.
+  const createdFrom = await lab.mappedSvnRevision(pair, tagged);
+  if (createdFrom === null) throw new Error("the tagged commit has no mapped SVN revision");
+  await trigger();
+  let created: CopyOrigin | null = null;
+  await lab.waitUntil(async () => {
+    created = await lab.svnCopyOrigin(pair, "tags/labtag");
+    return created !== null && created.from === "/trunk" && created.fromRev === createdFrom;
+  });
+  const createdRow = (await readTags()).tags.find(tag => tag.name === "labtag");
+  if (createdRow?.state !== "created" || createdRow.svn_path !== "tags/labtag") throw new Error(`tags/labtag is not recorded as the engine's copy: ${JSON.stringify(createdRow)}`);
+
+  // Move: one more commit, the tag moved onto it.
+  const movedSnap = await lab.syncGitChange(pair, stamp("move"));
+  const retagged = await lab.commitGit(pair, "git tag -f -a labtag -m 'lab tag moved'\ngit push -f origin refs/tags/labtag\n");
+  if (retagged !== movedSnap.git) throw new Error("the moved tag is not on the new paired commit");
+  const movedFrom = await lab.mappedSvnRevision(pair, retagged);
+  if (movedFrom === null) throw new Error("the new tagged commit has no mapped SVN revision");
+  await trigger();
+  let moved: CopyOrigin | null = null;
+  await lab.waitUntil(async () => {
+    moved = await lab.svnCopyOrigin(pair, "tags/labtag");
+    return moved !== null && moved.fromRev === movedFrom;
+  });
+  const replaced = moved as CopyOrigin | null;
+  if (replaced?.action !== "R" || replaced.from !== "/trunk") throw new Error(`the moved tag was not replaced in one revision: ${JSON.stringify(replaced)}`);
+
+  // Delete.
+  await lab.commitGit(pair, "git push origin :refs/tags/labtag\n");
+  await trigger();
+  await lab.waitUntil(async () => await lab.svnCopyOrigin(pair, "tags/labtag") === null);
+
+  // A hand-made tags/collide is held; commits keep syncing; nothing hand-made changes.
+  await lab.commitGit(pair, "git tag -f collide\ngit push -f origin refs/tags/collide\n");
+  const afterCollide = await lab.syncGitChange(pair, stamp("collide"));
+  await lab.waitUntil(async () => {
+    const row = (await readTags()).tags.find(tag => tag.name === "collide");
+    return row?.state === "held" && row.reason === "tag_exists_in_svn";
+  });
+  if (await lab.svnLastChanged(pair, "tags/collide") !== collide) throw new Error("the hand-made tags/collide was changed");
+  if (await lab.svnLastChanged(pair, "tags/handmade") !== handmade) throw new Error("the hand-made tags/handmade was changed");
+  const audits = await lab.sqlRows(`SELECT action, COUNT(*) AS n FROM audit_log WHERE repo_id='${pair.id}' AND action IN ('tag_created','tag_moved','tag_deleted','tag_held') GROUP BY action ORDER BY action;`);
+
+  // Leave the pair as a new one is: off. The copies already made stay.
+  await setTags(false);
+  lab.observation("git-tag-lifecycle", {pair: pair.id, tagged, created, moved: replaced, createdFrom, movedFrom, handmade, collide, afterDefault: afterDefault.svn, afterCollide: afterCollide.svn, audits});
+  lab.pass(`default: an annotated tag on the paired commit left SVN r${before.svn} and the branch tip unchanged and a later commit synced; on: tags/labtag was copied from /trunk@${createdFrom}, replaced from /trunk@${movedFrom} in one revision when the tag moved, and deleted with the tag; hand-made tags/handmade was untouched and tags/collide was held (tag_exists_in_svn) while commits kept syncing`);
+}
+
 async function gitLfsOngoing(lab: Lab, op: LabOp): Promise<void> {
   const pair = await sharedPair(lab, labPairKey(op.id), {lfsThresholdMb: 1});
   const configured = await lab.sqlRows(`SELECT lfs_threshold_mb FROM repositories WHERE id='${pair.id}';`);
@@ -1875,27 +1980,7 @@ rm -f "$body" "$body.err" "$meta"
       return;
     }
     case "GIT-TAG-LIFECYCLE": {
-      const pair = await own(lab, op);
-      const before = await lab.snap(pair);
-      await lab.commitGit(pair, "git tag -a labtag -m tag\ngit push origin labtag || true\n");
-      await lab.triggerGit(pair.gitRepo);
-      const start = Date.now();
-      let unchanged = true;
-      try {
-        await expect.poll(async () => {
-          const now = await lab.snap(pair);
-          unchanged = now.svn === before.svn && now.maps === before.maps;
-          return Date.now() - start > 12_000;
-        }, { timeout: 20_000 }).toBe(true);
-      } catch {
-        unchanged = false;
-      }
-      if (op.contract === "SAFE_REFUSAL_REQUIRED") {
-        if (!unchanged) throw new Error(`${op.id} wrote a remote despite the refusal contract`);
-        lab.pass(`${op.id} left cursors and remotes unmoved`);
-        return;
-      }
-      lab.gap(`${op.id} contract is ${op.contract}. Observed unchanged=${unchanged}. A refusal or partial publish is not the successful workflow.`);
+      await gitTagLifecycle(lab, op);
       return;
     }
     case "GIT-EOL": {

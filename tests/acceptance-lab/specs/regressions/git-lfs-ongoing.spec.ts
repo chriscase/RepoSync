@@ -206,29 +206,7 @@ for (const fault of faults) {
   });
 }
 
-test("the tag row keeps its own steps and its declared gap after the LFS row was split from it", async () => {
-  let reason = "", tagged = false, triggered = false;
-  const snap: Snap = {svn: "1", git: "a".repeat(40), maps: "1", records: "1", watermark: "1", gitWatermark: "a".repeat(40), gitColumn: "a".repeat(40)};
-  const fake: any = {
-    createPair: async () => pair,
-    snap: async () => snap,
-    commitGit: async (_pair: Pair, script: string) => {
-      expect(script).toBe("git tag -a labtag -m tag\ngit push origin labtag || true\n");
-      tagged = true;
-      return snap.git;
-    },
-    triggerGit: async () => {triggered = true; return 200;},
-    commitSvn: async () => {throw new Error("the tag row writes no SVN file");},
-    gap: (text: string) => {reason = text; throw new Error(text);},
-    pass: () => {throw new Error("the tag row must not PASS under this contract");},
-  };
-  await expect(runCase(fake, {id: "GIT-TAG-LIFECYCLE", title: "fixture", suite: "full", contract: "NOT_IMPLEMENTED"})).rejects.toThrow("contract is NOT_IMPLEMENTED");
-  expect([tagged, triggered]).toEqual([true, true]);
-  expect(reason).toContain("Observed unchanged=true");
-});
-
 test("the catalog states the decided contract of the ongoing Git LFS row", () => {
   const rows = (catalog as {operations: Array<{id: string; contract: string; supports_workflow: boolean}>}).operations;
   expect(rows.find(row => row.id === "GIT-LFS-ONGOING")).toMatchObject({contract: "SUPPORTED", supports_workflow: true});
-  expect(rows.find(row => row.id === "GIT-TAG-LIFECYCLE")).toMatchObject({contract: "NOT_IMPLEMENTED", supports_workflow: false});
 });
