@@ -135,7 +135,7 @@ function required(name: string): string {
   return value;
 }
 
-function safe(value: string, label: string): string {
+export function safe(value: string, label: string): string {
   if (!/^[A-Za-z0-9][A-Za-z0-9._/-]{0,80}$/.test(value)) {
     throw new Error(`unsafe ${label}`);
   }

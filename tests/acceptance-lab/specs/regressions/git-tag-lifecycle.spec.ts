@@ -80,6 +80,7 @@ function model(fault: string) {
     tags: [...rows].map(([name, row]) => ({name, ...row, svn_path: svn.get(`tags/${name}`)?.ours ? `tags/${name}` : null, svn_revision_created: null})),
   });
   const observed: Array<{name: string; data: unknown}> = [];
+  const queries: string[] = [];
   let passed = "";
   const fake: any = {
     admin: async () => "token",
@@ -136,14 +137,14 @@ function model(fault: string) {
       }
       throw new Error("timed out");
     },
-    sqlRows: async () => [],
+    sqlRows: async (sql: string) => {queries.push(sql); return [];},
     createPair: async () => pair,
     observation: (name: string, data: unknown) => {observed.push({name, data});},
     pass: (reason: string) => {passed = reason;},
     gap: () => {throw new Error("the tag row must not end in a gap");},
     mark: () => {throw new Error("the tag row must pass or fail");},
   };
-  return {fake, observed, passed: () => passed, on: () => on, svn};
+  return {fake, observed, passed: () => passed, on: () => on, svn, gitTags, queries};
 }
 
 for (const fault of Object.keys(refusals)) {
@@ -158,9 +159,14 @@ for (const fault of Object.keys(refusals)) {
       expect(lab.on()).toBe(false);
       expect(lab.svn.has("tags/labtag")).toBe(false);
       expect(lab.svn.get("tags/collide")?.ours).toBe(false);
+      // The lab's Git tags are removed again.
+      expect([...lab.gitTags.keys()]).toEqual([]);
+      expect(lab.queries.some(sql => sql.includes(`repo_id='${pair.id}'`))).toBe(true);
     } else {
       await expect(run).rejects.toThrow(refusal);
       expect(lab.passed()).toBe("");
+      // A run that turned tag sync on leaves it off, even when it fails.
+      if (fault !== "on-by-default") expect(lab.on()).toBe(false);
     }
   });
 }
