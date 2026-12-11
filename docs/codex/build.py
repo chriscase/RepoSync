@@ -226,11 +226,13 @@ def page(plan, rules):
     defaults = "".join(f"<li>{html.escape(d)}</li>" for d in plan["defaults"])
     excluded = "".join(f"<tr><td>{html.escape(a)}</td><td>{html.escape(b)}</td></tr>" for a, b in plan["excluded"])
     nav = "".join(f'<a href="#wave-{w["n"]}">{html.escape(w["name"])}</a>' for w in sorted(plan["waves"], key=lambda w: w["n"]))
-    gate_line = (f'Nothing is ready to paste yet. {html.escape(waiting_gate["name"])} {html.escape(waiting_gate["gate"][0].lower() + waiting_gate["gate"][1:])}'
+    gate_line = (f'Next gate: {html.escape(waiting_gate["name"])} {html.escape(waiting_gate["gate"][0].lower() + waiting_gate["gate"][1:])}'
                  if waiting_gate else "Every written wave is open.")
+    open_w = [w for w in sorted(plan["waves"], key=lambda w: w["n"]) if w["n"] > 0 and w["gate_state"] == "open"]
+    headline = (f"{len(written)} Codex prompts written; {open_w[-1]['name'].lower()} is ready to paste" if open_w else f"{len(written)} Codex prompts written, in gated waves")
     legend = "".join(f'<span><i style="background:{l["color"]}"></i>{html.escape(l["name"])}</span>' for l in plan["lanes"])
     return TEMPLATE.format(
-        title=html.escape(plan["title"]), goal=html.escape(plan["goal"]), updated=html.escape(plan["updated"]),
+        title=html.escape(plan["title"]), headline=html.escape(headline), goal=html.escape(plan["goal"]), updated=html.escape(plan["updated"]),
         base=html.escape(plan["base"]), gate_line=gate_line, nav=nav,
         figures="".join(f'<div><b>{n}</b><span>{html.escape(t)}</span></div>' for n, t in figures),
         map=transit_map(plan), legend=legend, waves="\n".join(waves_html), defaults=defaults,
@@ -327,7 +329,7 @@ td{{border-top:1px solid var(--line);padding:8px 6px;vertical-align:top}}td:firs
 @media(max-width:600px){{td:first-child{{white-space:normal}}.figs b{{font-size:32px}}}}
 </style></head><body>
 <header class="band top"><div class="wrap">
-<div><h1>{n_written} Codex prompts written, in two gated waves</h1>
+<div><h1>{headline}</h1>
 <p class="lede">{goal}</p>
 <p class="gl1">{gate_line}</p></div>
 <div class="figs">{figures}</div>

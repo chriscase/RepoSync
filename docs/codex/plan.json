@@ -68,8 +68,8 @@
   {
    "n": 1,
    "name": "Wave 1",
-   "gate": "Waits for Claude's LFS-after-pairing PR #403 to merge into the epic.",
-   "gate_state": "waiting",
+   "gate": "Open: Claude's LFS-after-pairing PR #403 merged into the epic on Dec 11 (ebb1df1).",
+   "gate_state": "open",
    "prompts": true
   },
   {
@@ -103,8 +103,8 @@
    "issue": 403,
    "kind": "pr",
    "title": "Git LFS after pairing",
-   "status": "in-review",
-   "note": "Claude's PR in review round 3. Gate for wave 1.",
+   "status": "merged",
+   "note": "Merged Dec 11 as ebb1df1. Wave 1 gate met.",
    "short": "LFS after pairing"
   },
   {
@@ -128,7 +128,7 @@
    "branch": "codex/268-pair-settings-refusals",
    "title": "Refuse unusable pair settings at save; record scheduler refusals",
    "prompt": "stories/w1-268-pair-settings.md",
-   "status": "waiting",
+   "status": "ready",
    "closes": true,
    "owns": [
     "crates/web/src/api/setup.rs",
@@ -149,7 +149,7 @@
    "branch": "codex/404-commit-map-author",
    "title": "Commit map records the author Git stored",
    "prompt": "stories/w1-404-commit-map-author.md",
-   "status": "waiting",
+   "status": "ready",
    "closes": true,
    "owns": [
     "crates/core/src/identity/",
@@ -167,7 +167,7 @@
    "branch": "codex/405-git-to-svn-named-holds",
    "title": "Git to SVN refuses by name what SVN cannot hold",
    "prompt": "stories/w1-405-git-to-svn-named-holds.md",
-   "status": "waiting",
+   "status": "ready",
    "closes": true,
    "owns": [
     "crates/core/src/sync_engine.rs",
@@ -188,7 +188,7 @@
    "branch": "codex/73-conflict-applier-gaps",
    "title": "Close the conflict applier's test gaps",
    "prompt": "stories/w1-73-conflict-applier-gaps.md",
-   "status": "waiting",
+   "status": "ready",
    "closes": false,
    "owns": [
     "crates/core/src/sync_engine/conflict_apply.rs",
@@ -207,7 +207,7 @@
    "branch": "codex/406-lab-partial-rows",
    "title": "Lab: real verdicts for harness-only PARTIAL rows",
    "prompt": "stories/w1-406-lab-partial-rows.md",
-   "status": "waiting",
+   "status": "ready",
    "closes": true,
    "owns": [
     "tests/acceptance-lab/",

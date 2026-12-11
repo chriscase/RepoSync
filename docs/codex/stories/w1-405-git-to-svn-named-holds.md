@@ -14,6 +14,8 @@ Team sync's Git-to-SVN path is `sync_git_to_svn` and its helpers in `crates/core
 
 Pick hold names in the existing style (lowercase, underscore, says what is wrong), for example `git_control_name_link`, `svn_eol_style_mixed_endings`, `svn_file_where_git_has_folder`. Each hold writes the same audit row and pair state as the existing holds.
 
+Since #403, Team's SVN-derived commits are staged path-exact (`svn_content::stage_exact_paths` in `crates/core/src/sync_engine/svn_content.rs`) and never touch submodule entries; keep that true.
+
 ### Files
 
 - **You own:** `crates/core/src/sync_engine.rs`, `crates/core/src/svn_commit.rs`, `crates/core/src/skip_commit.rs`, a new test module `crates/core/tests/team_mode_e2e/git_to_svn_named_holds.rs` (register it in `crates/core/tests/team_mode_e2e.rs`), `docs/troubleshooting.md`, `docs/coworker/held-and-unavailable.md`, `docs/coworker/ordinary-sync.md`.

@@ -33,6 +33,8 @@ python3 scripts/test_paired_branch_hooks.py -v NativeHookTests
 cd web-ui && npm ci && npm run typecheck && npm run lint && npm test && npm run build && cd ..
 ```
 
+Shipped images run **Git 2.39**: use no Git option or command newer than that (for example `git check-attr --source` broke LFS in the lab).
+
 Hosted checks on your PR are the `CI` workflow ("Build & Test", on every push) and `Docker UI qualification` (on the pull request). The reviewer may also start the hand-run acceptance lab on your branch. Known sandbox-only failures, to report and not "fix": four `pair_refresh` real-engine driver tests that fail on a Git `ls-remote` preflight in some sandboxes; an occasional 5 s timeout in `notify::teams` `interleaved_pair_events`.
 
 **If a local check cannot run** (no Docker, no network, a missing tool), publish the draft PR anyway and say exactly which commands you could not run and why. Never claim a check passed that you did not run, and never claim hosted CI passed before it has.
