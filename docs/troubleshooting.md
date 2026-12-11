@@ -267,7 +267,14 @@ directory. The rule is in
   administrator out. Create a local administrator first.
 - **Changing an administrator answers 409**: it is the last enabled
   administrator with a local password, the only way in while the directory
-  is unreachable. Make another administrator local first.
+  is unreachable or LDAP sign-in is off. The rule holds with LDAP sign-in on
+  or off; administrators who are directory accounts do not count. Make
+  another administrator local first.
+- **A user was signed out**: an account that becomes a directory account (by
+  an administrator, or the first time the directory says it has the name)
+  loses its sessions. It signs in again with the directory password.
+- **A disabled account**: it gets the ordinary refusal for a wrong password,
+  and `account is disabled` only after its correct password.
 - **The audit log shows no sign-in entries**: they are listed to
   administrators only.
 

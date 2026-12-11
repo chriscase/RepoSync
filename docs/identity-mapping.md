@@ -141,10 +141,22 @@ With LDAP sign-in enabled:
   bind account, finds the entry and refuses the password), every account of
   that name, compared without regard to case, becomes a directory account and
   stays one. Its local password stops working from that moment, also while
-  the directory is unreachable later. The audit log records
+  the directory is unreachable later, and its open sessions end: it signs in
+  again with the directory password. The audit log records
   `login_source_changed` for each account changed. The one exception is the
   last enabled local administrator, which stays local (`login_source_kept`)
   so someone can still sign in during an outage.
+- "The name" is the typed name and the entry's own name. When the search
+  filter also matches another name for the entry (an alias, for example
+  `(|(uid={0})(mail={0}))` and a sign-in as `bob@corp.example.com`), the
+  entry's own name is the value of the first attribute the filter compares
+  with the typed name (`uid` here, `sAMAccountName` for a typical Active
+  Directory filter), and the local account `bob` becomes a directory account
+  too. A successful sign-in under an alias still creates or uses the account
+  of the typed name.
+- Spaces before and after the typed name are dropped before anything else,
+  as the directory ignores them when it compares names. The users API
+  refuses to create a name that begins or ends with a space.
 - A local account whose name the directory does not have (such as the
   built-in `admin`) signs in with its local password. The audit log records
   `login_local_fallback`.
@@ -157,10 +169,13 @@ With LDAP sign-in enabled:
 Keep at least one local administrator whose name the directory does not
 have. If the directory has an entry named like a local administrator (for
 example `admin`), that administrator is a directory user as well: while the
-directory answers, only the directory password signs it in. While LDAP
-sign-in is enabled, the users API refuses (409) to demote, disable or make a
-directory account of the last enabled local administrator, and making the
-last one a directory account is refused also while LDAP sign-in is off.
+directory answers, only the directory password signs it in. Once an enabled
+local administrator exists, the users API refuses (409) to demote, disable or
+make a directory account of the last one, whether LDAP sign-in is on or off:
+administrators who are directory accounts do not count, as they cannot sign
+in while the directory is down or LDAP sign-in is off. The check and the
+change are one database statement, so two administrators demoting each
+other at the same moment cannot both succeed.
 
 With LDAP sign-in disabled, local accounts sign in with their local password
 and directory accounts are refused. A directory account has no usable local
@@ -170,7 +185,11 @@ nobody is locked out, LDAP sign-in cannot be switched off while no enabled
 administrator is a local account (the save is refused with 409).
 
 Every refusal answers `401` with the same body as an ordinary wrong password,
-and takes about as long. A refusal without a local password check is written
+and makes exactly one password comparison of the same cost, whether or not
+an account was compared: an unknown name, a name that differs from a local
+account's only by case, a directory account, an empty password. A disabled
+account gets the same answer; it is told `account is disabled` only after
+its correct password (or after the directory accepted it). A refusal without a local password check is written
 to the audit log as `login_refused_directory`, with the reason
 (`directory_rejected`, `directory_account_rejected`,
 `directory_account_not_found`, `directory_unavailable`,
@@ -181,7 +200,14 @@ recorded, even when the directory has it. No audit entry holds a password.
 The sign-in entries (`login_*` and `ldap_*` actions) name accounts and say
 which names the directory has, so `GET /api/audit` lists them to
 administrators only. Other users see the synchronization history without
-them, and the total they are given leaves them out as well.
+them, and the total they are given leaves them out as well. Nothing else a
+signed-in user reads counts them: the error boundary of `GET /api/status`
+(`error_observation.through_id`) is the newest entry that is not a sign-in
+entry. Sign-in entries are never failures, so acknowledging errors works as
+before. The audit log keeps the newest 1000 sign-in entries and the newest
+1000 other entries separately, so a flood of sign-in attempts (limited to 10
+a minute per address) pushes out older sign-in entries only, never
+synchronization history.
 
 How "the directory knows the user" is decided depends on the LDAP settings:
 
@@ -202,7 +228,7 @@ change the password in the directory.
 An administrator changes the type of an account in the users page: Edit,
 then Sign-in. Choosing **Directory** makes a local account a directory
 account at once (`login_source_changed`, cause `administrator`); its local
-password is no longer used. Choosing **Local** for a directory account, for
+password is no longer used, and its open sessions end. Choosing **Local** for a directory account, for
 instance for a person who left the directory but still needs access, asks for
 a new local password. Through the API, an administrator sends
 `"auth_source": "ldap"`, or both a new password and `"auth_source": "local"`:
@@ -222,33 +248,32 @@ The account type is new in schema version 15, which the daemon applies at
 startup. Earlier versions did not record which accounts the directory had
 signed in, and they offered every account a local password change. So an
 account a directory sign-in created earlier may hold a local password its
-user set. The upgrade marks an account as a directory account when one of
-these traces exists:
+user set. The upgrade marks an account as a directory account only when the
+audit log holds a successful `ldap_attribute_choice` entry under the
+account's exact name (written by the version before 15 at a directory
+sign-in when an attribute had several values or none). Its sessions end.
 
-- the audit log holds a successful `ldap_attribute_choice` entry under the
-  account's exact name (written by the version before 15 at a directory
-  sign-in when an attribute had several values or none);
-- the account's email is exactly `<name>@<domain of the configured base DN>`
-  (letter case aside), for example `bob@corp.example.com` with base DN
-  `dc=corp,dc=example,dc=com`: the address earlier versions made up when the
-  directory entry had no `mail` attribute.
+Nothing else reliably tells such an account apart. Earlier versions wrote no
+audit entry for a directory sign-in, and a provisioned account's random
+password looks like any other. The address earlier versions made up for an
+entry without `mail` (`<name>@<domain of the base DN>`) is not used: genuine
+local accounts often have exactly that address. The last enabled local
+administrator is never changed. The trace is read once, when the column is
+added; applying version 15 again does not undo changes made since.
 
-No other trace exists: earlier versions wrote no audit entry for a directory
-sign-in, and a provisioned account's random password looks like any other.
-The last enabled local administrator is never changed. The traces are read
-once, when the column is added; applying version 15 again does not undo
-changes made since.
-
-**Review the users page after the upgrade.** Accounts created by a directory
-sign-in in earlier versions may show as "Local" until the directory first
-says it has their name. Until then such an account behaves like a local
-one: during a directory outage, and without a bind account whenever the bind
-is refused, a local password its user once set still signs it in. The first
-time the directory answers that it has the name (any sign-in attempt with a
-bind account; a successful one without), the account becomes a directory
-account. To close that window at once, set each such account to
-**Directory** on the users page (Edit, Sign-in). A database at version 15 is
-refused by older executables.
+**Review the users page after the upgrade.** Every account a directory
+sign-in created in an earlier version shows as "Local" unless the trace above
+exists, and behaves like a local one until the directory first says it has
+its name: during a directory outage, and without a bind account whenever the
+bind is refused, a local password its user once set still signs it in. The
+first time the directory answers that it has the name (any sign-in attempt
+with a bind account; a successful one without), the account becomes a
+directory account. To close that window at once, check each "Local" account:
+if the person signs in with the directory password (the name is in the
+directory and nobody set a local password for it on purpose), set it to
+**Directory** on the users page (Edit, Sign-in). Keep local only the
+accounts that are meant to work without the directory, such as `admin`. A
+database at version 15 is refused by older executables.
 
 ## Lookup Priority
 
