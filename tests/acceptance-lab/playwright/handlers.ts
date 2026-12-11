@@ -1,6 +1,6 @@
 import { expect } from "@playwright/test";
 import { cancelOutcome, contentIntegrityOutcome, egressOutcome, generationOutcome, linearPublicationOutcome, linearReceiptEvidence, NUL_SAMPLE_SHA256, restorePrewriteOutcome, type Outcome } from "./oracles.ts";
-import { assertAuthRefusal, assertCompletedPublishRefusal, assertLdapUser, assertReplayEndpoints, importOperationId, loginError, readFaultStats, Lab, sharedPair, type LabOp, type Pair, type Snap } from "./runtime.ts";
+import { assertAuthRefusal, assertCompletedPublishRefusal, assertLdapUser, assertReplayEndpoints, importOperationId, LFS_CLIENT_SETUP, loginError, readFaultStats, Lab, sharedPair, type LabOp, type Pair, type Snap } from "./runtime.ts";
 
 function slug(id: string): string {
   return id.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 24);
@@ -97,6 +97,133 @@ async function ldapDupOrMissingAttr(lab: Lab): Promise<void> {
     identity_lookup: lookups,
   });
   lab.pass(`twomail recorded ${chosen} on three logins (one in upper case) as one user with role user; nomail logged in as one user with ${nomail.email}; identity lookup agreed for both`);
+}
+
+// The exact text Git LFS writes for an object. Anything else is not a pointer.
+const LFS_POINTER = /^version https:\/\/git-lfs\.github\.com\/spec\/v1\noid sha256:([0-9a-f]{64})\nsize ([0-9]+)\n$/;
+const LFS_RULE = "filter=lfs diff=lfs merge=lfs -text";
+const MIB = 1024 * 1024;
+
+// GIT-LFS-ONGOING: a pair that already syncs, registered with a 1 MiB LFS
+// threshold. A Git LFS binary is added and then modified in Git, the same file
+// is edited in SVN, and SVN adds a new large file. Passes only when, after
+// every step, Git stores a complete pointer whose oid and size are the SHA-256
+// and length of the bytes SVN stores, a new clone can pull every object and
+// `git lfs fsck` passes, the step made exactly one SVN revision, one Git commit
+// and one mapping, and a repeat trigger does nothing.
+async function gitLfsOngoing(lab: Lab, op: LabOp): Promise<void> {
+  const pair = await sharedPair(lab, labPairKey(op.id), {lfsThresholdMb: 1});
+  const configured = await lab.sqlRows(`SELECT lfs_threshold_mb FROM repositories WHERE id='${pair.id}';`);
+  if (configured.length !== 1 || Number(configured[0].lfs_threshold_mb) !== 1) {
+    throw new Error(`the pair is not registered with lfs_threshold_mb 1: ${JSON.stringify(configured)}`);
+  }
+
+  type Proof = {oid: string; size: number};
+  // One path, proven three ways: the pointer Git stores, the bytes SVN stores,
+  // and the object a new clone downloads.
+  const prove = async (path: string, size: number, step: string): Promise<Proof> => {
+    const blob = await lab.gitBytes(pair, path);
+    const match = LFS_POINTER.exec(blob);
+    if (!match) {
+      const kind = blob.startsWith("version https://git-lfs") ? "a partial pointer" : "not a pointer";
+      throw new Error(`${step}: the Git tip stores ${path} as ${Buffer.byteLength(blob)} bytes that are ${kind}`);
+    }
+    const pointer = {oid: match[1], size: Number(match[2])};
+    const svn = await lab.svnDigest(pair, path);
+    if (svn.sha256 !== pointer.oid || svn.size !== pointer.size) {
+      throw new Error(`${step}: SVN stores ${path} as ${svn.size} bytes with sha256 ${svn.sha256}; the pointer says ${pointer.size} bytes, oid ${pointer.oid}`);
+    }
+    if (pointer.size !== size) throw new Error(`${step}: ${path} is ${pointer.size} bytes, the step wrote ${size}`);
+    const clone = await lab.lfsClone(pair);
+    const entry = clone[path];
+    if (!entry || !entry.pointer || entry.sha256 !== pointer.oid) {
+      throw new Error(`${step}: a new clone did not get the object for ${path}: ${JSON.stringify(entry ?? null)}`);
+    }
+    return pointer;
+  };
+  // Exactly one SVN revision, one Git commit and one mapping since `before`.
+  const oneChange = async (before: Snap, after: Snap, step: string): Promise<void> => {
+    if (!/^[0-9a-f]{40}$/.test(before.git)) throw new Error(`${step}: no Git tip before the step`);
+    const commits = await lab.gitCommitsSince(pair, before.git);
+    const revisions = Number(after.svn) - Number(before.svn);
+    const mappings = Number(after.records) - Number(before.records);
+    if (revisions !== 1 || commits.length !== 1 || mappings !== 1) {
+      throw new Error(`${step}: expected one SVN revision, one Git commit and one mapping; observed ${revisions}, ${commits.length} and ${mappings}`);
+    }
+  };
+  const gitStep = async (script: string, size: number, step: string): Promise<Proof> => {
+    const before = await lab.snap(pair);
+    const after = await lab.syncGitChange(pair, script);
+    await oneChange(before, after, step);
+    const proof = await prove("asset.bin", size, step);
+    await requireRepeatIdle(lab, pair);
+    return proof;
+  };
+  const svnStep = async (script: string, path: string, size: number, step: string): Promise<Proof> => {
+    const before = await lab.snap(pair);
+    const after = await lab.syncSvnChange(pair, script);
+    await oneChange(before, after, step);
+    const proof = await prove(path, size, step);
+    await requireRepeatIdle(lab, pair);
+    return proof;
+  };
+
+  // 1. Git adds an LFS-tracked binary of 2 MiB. The clone uploads the object
+  // itself: the lab's Git configuration runs no hooks.
+  const added = await gitStep(`${LFS_CLIENT_SETUP}
+git lfs track '*.bin'
+head -c ${2 * MIB} /dev/urandom > asset.bin
+git add .gitattributes asset.bin
+git commit -m 'lfs add'
+git lfs push origin main
+`, 2 * MIB, "Git adds the LFS file");
+
+  // 2. Git modifies it.
+  const modified = await gitStep(`${LFS_CLIENT_SETUP}
+head -c ${2 * MIB} /dev/urandom > asset.bin
+git add asset.bin
+git commit -m 'lfs modify'
+git lfs push origin main
+`, 2 * MIB, "Git modifies the LFS file");
+  if (modified.oid === added.oid) throw new Error("the modified binary has the object of the added one");
+
+  // 3. SVN edits the same file: Git gets a new pointer and the host its object.
+  const edited = await svnStep(`head -c ${MIB + MIB / 2} /dev/urandom > asset.bin\n`, "asset.bin", MIB + MIB / 2, "SVN edits the LFS file");
+  if (edited.oid === modified.oid) throw new Error("the SVN edit left the pointer of the Git version");
+
+  // 4. SVN adds a file above the 1 MiB threshold, with a small one of the same
+  // extension: only the large one becomes a pointer, under a rule for its path.
+  const large = await svnStep(`head -c ${MIB + MIB / 2} /dev/urandom > big.dat\nhead -c 1024 /dev/urandom > small.dat\nsvn add big.dat small.dat\n`,
+    "big.dat", MIB + MIB / 2, "SVN adds a large file");
+  const lines = (text: string): string[] => text.split("\n").map(line => line.trim()).filter(line => line.length > 0);
+  const gitRules = lines(await lab.gitBytes(pair, ".gitattributes"));
+  const svnRules = lines(await lab.svnBytes(pair, ".gitattributes"));
+  const missing = svnRules.filter(line => !gitRules.includes(line));
+  const engineRules = gitRules.filter(line => !svnRules.includes(line));
+  if (missing.length > 0 || engineRules.length !== 1 || engineRules[0] !== `/big.dat ${LFS_RULE}`) {
+    throw new Error(`Git's .gitattributes must be SVN's plus one rule for /big.dat: missing ${JSON.stringify(missing)}, added ${JSON.stringify(engineRules)}`);
+  }
+  if (!svnRules.includes(`*.bin ${LFS_RULE}`)) throw new Error("the rule the Git commit added for *.bin did not reach SVN");
+
+  // 5. Both sides hold the same files once the clone has pulled its objects, and
+  // exactly the two large files are pointers.
+  const svnTree = await lab.svnTree(pair);
+  const clone = await lab.lfsClone(pair);
+  const names = [...new Set([...Object.keys(svnTree), ...Object.keys(clone)])].filter(name => name !== ".gitattributes").sort();
+  if (names.length === 0) throw new Error("both sides are empty; nothing was compared");
+  const different = names.filter(name => !clone[name] || svnTree[name] !== `${clone[name].mode} ${clone[name].sha256}`)
+    .map(name => `${name}: SVN ${svnTree[name] ?? "absent"} / Git ${clone[name] ? `${clone[name].mode} ${clone[name].sha256}` : "absent"}`);
+  if (different.length > 0) throw new Error(`SVN and the pulled clone differ: ${different.join("; ")}`);
+  const pointers = Object.keys(clone).filter(name => clone[name].pointer).sort();
+  if (pointers.join(",") !== "asset.bin,big.dat") throw new Error(`Git stores these paths as pointers: ${JSON.stringify(pointers)}; expected asset.bin and big.dat`);
+  await requireRepeatIdle(lab, pair);
+
+  lab.observation("git-lfs-ongoing", {
+    lfs_threshold_mb: 1,
+    git_add: added, git_modify: modified, svn_edit: edited, svn_large_file: large,
+    engine_rules: engineRules, pointers, compared_paths: names,
+  });
+  lab.pass("a 2 MiB Git LFS binary was added and modified in Git, edited in SVN, and a 1.5 MiB SVN file became a pointer under a rule for its own path; after each step SVN's bytes matched the pointer's oid and size, a new clone pulled every object and git lfs fsck passed, the step made one SVN revision, one Git commit and one mapping, and a repeat trigger was idle. The holds (lfs_unavailable, lfs_object_missing, lfs_upload_failed) are not staged here");
 }
 
 async function team(lab: Lab): Promise<Pair> {
@@ -1579,16 +1706,15 @@ rm -f "$body" "$body.err" "$meta"
       lab.pass("SVN link reached Git as a link with the same target; repeat trigger was idle");
       return;
     }
-    case "GIT-LFS-ONGOING":
+    case "GIT-LFS-ONGOING": {
+      await gitLfsOngoing(lab, op);
+      return;
+    }
     case "GIT-TAG-LIFECYCLE": {
       const pair = await own(lab, op);
       const before = await lab.snap(pair);
-      if (op.id === "GIT-TAG-LIFECYCLE") {
-        await lab.commitGit(pair, "git tag -a labtag -m tag\ngit push origin labtag || true\n");
-        await lab.triggerGit(pair.gitRepo);
-      } else {
-        await lab.commitSvn(pair, "printf 'other\\n' > other.txt\nsvn add other.txt\n");
-      }
+      await lab.commitGit(pair, "git tag -a labtag -m tag\ngit push origin labtag || true\n");
+      await lab.triggerGit(pair.gitRepo);
       const start = Date.now();
       let unchanged = true;
       try {

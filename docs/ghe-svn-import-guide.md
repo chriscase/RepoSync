@@ -161,6 +161,8 @@ To import multiple SVN branches into separate Git branches, run the wizard multi
 ### "Git LFS not available"
 - Install git-lfs: `sudo dnf install git-lfs` (RHEL/Rocky) or `sudo apt install git-lfs`
 - This is a warning, not an error — files will be committed directly without LFS
+  during the import. After the import, ongoing sync of a pair with an LFS
+  threshold is held with `lfs_unavailable` until git-lfs is installed
 
 ### Daemon won't start
 - Check logs: `tail -50 /tmp/reposync.log`

@@ -177,8 +177,18 @@ pair has no token; that refusal reads `cannot redirect from '...' to '...'`
 and has the same fix.
 
 Git hooks in the bridge checkout do not run on the commands that carry the
-token (fetch, checkout, reset and the like). The pre-push hook that uploads
-Git LFS objects still runs on push.
+token (fetch, checkout, reset and the like). On a syncing Team pair no hook
+runs on the branch push either: RepoSync uploads the Git LFS objects of each
+commit itself, checks them, and then pushes with hooks off, so a pre-push
+hook that an import left in the checkout, or one in a shared `core.hooksPath`
+directory, cannot refuse the push. That holds for both pushes ongoing sync
+makes: the push of a new commit, and the push that is resumed after an
+uncertain outcome (`push_outcome_uncertain`) was reconciled, which uploads the
+recorded commit's objects again first. The commands of ongoing sync that start Git
+LFS also run with hooks off, which keeps Git LFS from writing its hooks into
+the checkout or into a shared hooks directory. An import with an LFS threshold
+and the publication of a late pair still install Git LFS's hooks and upload
+through its pre-push hook.
 
 **Fix**: Register the URL the server redirects to. The usual cases:
 
@@ -257,8 +267,63 @@ the path and the SVN revision or Git commit.
 
 - **"Git would not hold SVN's content"**: a Git attribute or `core.autocrlf`
   rewrites the file when it is committed, usually a `text` or `eol` rule on a
-  file with CRLF line endings. Remove the rule for that path in Git (or change
-  the file in SVN), then let the next cycle retry. Nothing was pushed.
+  file with CRLF line endings. Remove the rule for that path in Git with a team
+  commit, then let the next cycle retry. Changing the file again in SVN does
+  not release the pair, because the stopped revision is still retried first.
+  Nothing was pushed.
+  - With **"the Git commit changes '<path>', a path this SVN revision did not
+    change"**: the commit RepoSync made for an SVN revision must change
+    exactly the paths that revision changed, and it stages only those. Here
+    another path was staged in the pair's checkout as well, which means
+    something other than RepoSync wrote to the index of
+    `<data_dir>/repos/<pair id>/git-repo`. The local commit was removed and
+    the checkout was put back; the next cycle retries. Do not run Git
+    commands in that checkout while the service is running.
+  - With **"the Git checkout differs from the new commit"**: after the commit
+    for an SVN revision was made, a file in the pair's checkout
+    (`<data_dir>/repos/<pair id>/git-repo`) does not hold what that commit
+    holds. The message names the first such path as Git reports it (` M` for
+    changed content, ` D` for a missing file). Either a file the revision did
+    not change no longer has the bytes of its commit, which means something
+    other than RepoSync wrote in the checkout, or Git's rules rewrite one of
+    the revision's own files. The path can be a submodule's: its directory in
+    the checkout is missing or has files in it. The local commit was removed
+    and nothing was pushed; the next cycle retries. If the message repeats,
+    stop the service and put the checkout back (`git status` there shows the
+    paths; `git reset --hard` restores files, and an empty directory at a
+    submodule's path restores a submodule entry). Do not run Git commands in
+    that checkout while the service is running.
+  - A `text` or `eol` rule that comes into force over a file Git already
+    stores with other line endings does not stop the pair, whether the rule
+    arrives as a `.gitattributes` revision in SVN or as a Git commit. The
+    commit RepoSync makes for an SVN revision holds exactly the paths that
+    revision changed, so RepoSync does not renormalise the file: it keeps its
+    stored bytes, the same in SVN and in Git, and later changes to other files
+    cross in both directions. Git can show such a file as modified in a
+    clone, though nobody changed it, until someone commits it with the rule's
+    line endings (`git add --renormalize .`); that is an ordinary team commit
+    and syncs to SVN, which then holds the new line endings. The pair stops
+    only when an SVN revision changes such a file with line endings the rule
+    rewrites ("Git would not hold SVN's content", above).
+- **"a Git submodule"**, or **"was deleted in SVN and is still in the Git
+  commit"** at a path where Git holds a submodule: the SVN revision changes
+  or deletes a file where a Git commit that was skipped put a submodule, or
+  adds a file inside one. A commit made from SVN never adds, removes or
+  changes a submodule entry, so the revision is refused on every cycle and
+  Git is left as it is. Changing SVN again (putting the file back, deleting
+  the added file) does not release the pair: the refused revision is still
+  the next one to carry. What works is a team commit in Git that removes the
+  submodule:
+  - after a refused **deletion**, neither side then holds anything at the
+    path, and the pair runs again on the next cycle;
+  - where SVN **changed the file** at the path or **added a file inside** it,
+    that Git commit and the SVN revision both changed the path. The pair then
+    stops with a conflict on the submodule's path, which is resolved like any
+    other conflict.
+
+  When SVN deletes a folder that holds a submodule in Git, or a folder whose
+  own place a submodule took, the revision syncs: Git loses the files SVN
+  deleted and keeps the submodule entry.
 - **"is a link in SVN; Git reads a file of that name for its own rules"**: SVN
   holds a link named `.gitignore`, `.gitattributes` or `.gitmodules`. Git
   would read the file the link points at, which may be outside the
@@ -309,6 +374,92 @@ the path and the SVN revision or Git commit.
   message repeats each cycle; SVN revisions still cross to Git. Remove the
   property from every folder that has one (`svn propdel svn:externals FOLDER`,
   then commit). To find them: `svn propget -R svn:externals URL`.
+- **"lfs_unavailable"**: the change needs Git LFS and the `git lfs` command
+  cannot be run on the RepoSync host, or its filters could not be set up in
+  the pair's checkout. It is raised for a Git commit that holds a Git LFS
+  pointer, for an SVN change to a file that a `.gitattributes` rule gives to
+  LFS, and for any change on a pair whose `lfs_threshold_mb` is above 0.
+  Nothing was written to either side. Install `git-lfs` for the user the
+  service runs as (`apt-get install git-lfs`, `dnf install git-lfs`, or
+  https://git-lfs.com) and check that `git lfs version` answers; the next
+  cycle retries. The container image installs it.
+- **"lfs_object_missing"**: a Git commit holds a file as a Git LFS pointer and
+  RepoSync could not download that object from the Git remote with the pair's
+  token, or the bytes it got do not have the SHA-256 and length the pointer
+  names. Pointer text is never written to SVN, so nothing was written and no
+  mapping was recorded. The message names the path, the object and Git LFS's
+  own error. Usual causes: the commit was pushed without its object
+  (`git push --no-verify`, or a clone without `git lfs install`), the token
+  may not read LFS objects, or the Git host does not serve LFS for the
+  repository. Upload the object from a clone that has it
+  (`git lfs push --all origin`); the next cycle retries. If the object is
+  lost, skip the named commit: later commits are carried, and a later commit
+  that stores the file again brings it to SVN.
+- **"lfs_object_too_large"**: the pointer names an object above 1 GiB, which is
+  the most RepoSync carries to SVN for one LFS file. The size is read from the
+  pointer, so nothing was downloaded and nothing was written to SVN. Skip the
+  named commit; the file then exists in Git only.
+- **"lfs_pointer_not_canonical"**: a Git commit holds, at a path under a Git
+  LFS rule, text that Git LFS itself reads as a pointer and that is not in the
+  form Git LFS writes: a `version` line from before Git LFS's release
+  (`https://hawser.github.com/spec/v1`, `http://git-media.io/v/2`), a missing
+  final newline, Windows line endings, blank lines, a size with leading zeros,
+  or extension lines. RepoSync replaces only pointers in the usual form by
+  their object and never writes pointer text to SVN, so nothing was downloaded
+  or written. Skip the named commit. After the skip the file stays in Git
+  exactly as the developer committed it, and SVN does not have it: RepoSync
+  does not rewrite it, upload anything for it or carry it later on its own,
+  and the SVN revisions it carries to Git leave it as it is. A later Git
+  commit that changes the file is carried like any other: one that stores it
+  as an ordinary Git LFS pointer (commit the real content in a clone with Git
+  LFS installed, or `git add --renormalize <path>` in a clone that has the
+  object) brings the object's bytes to SVN, and one that stores it as a plain
+  file (after exempting the path from the LFS rule) brings that file. While
+  the hold is active, SVN revisions still cross to Git.
+- **"lfs_pointer_text_in_svn"**: an SVN revision holds, as a file's content,
+  the text of a Git LFS pointer, at a path that a `.gitattributes` rule in Git
+  gives to Git LFS. Git would store that text as a pointer to an object nobody
+  has. The local commit was removed and nothing was pushed. Exempt the path
+  from Git LFS in Git (a line such as `/dir/file.bin !filter !diff !merge`
+  after the rule in `.gitattributes`); the next cycle then carries the
+  revision as the text it is. The same text at a path under no LFS rule is
+  ordinary text and is carried both ways.
+- **"lfs_tracking_failed"**: an SVN file is above the pair's `lfs_threshold_mb`
+  and RepoSync could not put it under Git LFS: `.gitattributes` could not be
+  written, or another rule in Git (a `filter` set in a `.gitattributes` file
+  in a subfolder) outranks the rule RepoSync adds for that path. Nothing was
+  committed or pushed. Remove the conflicting rule in Git, or raise the
+  threshold.
+- **"lfs_pointer_not_committed"**: after committing an SVN revision locally,
+  a file that Git's attributes give to LFS was in the commit as the file
+  itself and not as a pointer, which happens when the LFS filter configured
+  in the pair's checkout is not Git LFS's own. The local commit was removed
+  and nothing was pushed. Run `git lfs install --local --skip-repo --force` in
+  `<data_dir>/repos/<pair id>/git-repo` as the service user: it sets the
+  filters and writes no hooks. (When the cause is pointer text that SVN itself
+  holds, the hold is `lfs_pointer_text_in_svn`.)
+- **"lfs_upload_failed"**: the Git LFS objects of an SVN revision could not be
+  uploaded to the Git remote, so the branch was not pushed and the local
+  commit was removed. The message carries Git LFS's own error. Check that the
+  Git host serves LFS for the repository, that the pair's token may write to
+  it, and that the host's LFS size limit admits the file. The same name is
+  given when the upload fails before a resumed push (after a
+  `push_outcome_uncertain` hold was reconciled): the recorded commit is then
+  kept, the branch is not pushed, and the next cycle tries again.
+- **"recorded_remote_tip_unavailable"**: a push is being resumed (after a
+  `push_outcome_uncertain` hold was reconciled), and the pair's checkout
+  cannot read the commit the remote branch was at when the push was recorded.
+  RepoSync needs that commit to know which Git LFS objects the push
+  publishes. It fetches from the remote first; the hold is raised when the
+  commit still cannot be read, and the message says whether the fetch itself
+  failed. Nothing was pushed and the recorded commit is kept. This is not an
+  upload failure and it does not need another reconciliation: the resume
+  stays authorized, every cycle fetches again, and the push goes ahead on the
+  first cycle that can read the commit. If the fetch fails, fix what its
+  error names (the remote unreachable, the pair's token refused). If the
+  fetch succeeds and the hold stays, the checkout's object store is damaged:
+  stop the service and run `git fsck` in
+  `<data_dir>/repos/<pair id>/git-repo`.
 - **"git_submodule"**: a Git commit adds a submodule or moves its pointer. The
   message names the path, the Git commit, and the commit the submodule points
   at. Submodules do not cross to SVN and nothing was written. Skip the named

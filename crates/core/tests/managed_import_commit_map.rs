@@ -816,9 +816,16 @@ async fn snapshot_continuation(fail_checkpoint: bool, payload: SnapshotGitPayloa
     ) {
         let error =
             second.expect_err("missing LFS objects must never be published as pointer text");
+        // A complete pointer whose object cannot be had is held under its own
+        // name; a filter that is not Git LFS stays an unsupported commit.
+        let expected = if matches!(payload, SnapshotGitPayload::MissingLfs) {
+            "lfs_object_missing"
+        } else {
+            "unsupported_git_semantics"
+        };
         assert!(
             matches!(&error, reposync_core::errors::SyncError::HistoryBlocked { reason, detail }
-            if reason == "unsupported_git_semantics" && detail.contains("LFS")),
+            if reason == expected && detail.contains("LFS")),
             "{error}"
         );
         assert_eq!(
@@ -861,7 +868,7 @@ async fn snapshot_continuation(fail_checkpoint: bool, payload: SnapshotGitPayloa
         drop(engine);
         let reopened = reopen();
         assert!(
-            matches!(reopened.run_sync_cycle().await, Err(reposync_core::errors::SyncError::HistoryBlocked { reason, .. }) if reason == "unsupported_git_semantics")
+            matches!(reopened.run_sync_cycle().await, Err(reposync_core::errors::SyncError::HistoryBlocked { reason, .. }) if reason == expected)
         );
         assert_eq!(
             reopened.db().get_repo_watermark(repo_id).unwrap(),

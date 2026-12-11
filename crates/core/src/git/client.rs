@@ -567,6 +567,41 @@ impl GitClient {
         }
     }
 
+    /// Commit exactly what the index holds, with no local hook and without
+    /// staging anything: the caller has staged the paths the commit is to
+    /// change, by name, and nothing else in the working tree can enter it.
+    /// `git commit` runs with `core.hooksPath` naming a path that holds no
+    /// hooks. An index equal to `HEAD` is an error.
+    ///
+    /// The Team sync engine commits an SVN revision this way. `git add --all`
+    /// would stage whatever Git's stat cache and the working tree's filters
+    /// make of every other file, such as a file stored whole under a Git LFS
+    /// rule, which the clean filter rewrites into a pointer.
+    #[instrument(skip(self, message))]
+    pub fn commit_staged_without_hooks(
+        &self,
+        message: &str,
+        author_name: &str,
+        author_email: &str,
+        committer_name: &str,
+        committer_email: &str,
+    ) -> Result<Oid, GitError> {
+        match self.stage_and_commit_with(
+            message,
+            author_name,
+            author_email,
+            committer_name,
+            committer_email,
+            false,
+            false,
+        )? {
+            CliCommitOutcome::Created(oid) => Ok(oid),
+            CliCommitOutcome::Clean => Err(GitError::Git2Error(git2::Error::from_str(
+                "nothing to commit (the index equals HEAD)",
+            ))),
+        }
+    }
+
     /// Stage with `git add --all`, then commit only when the index changed.
     ///
     /// [`CliCommitOutcome::Clean`] is returned only after `git add` succeeds and
@@ -582,7 +617,42 @@ impl GitClient {
         committer_name: &str,
         committer_email: &str,
     ) -> Result<CliCommitOutcome, GitError> {
+        self.stage_and_commit_with(
+            message,
+            author_name,
+            author_email,
+            committer_name,
+            committer_email,
+            true,
+            true,
+        )
+    }
+
+    /// `stage_all` runs `git add --all` first; without it the commit holds
+    /// exactly what the caller staged.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_and_commit_with(
+        &self,
+        message: &str,
+        author_name: &str,
+        author_email: &str,
+        committer_name: &str,
+        committer_email: &str,
+        hooks: bool,
+        stage_all: bool,
+    ) -> Result<CliCommitOutcome, GitError> {
         let repo_path = self.repo.workdir().unwrap_or_else(|| self.repo.path());
+        let no_hooks = format!("core.hooksPath={}", super::subprocess_auth::NO_HOOKS_PATH);
+        // The arguments of one step, with the hooks switched off when asked.
+        let with_hooks_choice = |args: &[&'static str]| -> Vec<String> {
+            let mut all = Vec::new();
+            if !hooks {
+                all.push("-c".to_string());
+                all.push(no_hooks.clone());
+            }
+            all.extend(args.iter().map(|arg| arg.to_string()));
+            all
+        };
 
         info!(
             repo_path = %repo_path.display(),
@@ -600,22 +670,30 @@ impl GitClient {
             let _ = std::fs::remove_file(&lock_path);
         }
 
-        // Stage all changes using git add, which invokes LFS clean filters.
-        let add_output = self
-            .cli_command(repo_path, &["add", "--all"])
-            .output()
-            .map_err(|e| {
-                error!(error = %e, "failed to spawn git add");
-                GitError::IoError(e)
-            })?;
+        if stage_all {
+            // Stage all changes using git add, which invokes LFS clean filters.
+            let add_output = self
+                .cli_command(
+                    repo_path,
+                    &with_hooks_choice(&["add", "--all"])
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>(),
+                )
+                .output()
+                .map_err(|e| {
+                    error!(error = %e, "failed to spawn git add");
+                    GitError::IoError(e)
+                })?;
 
-        if !add_output.status.success() {
-            let stderr = String::from_utf8_lossy(&add_output.stderr);
-            error!(stderr = %stderr, "git add --all failed");
-            return Err(GitError::Git2Error(git2::Error::from_str(&format!(
-                "git add --all failed: {}",
-                stderr.trim()
-            ))));
+            if !add_output.status.success() {
+                let stderr = String::from_utf8_lossy(&add_output.stderr);
+                error!(stderr = %stderr, "git add --all failed");
+                return Err(GitError::Git2Error(git2::Error::from_str(&format!(
+                    "git add --all failed: {}",
+                    stderr.trim()
+                ))));
+            }
         }
 
         // Check if there's anything to commit (git diff --cached --quiet).
@@ -638,17 +716,13 @@ impl GitClient {
 
         // Build the commit via git CLI with explicit author/committer.
         let author_str = format!("{} <{}>", author_name, author_email);
+        let mut commit_args =
+            with_hooks_choice(&["commit", "--file", "-", "--cleanup=verbatim", "--author"]);
+        commit_args.push(author_str);
         let commit_output = self
             .cli_command(
                 repo_path,
-                &[
-                    "commit",
-                    "--file",
-                    "-",
-                    "--cleanup=verbatim",
-                    "--author",
-                    &author_str,
-                ],
+                &commit_args.iter().map(String::as_str).collect::<Vec<_>>(),
             )
             .stdin(std::process::Stdio::from(crate::commit_message::input(
                 message,
@@ -711,6 +785,21 @@ impl GitClient {
         self.push_impl(remote_name, branch, true)
     }
 
+    /// Push a local branch to a remote without running any local hook.
+    ///
+    /// For a caller that has already uploaded and proven the Git LFS objects
+    /// of what it pushes (the Team sync engine). Git LFS's pre-push hook, when
+    /// one is installed in the checkout or in a shared `core.hooksPath`
+    /// directory, examines every pointer-shaped blob of the pushed commits
+    /// whatever their attributes and refuses the push when it has no object
+    /// for one, such as a file that only holds pointer text. The push must
+    /// not depend on what hooks happen to exist, so it runs with
+    /// `core.hooksPath` naming a path that holds none.
+    #[instrument(skip(self))]
+    pub fn push_without_hooks(&self, remote_name: &str, branch: &str) -> Result<(), GitError> {
+        self.push_with(remote_name, branch, false, false)
+    }
+
     /// Get the repo working directory path (for use with async push).
     pub fn repo_workdir(&self) -> std::path::PathBuf {
         self.repo
@@ -720,6 +809,16 @@ impl GitClient {
     }
 
     fn push_impl(&self, remote_name: &str, branch: &str, force: bool) -> Result<(), GitError> {
+        self.push_with(remote_name, branch, force, true)
+    }
+
+    fn push_with(
+        &self,
+        remote_name: &str,
+        branch: &str,
+        force: bool,
+        hooks: bool,
+    ) -> Result<(), GitError> {
         let start = std::time::Instant::now();
         info!(
             remote = remote_name,
@@ -734,7 +833,12 @@ impl GitClient {
             "spawning git push subprocess"
         );
 
-        let mut args = vec!["push", "--progress"];
+        let no_hooks = format!("core.hooksPath={}", super::subprocess_auth::NO_HOOKS_PATH);
+        let mut args = Vec::new();
+        if !hooks {
+            args.extend(["-c", no_hooks.as_str()]);
+        }
+        args.extend(["push", "--progress"]);
         if force {
             args.push("--force");
         }

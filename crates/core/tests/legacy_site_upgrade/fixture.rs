@@ -602,6 +602,19 @@ impl Site {
 
     /// A team developer commits one file to the pair's Git branch and pushes.
     pub fn git_commit(&self, pair: &str, file: &str, body: &str) -> String {
+        self.git_commit_with_message(pair, file, body, &format!("team change to {file}"))
+    }
+
+    /// [`Self::git_commit`] with the commit message given. Two commits with
+    /// the same parent, tree, author and message made in the same second are
+    /// one commit: a test that needs them distinct names each one.
+    pub fn git_commit_with_message(
+        &self,
+        pair: &str,
+        file: &str,
+        body: &str,
+        message: &str,
+    ) -> String {
         let pair = self.pair(pair);
         run(
             "git",
@@ -616,11 +629,7 @@ impl Site {
             &["rm", "-q", "--cached", "--ignore-unmatch", "--", file],
         );
         run("git", Some(&pair.clone), &["add", "--", file]);
-        run(
-            "git",
-            Some(&pair.clone),
-            &["commit", "-q", "-m", &format!("team change to {file}")],
-        );
+        run("git", Some(&pair.clone), &["commit", "-q", "-m", message]);
         run(
             "git",
             Some(&pair.clone),
