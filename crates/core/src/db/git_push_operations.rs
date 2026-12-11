@@ -881,6 +881,55 @@ impl Database {
         Ok(exists)
     }
 
+    /// Replace one proven refused Personal push with the actual, verified
+    /// first-parent chain. The caller records its SVN receipt and closes the
+    /// path conflicts in the same transaction.
+    pub fn confirm_personal_rebuilt_pushes(
+        tx: &Connection,
+        refused_id: &str,
+        steps: &[RebuiltPersonalPush<'_>],
+        git_author: &str,
+    ) -> Result<(), DatabaseError> {
+        let scope = super::personal_scope::PERSONAL_SCOPE_KEY;
+        super::pair_refresh_operations::require_no_pair_refresh_hold_for_writer(tx, scope)?;
+        crate::writer_fence::require_current(tx)?;
+        if read_value(tx, &key("active", scope))?.as_deref() != Some(refused_id) {
+            return Err(DatabaseError::Other(
+                "Personal reconciliation hold changed".into(),
+            ));
+        }
+        let mut original = parse(
+            &read_value(tx, &key("document", refused_id))?
+                .ok_or_else(|| DatabaseError::Other("missing refused Personal push".into()))?,
+        )?;
+        if original.repo_id != scope
+            || original.state != GitPushOperationState::ReconciliationRequired
+            || steps.first().map(|s| s.revision) != Some(original.source_svn_rev)
+        {
+            return Err(DatabaseError::Other("invalid refused Personal push".into()));
+        }
+        original.state = GitPushOperationState::Failed;
+        original.outcome_detail = Some("superseded by verified Personal reconciliation".into());
+        write_op(tx, &original)?;
+        clear_active(tx, scope, refused_id)?;
+        for step in steps {
+            let mut op = original.clone();
+            op.id = Uuid::new_v4().to_string();
+            op.request_id = format!("reconcile-{refused_id}-r{}", step.revision);
+            op.source_svn_rev = step.revision;
+            op.source_svn_message = step.message.into();
+            op.source_svn_author = step.author.into();
+            op.pre_push_git_sha = step.parent.clone();
+            op.pre_push_git_tree = Some(step.parent_tree.clone());
+            op.intended_local_git_parent = Some(step.parent.clone());
+            op.intended_local_git_sha = step.sha.into();
+            op.intended_local_git_tree = step.tree.clone();
+            write_value(tx, &key("latest", scope), &op.id)?;
+            personal_finalize_tx(tx, op, step.sha, &step.tree, "svn_rev", git_author)?;
+        }
+        Ok(())
+    }
+
     /// Personal-mode checkpoint: journal completion plus `commit_map` and watermark.
     pub fn confirm_personal_svn_to_git_push(
         &self,
@@ -1000,6 +1049,17 @@ pub struct ReconciledGitPush {
     pub operation: GitPushOperation,
     pub finalized: bool,
     pub resume_authorized: bool,
+}
+
+/// A verified member of a single fast-forward that carried several SVN revisions.
+pub struct RebuiltPersonalPush<'a> {
+    pub revision: i64,
+    pub author: &'a str,
+    pub message: &'a str,
+    pub sha: &'a str,
+    pub tree: String,
+    pub parent: String,
+    pub parent_tree: String,
 }
 
 pub struct GitPushIntent<'a> {
