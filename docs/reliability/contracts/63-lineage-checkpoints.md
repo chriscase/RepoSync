@@ -1,8 +1,9 @@
 # #63 contract: canonical lineage, directional checkpoints, non-destructive migration
 
 **Status:** operational activation. Ordinary exclusive-owner startup is SQLite
-`user_version=14` with durable `repositories.scope_uuid` (v13) plus typed
-canonical lineage/checkpoint tables (v14). Candidate CopySession tables
+`user_version=15` with durable `repositories.scope_uuid` (v13) plus typed
+canonical lineage/checkpoint tables (v14). v15 only adds `users.auth_source`
+(web sign-in, #415) and leaves lineage and checkpoints unchanged. Candidate CopySession tables
 `pair_lineages` / `pair_frontiers` / `pair_outcomes` remain fixture-only and
 must stay absent from ordinary `STARTUP`. `#54` nullable `commit_map.git_sha`
 is **not** activated here: operational `git_sha` stays `NOT NULL`.

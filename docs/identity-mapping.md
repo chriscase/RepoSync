@@ -126,6 +126,99 @@ exactly as typed; when no account is spelled that way it uses the oldest of
 them. An administrator can disable the account that should not be used.
 Signing in with a local password still needs the name exactly as stored.
 
+### Which password signs an account in
+
+Each web account is either a **directory** account or a **local** account.
+The users page shows this in its Sign-in column ("Directory" or "Local"), and
+`GET /api/users` returns it as `auth_source` (`ldap` or `local`).
+
+With LDAP sign-in enabled:
+
+- A user the directory knows signs in with the directory password only. When
+  the directory has the name and refuses the password, sign-in is refused.
+  The local password stored under the same name is not tried.
+- A successful directory sign-in makes the account a directory account, and it
+  stays one. This also holds for a local account that has the same name as a
+  directory user (compared without regard to case): its local password stops
+  working at that sign-in. The audit log records `login_source_changed`.
+- A local account whose name the directory does not have (such as the
+  built-in `admin`) signs in with its local password. The audit log records
+  `login_local_fallback`.
+- While the directory cannot be reached (down, timed out, service account
+  refused, enabled with no server set), local accounts still sign in with
+  their local password. Directory accounts are refused until the directory
+  answers again.
+- An empty password is always refused, and is never sent to the directory.
+
+Keep at least one local administrator whose name the directory does not
+have. If the directory has an entry named like a local administrator (for
+example `admin`), that administrator is a directory user as well and can no
+longer sign in with the local password.
+
+With LDAP sign-in disabled, local accounts sign in with their local password
+and directory accounts are refused. A directory account has no usable local
+password: an account created by a directory sign-in has a random one, and an
+account that was local before keeps a hash nobody should rely on. So that
+nobody is locked out, LDAP sign-in cannot be switched off while no enabled
+administrator is a local account (the save is refused with 409).
+
+Every refusal answers `401` with the same body as an ordinary wrong password,
+and takes about as long. A refusal without a local password check is written
+to the audit log as `login_refused_directory`, with the reason
+(`directory_rejected`, `directory_account_rejected`,
+`directory_account_not_found`, `directory_unavailable`,
+`directory_sign_in_disabled`) and what the directory answered. A name that
+neither the directory nor the local database has is not recorded. No audit
+entry holds a password.
+
+How "the directory knows the user" is decided depends on the LDAP settings:
+
+| LDAP settings | Unknown name | Known name, wrong password |
+|---|---|---|
+| Bind DN and bind password set (search, then bind) | The service account's search finds no entry: a local account may use its local password. | The search found the entry and the bind as that entry failed: refused. |
+| No bind account (direct bind as `user@domain`, then `DOMAIN\user`) | The directory answers both cases the same way, so RepoSync cannot tell them apart. A local account may use its local password; a directory account is refused. | Same as on the left. |
+
+Without a bind account, a local account that has the same name as a directory
+user therefore keeps its local password until that user signs in once with
+the directory password, which makes it a directory account. Configure a bind
+account to have the directory decide from the first attempt.
+
+A user's own settings page does not offer a password change for a directory
+account, and the users API refuses to set a local password for one (400):
+change the password in the directory. To turn a directory account back into a
+local one, for instance for a person who left the directory but still needs
+access, an administrator sends both a new password and `"auth_source":
+"local"`:
+
+```bash
+curl -X PUT https://reposync.example/api/users/<id> \
+  -H "Authorization: Bearer <admin token>" -H 'Content-Type: application/json' \
+  -d '{"auth_source": "local", "password": "<new local password>"}'
+```
+
+The account becomes a directory account again at its next successful
+directory sign-in.
+
+#### Upgrading to schema version 15
+
+The account type is new in schema version 15, which the daemon applies at
+startup. Older versions did not record which accounts the directory had signed
+in. The upgrade marks an account as a directory account when the audit log
+holds a successful `ldap_attribute_choice` entry for its exact name: that entry
+is written only at a directory sign-in, and only when the entry had several
+values for, or no, `mail` or display name. Every other account starts as a
+local account, and becomes a directory account at its next successful
+directory sign-in.
+
+Most accounts a directory sign-in created earlier start as local accounts.
+That is safe: their stored password is a random value nobody knows, and the
+directory still decides their sign-in, because a wrong directory password is
+refused before any local password is checked (with a bind account). Until
+they sign in once, they can be shown as "Local" on the users page, and they
+are not refused while the directory is unreachable (no password they could
+type matches the random one). A database at version 15 is refused by older
+executables.
+
 ## Lookup Priority
 
 1. **Explicit mapping file** — fastest, always checked first
