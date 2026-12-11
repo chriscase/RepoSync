@@ -242,8 +242,10 @@ directory. The rule is in
   Reset the password in the directory, or unlock the account there. Nothing in
   RepoSync needs to change.
 - **A local account with the same name as a directory user**: its local
-  password does not work while LDAP sign-in is enabled (with a bind account),
-  and stops working at the first directory sign-in (without one). The person
+  password stops working the first time the directory says it has the name:
+  any sign-in attempt with a bind account, the first successful directory
+  sign-in without one. An administrator can make it a directory account at
+  once (users page, Edit, Sign-in: Directory). The person
   signs in with the directory password. If the local account belongs to
   somebody else, rename one of them: create a local account under another
   name and disable this one.
@@ -263,6 +265,11 @@ directory. The rule is in
 - **Saving the LDAP settings with sign-in disabled answers 409**: no enabled
   administrator is a local account, so disabling would lock every
   administrator out. Create a local administrator first.
+- **Changing an administrator answers 409**: it is the last enabled
+  administrator with a local password, the only way in while the directory
+  is unreachable. Make another administrator local first.
+- **The audit log shows no sign-in entries**: they are listed to
+  administrators only.
 
 ### Author mapping not working
 
