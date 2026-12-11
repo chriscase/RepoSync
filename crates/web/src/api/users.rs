@@ -288,32 +288,48 @@ async fn update_user(
         .map_err(|e| AppError::Internal(format!("database error: {}", e)))?
         .ok_or_else(|| AppError::NotFound("user not found".into()))?;
 
-    // The sign-in source changes in one direction through this API: an
-    // administrator makes a directory account local by giving it a new
-    // password. Only a directory sign-in makes an account a directory one.
-    let make_local = match body.auth_source.as_deref() {
-        None => false,
-        Some("local") => {
-            if role != "admin" {
-                return Err(AppError::Unauthorized(
-                    "only admins can change how an account signs in".into(),
-                ));
-            }
-            existing.auth_source == AuthSource::Ldap
-        }
-        Some("ldap") => {
-            return Err(AppError::BadRequest(
-                "an account becomes a directory account by signing in with its directory password; it cannot be set here".into(),
-            ));
-        }
-        Some(_) => {
-            return Err(AppError::BadRequest("auth_source must be 'local'".into()));
-        }
-    };
+    // Only an administrator changes how an account signs in. A directory
+    // account becomes local with a new password, given here. A local account
+    // becomes a directory one here, or by itself when the directory says it
+    // has the name; its stored password is then never used again.
+    let requested_source =
+        match body.auth_source.as_deref() {
+            None => None,
+            Some(value) => Some(AuthSource::parse(value).ok_or_else(|| {
+                AppError::BadRequest("auth_source must be 'local' or 'ldap'".into())
+            })?),
+        };
+    if requested_source.is_some() && role != "admin" {
+        return Err(AppError::Unauthorized(
+            "only admins can change how an account signs in".into(),
+        ));
+    }
+    let make_local =
+        requested_source == Some(AuthSource::Local) && existing.auth_source == AuthSource::Ldap;
+    let make_directory =
+        requested_source == Some(AuthSource::Ldap) && existing.auth_source == AuthSource::Local;
     if make_local && body.password.is_none() {
         return Err(AppError::BadRequest(
             "a new password is required to make a directory account local".into(),
         ));
+    }
+    if make_directory && body.password.is_some() {
+        return Err(AppError::BadRequest(
+            "a directory account signs in with the directory password; a local password cannot be set with it".into(),
+        ));
+    }
+    let source_after = requested_source.unwrap_or(existing.auth_source);
+    keep_a_local_administrator(
+        db,
+        &existing,
+        body.role.as_deref().unwrap_or(&existing.role),
+        body.enabled.unwrap_or(existing.enabled),
+        source_after,
+    )?;
+    if make_directory {
+        db.set_user_auth_source(&id, AuthSource::Ldap)
+            .map_err(|e| AppError::Internal(format!("database error: {}", e)))?;
+        record_source_change(db, &existing.username, AuthSource::Local, AuthSource::Ldap);
     }
 
     // Update password if provided
@@ -331,23 +347,7 @@ async fn update_user(
         if make_local {
             db.make_user_local_with_password(&id, &hash)
                 .map_err(|e| AppError::Internal(format!("database error: {}", e)))?;
-            let details = serde_json::json!({
-                "from": AuthSource::Ldap.as_str(),
-                "to": AuthSource::Local.as_str(),
-                "cause": "administrator",
-            })
-            .to_string();
-            if let Err(e) = db.insert_audit_log(
-                "login_source_changed",
-                None,
-                None,
-                None,
-                Some(&existing.username),
-                Some(&details),
-                true,
-            ) {
-                tracing::warn!("could not record login_source_changed: {}", e);
-            }
+            record_source_change(db, &existing.username, AuthSource::Ldap, AuthSource::Local);
         } else {
             db.update_user_password(&id, &hash)
                 .map_err(|e| AppError::Internal(format!("database error: {}", e)))?;
@@ -392,6 +392,12 @@ async fn disable_user(
 
     let db = &state.db;
 
+    let existing = db
+        .get_user(&id)
+        .map_err(|e| AppError::Internal(format!("database error: {}", e)))?
+        .ok_or_else(|| AppError::NotFound("user not found".into()))?;
+    keep_a_local_administrator(db, &existing, &existing.role, false, existing.auth_source)?;
+
     db.disable_user(&id)
         .map_err(|e| AppError::Internal(format!("database error: {}", e)))?;
 
@@ -399,6 +405,66 @@ async fn disable_user(
         "ok": true,
         "message": "user disabled",
     })))
+}
+
+/// Refuse a change that takes away the last enabled administrator with a
+/// local password while directory sign-in is on: during a directory outage
+/// that administrator is the only way in. `role`, `enabled` and `source` are
+/// the account's values after the change. Making an account a directory one
+/// is refused on the same terms also while directory sign-in is off, when a
+/// directory account cannot sign in at all.
+fn keep_a_local_administrator(
+    db: &reposync_core::db::Database,
+    existing: &reposync_core::models::User,
+    role: &str,
+    enabled: bool,
+    source: AuthSource,
+) -> Result<(), AppError> {
+    let database_error = |e| AppError::Internal(format!("database error: {}", e));
+    let is_local_admin = |role: &str, enabled: bool, source: AuthSource| {
+        role == "admin" && enabled && source == AuthSource::Local
+    };
+    if !is_local_admin(&existing.role, existing.enabled, existing.auth_source)
+        || is_local_admin(role, enabled, source)
+    {
+        return Ok(());
+    }
+    if !db.is_ldap_enabled().map_err(database_error)? && source != AuthSource::Ldap {
+        return Ok(());
+    }
+    if db.count_enabled_local_admins().map_err(database_error)? > 1 {
+        return Ok(());
+    }
+    Err(AppError::Conflict(format!(
+        "'{}' is the last enabled administrator who signs in with a local password. Without one, nobody can sign in while the directory is unreachable. Make another administrator with a local password first",
+        existing.username
+    )))
+}
+
+/// Record an administrator's change of an account's sign-in source.
+fn record_source_change(
+    db: &reposync_core::db::Database,
+    username: &str,
+    from: AuthSource,
+    to: AuthSource,
+) {
+    let details = serde_json::json!({
+        "from": from.as_str(),
+        "to": to.as_str(),
+        "cause": "administrator",
+    })
+    .to_string();
+    if let Err(e) = db.insert_audit_log(
+        "login_source_changed",
+        None,
+        None,
+        None,
+        Some(username),
+        Some(&details),
+        true,
+    ) {
+        tracing::warn!("could not record login_source_changed: {}", e);
+    }
 }
 
 // ---------------------------------------------------------------------------

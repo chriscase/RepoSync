@@ -102,6 +102,7 @@ impl Server {
         let app = Router::new()
             .merge(api::auth::routes())
             .merge(api::users::routes())
+            .merge(api::audit::routes())
             .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -324,10 +325,15 @@ async fn a_local_password_under_a_directory_users_name_is_not_tried() {
     // The local password is correct for the stored hash, and refused.
     let refusal = server.login("bob", BOB_LOCAL).await;
     assert_eq!(refusal, ordinary_refusal(&server).await);
+    // The directory said it has bob: his account is a directory one now.
+    assert_eq!(server.source("bob"), Some(AuthSource::Ldap));
+    let changed = server.audit("login_source_changed");
     assert_eq!(
-        server.source("bob"),
-        Some(AuthSource::Local),
-        "a refusal changes nothing"
+        changed,
+        vec![(
+            "bob".to_string(),
+            json!({"from": "local", "to": "ldap", "cause": "directory_rejected"})
+        )]
     );
     let refused = server.audit("login_refused_directory");
     assert_eq!(refused.len(), 1);
@@ -347,19 +353,13 @@ async fn a_local_password_under_a_directory_users_name_is_not_tried() {
     // Another case of the name is the same person.
     assert_eq!(server.login("BOB", BOB_LOCAL).await.0, 401);
 
-    // The directory password signs him in, into the same account.
+    // The directory password signs him in, into the same account, and that
+    // is not another change.
     let (status, body) = server.login("bob", BOB_DIRECTORY).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["user"]["id"], "id-bob");
     assert_eq!(server.source("bob"), Some(AuthSource::Ldap));
-    let changed = server.audit("login_source_changed");
-    assert_eq!(changed.len(), 1);
-    assert_eq!(changed[0].0, "bob");
-    assert_eq!(
-        changed[0].1,
-        json!({"from": "local", "to": "ldap", "cause": "directory_sign_in"})
-    );
-    // A second directory sign-in is not another change.
+    assert_eq!(server.audit("login_source_changed").len(), 1);
     assert_eq!(server.login("bob", BOB_DIRECTORY).await.0, 200);
     assert_eq!(server.audit("login_source_changed").len(), 1);
 
@@ -472,26 +472,23 @@ async fn a_wrong_directory_password_creates_no_account_and_an_unknown_name_is_no
     server.enable_directory(&directory, true);
     let ordinary = ordinary_refusal(&server).await;
 
-    // alice has never signed in here; the directory has her.
+    // alice has never signed in here; the directory has her. No account
+    // has her name, so nothing is written: the log does not become a list
+    // of the names the directory has.
     assert_eq!(server.login("alice", "wrong-password").await, ordinary);
     assert!(server.user("alice").is_none());
-    let refused = server.audit("login_refused_directory");
-    assert_eq!(refused.len(), 1);
-    assert_eq!(refused[0].0, "alice");
-    assert_eq!(
-        refused[0].1,
-        json!({"reason": "directory_rejected", "directory": "rejected", "account_source": null})
-    );
+    assert!(server.audit("login_refused_directory").is_empty());
+    assert!(server.audit("login_source_changed").is_empty());
 
     // Neither the directory nor the server has this name. What was typed
-    // as a name may be anything, so it is not written down.
+    // as a name may be anything, so it is not written down either.
     assert_eq!(
         server
             .login("typed-in-the-wrong-box", "wrong-password")
             .await,
         ordinary
     );
-    assert_eq!(server.audit("login_refused_directory").len(), 1);
+    assert!(server.audit("login_refused_directory").is_empty());
     assert!(server.user("typed-in-the-wrong-box").is_none());
 }
 
@@ -800,14 +797,24 @@ async fn the_users_api_shows_the_source_and_refuses_a_local_password_for_a_direc
     assert_eq!(body["role"], "admin");
     assert_eq!(body["auth_source"], "ldap");
 
-    // The source is not something to set to 'ldap' by hand, and only an
-    // administrator may make an account local.
-    let (status, _) = server
+    // Asking for the source the account has changes nothing; an unknown
+    // source is refused.
+    let (status, body) = server
         .api(
             "PUT",
             &alice_path,
             &admin,
             Some(json!({"auth_source": "ldap"})),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(server.audit("login_source_changed").is_empty());
+    let (status, _) = server
+        .api(
+            "PUT",
+            &alice_path,
+            &admin,
+            Some(json!({"auth_source": "kerberos"})),
         )
         .await;
     assert_eq!(status, 400);
@@ -917,7 +924,10 @@ async fn directory_sign_in_is_not_switched_off_while_no_local_administrator_exis
     let alice_token = server.token("alice", ALICE_DIRECTORY).await;
     let alice_id = server.user("alice").unwrap().id;
     let admin_id = server.user("admin").unwrap().id;
-    // alice becomes an administrator and the local administrator is disabled.
+    // alice becomes an administrator and the local administrator is
+    // disabled. The users API refuses the latter (see
+    // `the_last_local_administrator_is_kept`), so it is done in the database,
+    // as an earlier version could have left it.
     let (status, _) = server
         .api(
             "PUT",
@@ -927,15 +937,11 @@ async fn directory_sign_in_is_not_switched_off_while_no_local_administrator_exis
         )
         .await;
     assert_eq!(status, 200);
-    let (status, _) = server
-        .api(
-            "PUT",
-            &format!("/api/users/{admin_id}"),
-            &alice_token,
-            Some(json!({"enabled": false})),
-        )
-        .await;
-    assert_eq!(status, 200);
+    server
+        .state
+        .db
+        .update_user(&admin_id, "admin", "admin@local.invalid", "admin", false)
+        .unwrap();
 
     let off = json!({
         "enabled": false, "url": directory.url(), "base_dn": BASE_DN,
@@ -967,4 +973,276 @@ async fn directory_sign_in_is_not_switched_off_while_no_local_administrator_exis
     assert!(!server.state.db.is_ldap_enabled().unwrap());
     assert_eq!(server.login("admin", ADMIN_LOCAL).await.0, 200);
     assert_eq!(server.login("alice", ALICE_DIRECTORY).await.0, 401);
+}
+
+// ---------------------------------------------------------------------------
+// Accounts an earlier version left local, case variants, the last local
+// administrator, and who reads the sign-in entries of the audit log.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_local_account_the_directory_has_is_closed_by_its_first_refusal_also_for_outages() {
+    let server = Server::start().await;
+    let directory = FakeDirectory::start(people()).await;
+    server.enable_directory(&directory, true);
+    // As an upgrade from an earlier version leaves a directory user: local,
+    // with a local password he once set.
+    server.add_user("bob", Some(BOB_LOCAL), AuthSource::Local, "user");
+
+    // Before any contact, an outage would let the local password in. Here
+    // the directory answers first: it has bob, and the password is wrong.
+    assert_eq!(server.login("bob", "wrong-password").await.0, 401);
+    assert_eq!(server.source("bob"), Some(AuthSource::Ldap));
+
+    directory.stop().await;
+    let ordinary = ordinary_refusal(&server).await;
+    assert_eq!(server.login("bob", BOB_LOCAL).await, ordinary);
+    assert_eq!(server.source("bob"), Some(AuthSource::Ldap));
+    // Local accounts the directory does not have still sign in.
+    assert_eq!(server.login("admin", ADMIN_LOCAL).await.0, 200);
+    server.assert_no_password_in_audit();
+}
+
+#[tokio::test]
+async fn every_case_variant_of_a_name_the_directory_has_is_closed() {
+    let server = Server::start().await;
+    let directory = FakeDirectory::start(people()).await;
+    // Without a service account: only a directory sign-in says the
+    // directory has the name.
+    server.enable_directory(&directory, false);
+    server.add_user("Bob", Some(BOB_LOCAL), AuthSource::Local, "user");
+    server.add_user("bob", Some("lower-bob-local"), AuthSource::Local, "user");
+    server.add_user("BOB", Some("upper-bob-local"), AuthSource::Local, "user");
+
+    assert_eq!(server.login("bob", BOB_DIRECTORY).await.0, 200);
+    for name in ["Bob", "bob", "BOB"] {
+        assert_eq!(server.source(name), Some(AuthSource::Ldap), "{name}");
+    }
+    let changed: Vec<String> = server
+        .audit("login_source_changed")
+        .into_iter()
+        .map(|(author, details)| {
+            assert_eq!(details["cause"], "directory_sign_in");
+            author
+        })
+        .collect();
+    assert_eq!(changed.len(), 3, "{changed:?}");
+
+    // The refused bind says nothing about the name, and none of the local
+    // passwords is tried any more.
+    assert_eq!(server.login("Bob", BOB_LOCAL).await.0, 401);
+    assert_eq!(server.login("bob", "lower-bob-local").await.0, 401);
+    assert_eq!(server.login("BOB", "upper-bob-local").await.0, 401);
+    directory.stop().await;
+    assert_eq!(server.login("Bob", BOB_LOCAL).await.0, 401);
+    assert_eq!(server.login("admin", ADMIN_LOCAL).await.0, 200);
+}
+
+#[tokio::test]
+async fn the_last_local_administrator_is_kept() {
+    let server = Server::start().await;
+    let directory = FakeDirectory::start(people()).await;
+    server.enable_directory(&directory, true);
+    let admin = server.token("admin", ADMIN_LOCAL).await;
+    let admin_path = format!("/api/users/{}", server.user("admin").unwrap().id);
+
+    // Demote, disable (both routes) or make it a directory account: each
+    // would leave nobody to sign in while the directory is down.
+    for (method, body) in [
+        ("PUT", Some(json!({"role": "user"}))),
+        ("PUT", Some(json!({"enabled": false}))),
+        ("DELETE", None),
+        ("PUT", Some(json!({"auth_source": "ldap"}))),
+    ] {
+        let (status, answer) = server.api(method, &admin_path, &admin, body.clone()).await;
+        assert_eq!(status, 409, "{method} {body:?}: {answer}");
+        assert!(
+            answer.to_string().contains("last enabled administrator"),
+            "{answer}"
+        );
+    }
+    let stored = server.user("admin").unwrap();
+    assert_eq!(
+        (stored.role.as_str(), stored.enabled, stored.auth_source),
+        ("admin", true, AuthSource::Local)
+    );
+    // Other changes of that account are fine.
+    let (status, _) = server
+        .api(
+            "PUT",
+            &admin_path,
+            &admin,
+            Some(json!({"display_name": "The Administrator"})),
+        )
+        .await;
+    assert_eq!(status, 200);
+
+    // Even when the directory has the name, a sign-in does not take it.
+    let mut people = people();
+    people.push(Person {
+        uid: "admin",
+        password: "admin-directory-password",
+        cn: "Directory Admin",
+        mail: "admin@lab.invalid",
+    });
+    let directory_with_admin = FakeDirectory::start(people).await;
+    server.enable_directory(&directory_with_admin, true);
+    assert_eq!(server.login("admin", "wrong-password").await.0, 401);
+    assert_eq!(server.source("admin"), Some(AuthSource::Local));
+    assert_eq!(
+        server.audit("login_source_kept"),
+        vec![(
+            "admin".to_string(),
+            json!({"source": "local", "reason": "last_local_administrator"})
+        )]
+    );
+    directory_with_admin.stop().await;
+    assert_eq!(server.login("admin", ADMIN_LOCAL).await.0, 200);
+    server.enable_directory(&directory, true);
+
+    // With a second local administrator, the first may go.
+    server.add_user(
+        "root",
+        Some("root-local-password"),
+        AuthSource::Local,
+        "admin",
+    );
+    let (status, body) = server
+        .api("PUT", &admin_path, &admin, Some(json!({"role": "user"})))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    // And now root is the last one.
+    let root_path = format!("/api/users/{}", server.user("root").unwrap().id);
+    let (status, _) = server.api("DELETE", &root_path, &admin, None).await;
+    assert_eq!(status, 401, "admin is no administrator any more");
+    let root = server.token("root", "root-local-password").await;
+    let (status, _) = server.api("DELETE", &root_path, &root, None).await;
+    assert_eq!(status, 409);
+
+    // While directory sign-in is off, disabling or demoting is not this
+    // rule's business; making it a directory account still is.
+    server
+        .state
+        .db
+        .save_ldap_config(&Server::directory_config(&directory, true), false)
+        .unwrap();
+    let (status, _) = server
+        .api(
+            "PUT",
+            &root_path,
+            &root,
+            Some(json!({"auth_source": "ldap"})),
+        )
+        .await;
+    assert_eq!(status, 409);
+}
+
+#[tokio::test]
+async fn an_administrator_makes_a_local_account_a_directory_account() {
+    let server = Server::start().await;
+    let directory = FakeDirectory::start(people()).await;
+    server.enable_directory(&directory, false);
+    // An account an earlier version left local.
+    server.add_user("bob", Some(BOB_LOCAL), AuthSource::Local, "user");
+    let bob = server.token("bob", BOB_LOCAL).await;
+    let admin = server.token("admin", ADMIN_LOCAL).await;
+    let bob_path = format!("/api/users/{}", server.user("bob").unwrap().id);
+    let change = json!({"auth_source": "ldap"});
+
+    let (status, _) = server
+        .api("PUT", &bob_path, &bob, Some(change.clone()))
+        .await;
+    assert_eq!(status, 401, "not something a user does for himself");
+    let (status, _) = server
+        .api(
+            "PUT",
+            &bob_path,
+            &admin,
+            Some(json!({"auth_source": "ldap", "password": "x-new-password"})),
+        )
+        .await;
+    assert_eq!(status, 400, "a directory account takes no local password");
+    assert_eq!(server.source("bob"), Some(AuthSource::Local));
+
+    let (status, body) = server.api("PUT", &bob_path, &admin, Some(change)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["auth_source"], "ldap");
+    assert_eq!(
+        server.audit("login_source_changed"),
+        vec![(
+            "bob".to_string(),
+            json!({"from": "local", "to": "ldap", "cause": "administrator"})
+        )]
+    );
+    assert_eq!(server.login("bob", BOB_LOCAL).await.0, 401);
+    assert_eq!(server.login("bob", BOB_DIRECTORY).await.0, 200);
+}
+
+#[tokio::test]
+async fn only_administrators_read_the_sign_in_entries_of_the_audit_log() {
+    let server = Server::start().await;
+    let directory = FakeDirectory::start(people()).await;
+    server.enable_directory(&directory, true);
+    server.add_user("bob", Some(BOB_LOCAL), AuthSource::Local, "user");
+    server.add_user(
+        "carol",
+        Some("carol-local-password"),
+        AuthSource::Local,
+        "user",
+    );
+    // Sign-in entries of every kind: a refusal, a source change, local
+    // sign-ins beside the directory, a new directory account.
+    assert_eq!(server.login("bob", "wrong-password").await.0, 401);
+    let carol = server.token("carol", "carol-local-password").await;
+    let alice = server.token("alice", ALICE_DIRECTORY).await;
+    let admin = server.token("admin", ADMIN_LOCAL).await;
+    // And one synchronization entry.
+    server
+        .state
+        .db
+        .insert_audit_log("sync_cycle", None, None, None, None, Some("ok"), true)
+        .unwrap();
+
+    let actions = |body: &Value| -> Vec<String> {
+        body["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["action"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let (status, body) = server.api("GET", "/api/audit", &admin, None).await;
+    assert_eq!(status, 200, "{body}");
+    let seen = actions(&body);
+    for action in [
+        "login_refused_directory",
+        "login_source_changed",
+        "login_local_fallback",
+        "sync_cycle",
+    ] {
+        assert!(
+            seen.iter().any(|a| a == action),
+            "admin sees {action}: {seen:?}"
+        );
+    }
+
+    for token in [&carol, &alice] {
+        let (status, body) = server.api("GET", "/api/audit", token, None).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(actions(&body), vec!["sync_cycle".to_string()]);
+        assert_eq!(body["total"], 1, "the total counts what may be listed");
+        assert!(!body.to_string().contains("bob"), "{body}");
+        // Asking for a sign-in action by name gives nothing either.
+        for action in [
+            "login_refused_directory",
+            "login_local_fallback",
+            "ldap_attribute_choice",
+        ] {
+            let (status, body) = server
+                .api("GET", &format!("/api/audit?action={action}"), token, None)
+                .await;
+            assert_eq!(status, 200);
+            assert_eq!(body["total"], 0, "{action}: {body}");
+        }
+    }
 }

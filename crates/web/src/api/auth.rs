@@ -230,23 +230,25 @@ async fn login(
                 // password, so a refusal does not reveal which names the
                 // directory or the local database has.
                 spend_password_check_time(body.password.clone()).await?;
-                // The name written is the stored account's, or one the
-                // directory itself has. A name neither of them knows is
-                // whatever was typed and is not recorded.
-                let audited_name = match (&local_user, reason) {
-                    (Some(user), _) => Some(user.username.as_str()),
-                    (None, RefusalReason::DirectoryRejected) => Some(username),
-                    (None, _) => None,
-                };
-                if let Some(name) = audited_name {
+                // The directory has this name: from now on no local account
+                // of that name, in any case, signs in with a stored
+                // password, also while the directory is down.
+                if reason == RefusalReason::DirectoryRejected {
+                    close_local_passwords(&state.db, username, "directory_rejected")?;
+                }
+                // Only a stored account's name is written. A typed name
+                // that matches no account is not recorded, even when the
+                // directory has it: the log is not a list of the
+                // directory's names.
+                if let Some(user) = &local_user {
                     record_login_audit(
                         &state.db,
                         "login_refused_directory",
-                        name,
+                        &user.username,
                         serde_json::json!({
                             "reason": reason.as_str(),
                             "directory": ldap_outcome.as_str(),
-                            "account_source": local_user.as_ref().map(|u| u.auth_source.as_str()),
+                            "account_source": user.auth_source.as_str(),
                         }),
                     );
                 }
@@ -426,6 +428,56 @@ fn record_login_audit(
     }
 }
 
+/// The directory said it has `name` (it accepted the sign-in, or found the
+/// entry and refused the password): every local account of that name, in
+/// any letter case, becomes a directory account, so its stored password no
+/// longer signs it in, also while the directory is down. Each change is
+/// recorded as `login_source_changed`.
+///
+/// The last enabled local administrator is the exception: it stays local, so
+/// someone can still sign in while the directory is down, and that is
+/// recorded as `login_source_kept`.
+///
+/// `cause` is written in the audit entry: `directory_sign_in` or
+/// `directory_rejected`.
+pub fn close_local_passwords(
+    db: &reposync_core::db::Database,
+    name: &str,
+    cause: &str,
+) -> Result<(), AppError> {
+    let mark = db
+        .mark_directory_name(name)
+        .map_err(|e| AppError::Internal(format!("database error: {}", e)))?;
+    for user in &mark.changed {
+        record_login_audit(
+            db,
+            "login_source_changed",
+            &user.username,
+            serde_json::json!({
+                "from": AuthSource::Local.as_str(),
+                "to": AuthSource::Ldap.as_str(),
+                "cause": cause,
+            }),
+        );
+    }
+    for user in &mark.kept {
+        tracing::warn!(
+            "the directory has the name '{}', which is the last enabled local administrator; it stays local",
+            user.username
+        );
+        record_login_audit(
+            db,
+            "login_source_kept",
+            &user.username,
+            serde_json::json!({
+                "source": AuthSource::Local.as_str(),
+                "reason": "last_local_administrator",
+            }),
+        );
+    }
+    Ok(())
+}
+
 /// Read the local account for an LDAP login and describe it to the attribute
 /// selection: what is stored, and the identity email domain.
 ///
@@ -466,15 +518,18 @@ pub fn ldap_attribute_context(
 ///
 /// The account is a directory account from this sign-in on
 /// (`auth_source = 'ldap'`): the directory has the name, so only the
-/// directory password signs it in. That also holds for a row that was local
-/// until now, whatever the case of its name, and the change is recorded as
-/// `login_source_changed`. Its stored hash is kept and never used again.
+/// directory password signs it in. That also holds for every row that was
+/// local until now under that name in any case (see
+/// [`close_local_passwords`]). Stored hashes are kept and never used again.
 pub fn provision_ldap_user(
     db: &reposync_core::db::Database,
     local_user: Option<reposync_core::models::User>,
     ldap_user: &reposync_core::ldap_auth::LdapUser,
 ) -> Result<reposync_core::models::User, AppError> {
     let database_error = |e| AppError::Internal(format!("database error: {}", e));
+    // Not best effort: a sign-in that could not be recorded as a directory
+    // one would leave the local password usable.
+    close_local_passwords(db, &ldap_user.username, "directory_sign_in")?;
     let update = |existing: reposync_core::models::User| {
         // Update display_name and email from LDAP
         let _ = db.update_user(
@@ -484,21 +539,6 @@ pub fn provision_ldap_user(
             &existing.role,
             existing.enabled,
         );
-        if existing.auth_source != AuthSource::Ldap {
-            // Not best effort: a sign-in that could not be recorded as a
-            // directory one would leave the local password usable.
-            db.set_user_auth_source(&existing.id, AuthSource::Ldap)?;
-            record_login_audit(
-                db,
-                "login_source_changed",
-                &existing.username,
-                serde_json::json!({
-                    "from": existing.auth_source.as_str(),
-                    "to": AuthSource::Ldap.as_str(),
-                    "cause": "directory_sign_in",
-                }),
-            );
-        }
         db.get_user(&existing.id)
             .map(|found| found.unwrap_or(existing))
     };

@@ -5,7 +5,7 @@
 
 pub(crate) mod installed_team;
 
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use tracing::{debug, info};
 
 use crate::errors::DatabaseError;
@@ -399,25 +399,14 @@ static MIGRATIONS: &[(u32, &str, &str)] = &[
     (
         15,
         "users.auth_source: the directory or the local password signs an account in",
-        // The column itself is added by [`add_users_auth_source`], which
-        // looks first: SQLite has no ADD COLUMN IF NOT EXISTS, and this
-        // migration is applied again when a database that already has the
-        // column is taken through the v13 upgrade path once more.
-        //
-        // Earlier versions kept no mark on an account the directory had
-        // signed in. The only trace is the audit entry written when an
-        // attribute had to be chosen, so only those accounts start as 'ldap'.
-        // Every other account starts as 'local' and becomes 'ldap' at its
-        // next successful directory sign-in.
-        r#"
-        UPDATE users SET auth_source = 'ldap'
-         WHERE EXISTS (
-            SELECT 1 FROM audit_log a
-             WHERE a.action = 'ldap_attribute_choice'
-               AND a.success = 1
-               AND a.author = users.username
-         );
-        "#,
+        // The column and its first values are written by
+        // [`add_users_auth_source`], which looks first: SQLite has no ADD
+        // COLUMN IF NOT EXISTS, and this migration is applied again when a
+        // database that already has the column is taken through the v13
+        // upgrade path once more. The first values are written only when
+        // the column is new, so an applying again never undoes a source an
+        // administrator has chosen since.
+        "-- users.auth_source: see add_users_auth_source",
     ),
 ];
 
@@ -639,7 +628,9 @@ fn apply_migration_body(conn: &Connection, version: u32, sql: &str) -> Result<()
     Ok(())
 }
 
-/// v15: `users.auth_source`, unless the column is already there.
+/// v15: `users.auth_source`, unless the column is already there. A new
+/// column starts as `'local'` everywhere and is then filled from what
+/// earlier versions left behind ([`backfill_users_auth_source`]).
 fn add_users_auth_source(conn: &Connection) -> Result<(), rusqlite::Error> {
     let exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('users') WHERE name = 'auth_source')",
@@ -651,8 +642,121 @@ fn add_users_auth_source(conn: &Connection) -> Result<(), rusqlite::Error> {
             "ALTER TABLE users ADD COLUMN auth_source TEXT NOT NULL DEFAULT 'local'
                 CHECK (auth_source IN ('local','ldap'));",
         )?;
+        backfill_users_auth_source(conn)?;
     }
     Ok(())
+}
+
+/// Mark as `'ldap'` the accounts an earlier version is known to have created
+/// or signed in through the directory. Earlier versions kept no mark, so two
+/// traces are used:
+///
+/// 1. A successful `ldap_attribute_choice` audit entry under the account's
+///    name: written by the version just before v15 when a directory
+///    attribute had several values or none.
+/// 2. The made-up address of the versions before that: when the directory
+///    entry had no mail attribute (or was not found after a bind without a
+///    service account), the account got `<typed name>@<domain of the
+///    configured base DN>`, for example `bob@corp.example.com` for
+///    `dc=corp,dc=example,dc=com`. An account whose address is exactly that
+///    (letter case aside) is taken as a directory account. Only used while
+///    a base DN is configured.
+///
+/// No other trace exists: earlier versions wrote no audit entry for a
+/// directory sign-in or a provisioned account, and the random password of a
+/// provisioned account looks like any other hash. Every other account stays
+/// `'local'` until the directory first says it has the name.
+///
+/// Like the automatic change at sign-in, this never takes the last enabled
+/// local administrator.
+fn backfill_users_auth_source(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let has_table = |name: &str| -> Result<bool, rusqlite::Error> {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [name],
+            |row| row.get(0),
+        )
+    };
+    let mut evidence: Vec<String> = Vec::new();
+    if has_table("audit_log")? {
+        let mut stmt = conn.prepare(
+            "SELECT u.id FROM users u
+              WHERE EXISTS (
+                SELECT 1 FROM audit_log a
+                 WHERE a.action = 'ldap_attribute_choice'
+                   AND a.success = 1
+                   AND a.author = u.username)
+              ORDER BY u.created_at, u.id",
+        )?;
+        let ids = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        for id in ids {
+            evidence.push(id?);
+        }
+    }
+    let base_dn: Option<String> = if has_table("kv_state")? {
+        conn.query_row(
+            "SELECT value FROM kv_state WHERE key = 'ldap_base_dn'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    let domain = base_dn.as_deref().map(base_dn_domain).unwrap_or_default();
+    if !domain.is_empty() {
+        let mut stmt =
+            conn.prepare("SELECT id, username, email FROM users ORDER BY created_at, id")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, username, email) = row?;
+            let made_up = format!("{username}@{domain}");
+            if email.to_lowercase() == made_up.to_lowercase() && !evidence.contains(&id) {
+                evidence.push(id);
+            }
+        }
+    }
+    for id in evidence {
+        let (role, enabled): (String, bool) = conn.query_row(
+            "SELECT role, enabled != 0 FROM users WHERE id = ?1",
+            [&id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if role == "admin" && enabled {
+            let local_admins: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM users
+                  WHERE role = 'admin' AND enabled = 1 AND auth_source = 'local'",
+                [],
+                |row| row.get(0),
+            )?;
+            if local_admins <= 1 {
+                continue;
+            }
+        }
+        conn.execute("UPDATE users SET auth_source = 'ldap' WHERE id = ?1", [&id])?;
+    }
+    Ok(())
+}
+
+/// The DNS domain earlier versions derived from a base DN:
+/// `dc=corp,dc=example,dc=com` gives `corp.example.com`.
+fn base_dn_domain(base_dn: &str) -> String {
+    base_dn
+        .split(',')
+        .filter_map(|part| {
+            let part = part.trim();
+            part.get(..3)
+                .filter(|prefix| prefix.eq_ignore_ascii_case("dc="))
+                .map(|_| &part[3..])
+        })
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 /// Read the current schema version from the SQLite `user_version` pragma.
@@ -822,6 +926,107 @@ mod tests {
         assert_eq!(auth_source(&conn, "carol"), "ldap");
         assert_eq!(auth_source(&conn, "twomail"), "ldap");
         assert_eq!(auth_source(&conn, "admin"), "local");
+
+        // An administrator made twomail local since: the evidence is not
+        // read again, so that choice stands.
+        conn.execute(
+            "UPDATE users SET auth_source = 'local' WHERE username = 'twomail'",
+            [],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 14).unwrap();
+        run_migrations(&conn).unwrap();
+        assert_eq!(auth_source(&conn, "twomail"), "local");
+    }
+
+    fn insert_v14_account(conn: &Connection, name: &str, email: &str, role: &str) {
+        conn.execute(
+            "INSERT INTO users (id, username, display_name, email, password_hash, role, created_at, updated_at)
+             VALUES (?1, ?1, ?1, ?2, 'hash', ?3, 't', 't')",
+            [name, email, role],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn v15_backfill_takes_the_made_up_address_of_earlier_directory_sign_ins_as_evidence() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations_up_to(&conn, 14).unwrap();
+        conn.execute_batch(
+            "INSERT INTO kv_state (key, value, updated_at)
+             VALUES ('ldap_base_dn', 'DC=corp, dc=Example,dc=com', 't');",
+        )
+        .unwrap();
+        // The address an earlier version made up for a directory entry
+        // without mail: typed name @ the base DN's domain, in any case.
+        insert_v14_account(&conn, "Dora", "dora@corp.example.com", "user");
+        insert_v14_account(&conn, "erin", "ERIN@CORP.EXAMPLE.COM", "user");
+        // Real addresses, another domain, another name: no evidence.
+        insert_v14_account(&conn, "frank", "frank.miller@corp.example.com", "user");
+        insert_v14_account(&conn, "gina", "gina@example.com", "user");
+        insert_v14_account(&conn, "hank", "gina@corp.example.com", "user");
+        // Administrators with the pattern: one is taken, the last enabled
+        // local one is kept.
+        insert_v14_account(&conn, "root", "root@corp.example.com", "admin");
+        insert_v14_account(&conn, "boss", "boss@corp.example.com", "admin");
+
+        run_migrations(&conn).unwrap();
+        assert_eq!(auth_source(&conn, "Dora"), "ldap");
+        assert_eq!(auth_source(&conn, "erin"), "ldap");
+        for name in ["frank", "gina", "hank"] {
+            assert_eq!(auth_source(&conn, name), "local", "{name}");
+        }
+        let admins: Vec<String> = ["boss", "root"]
+            .iter()
+            .map(|name| auth_source(&conn, name))
+            .collect();
+        assert_eq!(admins, vec!["ldap".to_string(), "local".to_string()]);
+
+        // Applying v15 again leaves alone what an administrator chose since.
+        conn.execute(
+            "UPDATE users SET auth_source = 'local' WHERE username = 'Dora'",
+            [],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 14).unwrap();
+        run_migrations(&conn).unwrap();
+        assert_eq!(auth_source(&conn, "Dora"), "local");
+        assert_eq!(auth_source(&conn, "erin"), "ldap");
+    }
+
+    #[test]
+    fn v15_backfill_without_a_base_dn_uses_the_attribute_choice_entries_only() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations_up_to(&conn, 14).unwrap();
+        insert_v14_account(&conn, "dora", "dora@", "user");
+        insert_v14_account(&conn, "admin", "", "admin");
+        // The only local administrator, signed in through the directory once.
+        conn.execute_batch(
+            "INSERT INTO audit_log (action, author, details, created_at, success)
+             VALUES ('ldap_attribute_choice', 'admin', '{}', 't', 1);",
+        )
+        .unwrap();
+        run_migrations(&conn).unwrap();
+        assert_eq!(auth_source(&conn, "dora"), "local");
+        assert_eq!(
+            auth_source(&conn, "admin"),
+            "local",
+            "the last enabled local administrator is kept"
+        );
+    }
+
+    #[test]
+    fn base_dn_domain_is_the_domain_earlier_versions_used() {
+        assert_eq!(
+            base_dn_domain("dc=corp,dc=example,dc=com"),
+            "corp.example.com"
+        );
+        assert_eq!(
+            base_dn_domain("ou=People, DC=lab,DC=invalid"),
+            "lab.invalid"
+        );
+        assert_eq!(base_dn_domain("o=company"), "");
+        assert_eq!(base_dn_domain(""), "");
     }
 
     #[test]

@@ -8,7 +8,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
-use crate::api::auth::validate_session;
+use crate::api::auth::validate_session_with_role;
 use crate::api::status::AppError;
 use crate::AppState;
 
@@ -63,11 +63,16 @@ async fn list_audit(
     headers: HeaderMap,
     Query(query): Query<AuditQuery>,
 ) -> Result<Json<AuditListResponse>, AppError> {
-    validate_session(
+    let (_user_id, role) = validate_session_with_role(
         &state,
         headers.get("authorization").and_then(|v| v.to_str().ok()),
     )
     .await?;
+    // Sign-in entries name accounts and say which names the directory has.
+    // Everyone else sees the synchronization history only, so to a
+    // non-administrator a refused sign-in reveals nothing a wrong password
+    // would not.
+    let include_sign_in = role == "admin";
 
     if query.page == Some(0) || query.limit == Some(0) || query.repo_id.as_deref() == Some("") {
         return Err(AppError::BadRequest(
@@ -82,10 +87,11 @@ async fn list_audit(
         .unwrap_or(u64::from(query.offset.unwrap_or(0)));
     let (entries, total) = state
         .db
-        .list_audit_log_filtered(
+        .list_audit_log_visible(
             query.repo_id.as_deref(),
             query.success,
             query.action.as_deref().filter(|s| !s.is_empty()),
+            include_sign_in,
             limit,
             offset,
         )

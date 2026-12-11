@@ -1603,11 +1603,33 @@ impl Database {
         limit: u32,
         offset: u64,
     ) -> Result<(Vec<AuditLogEntry>, u64), DatabaseError> {
+        self.list_audit_log_visible(repo_id, success, action, true, limit, offset)
+    }
+
+    /// [`Self::list_audit_log_filtered`], leaving out the sign-in entries
+    /// (see [`is_sign_in_audit_action`]) unless `include_sign_in` is set.
+    /// The total counts only the entries that may be listed.
+    pub fn list_audit_log_visible(
+        &self,
+        repo_id: Option<&str>,
+        success: Option<bool>,
+        action: Option<&str>,
+        include_sign_in: bool,
+        limit: u32,
+        offset: u64,
+    ) -> Result<(Vec<AuditLogEntry>, u64), DatabaseError> {
         let offset = i64::try_from(offset)
             .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, i64::MAX))?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let predicates = "(?1 IS NULL OR repo_id = ?1) AND (?2 IS NULL OR (success != 0) = ?2) AND (?3 IS NULL OR action = ?3)";
+        let predicates = format!(
+            "(?1 IS NULL OR repo_id = ?1) AND (?2 IS NULL OR (success != 0) = ?2) AND (?3 IS NULL OR action = ?3){}",
+            if include_sign_in {
+                String::new()
+            } else {
+                format!(" AND NOT ({SIGN_IN_AUDIT_ACTIONS_SQL})")
+            }
+        );
         let total: i64 = tx.query_row(
             &format!("SELECT COUNT(*) FROM audit_log WHERE {predicates}"),
             params![repo_id, success, action],
@@ -2979,6 +3001,58 @@ impl Database {
         Ok(count)
     }
 
+    /// The directory said it has `name`: make every local account with that
+    /// name, in any letter case, a directory account, in one transaction.
+    ///
+    /// One exception keeps a way in while the directory is down: an
+    /// automatic change never takes the last enabled local administrator.
+    /// That account stays local and is returned in `kept`.
+    pub fn mark_directory_name(&self, name: &str) -> Result<DirectoryNameMark, DatabaseError> {
+        let folded = name.to_lowercase();
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let candidates: Vec<models::User> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, username, display_name, email, password_hash, role, enabled, created_at, updated_at, auth_source
+                 FROM users WHERE auth_source = 'local' ORDER BY created_at ASC, id ASC",
+            )?;
+            let rows = stmt.query_map([], user_from_row)?;
+            let mut matching = Vec::new();
+            for user in rows {
+                let user = user?;
+                if user.username.to_lowercase() == folded {
+                    matching.push(user);
+                }
+            }
+            matching
+        };
+        let mut local_admins: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM users
+             WHERE role = 'admin' AND enabled = 1 AND auth_source = 'local'",
+            [],
+            |row| row.get(0),
+        )?;
+        let mut mark = DirectoryNameMark::default();
+        for user in candidates {
+            let local_admin = user.role == "admin" && user.enabled;
+            if local_admin && local_admins <= 1 {
+                mark.kept.push(user);
+                continue;
+            }
+            tx.execute(
+                "UPDATE users SET auth_source = 'ldap', updated_at = ?1 WHERE id = ?2",
+                params![now, user.id],
+            )?;
+            if local_admin {
+                local_admins -= 1;
+            }
+            mark.changed.push(user);
+        }
+        tx.commit()?;
+        Ok(mark)
+    }
+
     /// Update a user's password hash.
     pub fn update_user_password(&self, id: &str, password_hash: &str) -> Result<(), DatabaseError> {
         let now = Utc::now().to_rfc3339();
@@ -4048,7 +4122,28 @@ pub struct StatusSummary {
     pub recent_errors: i64,
 }
 
-/// Parse a datetime string, returning Utc::now() as a fallback if parsing fails.
+/// What [`Database::mark_directory_name`] did. Both lists hold the accounts
+/// as they were before the change.
+#[derive(Debug, Default)]
+pub struct DirectoryNameMark {
+    /// Local accounts that are directory accounts now.
+    pub changed: Vec<models::User>,
+    /// The last enabled local administrator, left local.
+    pub kept: Vec<models::User>,
+}
+
+/// SQL predicate over `audit_log.action` matching [`is_sign_in_audit_action`].
+const SIGN_IN_AUDIT_ACTIONS_SQL: &str =
+    r"action LIKE 'login\_%' ESCAPE '\' OR action LIKE 'ldap\_%' ESCAPE '\'";
+
+/// Audit actions about who signed in and how (`login_*`, `ldap_*`): sign-in
+/// refusals, local sign-ins beside the directory, sign-in source changes and
+/// directory attribute choices. They name accounts and say which names the
+/// directory has, so only administrators may list them.
+pub fn is_sign_in_audit_action(action: &str) -> bool {
+    action.starts_with("login_") || action.starts_with("ldap_")
+}
+
 /// One `users` row, in the column order every user query selects.
 fn user_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<models::User> {
     let source: String = row.get(9)?;
@@ -4072,6 +4167,7 @@ fn user_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<models::User> {
     })
 }
 
+/// Parse a datetime string, returning Utc::now() as a fallback if parsing fails.
 fn parse_datetime(s: &str) -> DateTime<Utc> {
     chrono::DateTime::parse_from_rfc3339(s)
         .map(|dt| dt.with_timezone(&Utc))
@@ -6393,6 +6489,45 @@ mod user_name_case_tests {
             created_at: created_at.into(),
             updated_at: created_at.into(),
         }
+    }
+
+    #[test]
+    fn a_name_the_directory_has_closes_every_local_account_of_that_name_in_any_case() {
+        let db = Database::in_memory().unwrap();
+        db.initialize().unwrap();
+        let t = "2026-01-01T00:00:00+00:00";
+        db.insert_user(&user("1", "Bob", t)).unwrap();
+        db.insert_user(&user("2", "bob", t)).unwrap();
+        db.insert_user(&user("3", "ÉMILE", t)).unwrap();
+        db.insert_user(&user("4", "bobby", t)).unwrap();
+        let mut admin = user("5", "Admin", t);
+        admin.role = "admin".into();
+        db.insert_user(&admin).unwrap();
+        let source = |id: &str| db.get_user(id).unwrap().unwrap().auth_source;
+
+        let mark = db.mark_directory_name("BOB").unwrap();
+        let changed: Vec<&str> = mark.changed.iter().map(|u| u.id.as_str()).collect();
+        assert_eq!(changed, vec!["1", "2"]);
+        assert!(mark.kept.is_empty());
+        assert_eq!(source("1"), models::AuthSource::Ldap);
+        assert_eq!(source("2"), models::AuthSource::Ldap);
+        assert_eq!(source("4"), models::AuthSource::Local);
+        // Already a directory account: nothing to change.
+        assert!(db.mark_directory_name("bob").unwrap().changed.is_empty());
+        // Letter case beyond ASCII.
+        assert_eq!(db.mark_directory_name("émile").unwrap().changed.len(), 1);
+        assert_eq!(source("3"), models::AuthSource::Ldap);
+
+        // The last enabled local administrator stays local.
+        let mark = db.mark_directory_name("admin").unwrap();
+        assert!(mark.changed.is_empty());
+        assert_eq!(mark.kept.len(), 1);
+        assert_eq!(source("5"), models::AuthSource::Local);
+        let mut second = user("6", "root", t);
+        second.role = "admin".into();
+        db.insert_user(&second).unwrap();
+        assert_eq!(db.mark_directory_name("admin").unwrap().changed.len(), 1);
+        assert_eq!(source("5"), models::AuthSource::Ldap);
     }
 
     #[test]
