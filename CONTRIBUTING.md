@@ -21,11 +21,23 @@ cargo build
 
 ### Running Tests
 
-```bash
-# Unit tests
-cargo test
+Run the fast test tier locally before every push. It is formatting, lint, and the workspace tests. It does not start Docker, the E2E environment, or the acceptance lab.
 
-# Full test environment (E2E)
+```bash
+make test-fast
+```
+
+That target runs `make lint` and then `make test`:
+
+```bash
+cargo clippy --workspace -- -D warnings
+cargo fmt --check
+cargo test --workspace
+```
+
+The full test environment is separate, and it is not part of the fast tier:
+
+```bash
 make test-env-up
 make test-e2e
 make test-env-down
@@ -59,8 +71,20 @@ scripts/      # Install scripts, systemd unit
 2. **Create a branch** from `main`: `git checkout -b feature/my-feature`
 3. **Make your changes** with clear, focused commits
 4. **Write tests** for new functionality
-5. **Run the test suite**: `cargo test && cargo clippy && cargo fmt --check`
-6. **Submit a pull request** with a clear description
+5. **Run the fast test tier before every push**: `make test-fast`
+6. **Submit a pull request** whose body includes a `Local test receipt` block for the commit you are asking to merge:
+
+```markdown
+## Local test receipt
+
+- Commit: <full sha you pushed>
+- Fast tier: pass
+- Command: make test-fast
+```
+
+A pull request that omits that heading gets a non-blocking warning. The check stays green so a missing receipt does not fail CI. Put the receipt in before asking for review.
+
+The acceptance lab does not run on a draft, and it does not run on an ordinary pull request. It runs when the pull request is ready and labeled `ready-for-merge` or `run-heavy`, and it runs on the default branch. The lab's head gate has to succeed on the current head before merge when that commit contains the lab.
 
 ## Code Style
 
