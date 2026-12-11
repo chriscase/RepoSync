@@ -5,7 +5,7 @@ import { LoadingSpinner } from '../components/LoadingSpinner';
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, type User, type CreateUserRequest } from '../api';
-import { getStoredUser } from '../utils/auth';
+import { getStoredUser, signInSourceHint, signInSourceLabel } from '../utils/auth';
 import { ConfirmModal } from '../components/ConfirmModal';
 
 // ---------------------------------------------------------------------------
@@ -335,6 +335,9 @@ export default function AdminUsers() {
                   Role
                 </th>
                 <th className="px-6 py-3 text-left text-xs font-medium text-gray-400 uppercase tracking-wider">
+                  Sign-in
+                </th>
+                <th className="px-6 py-3 text-left text-xs font-medium text-gray-400 uppercase tracking-wider">
                   Status
                 </th>
                 <th className="px-6 py-3 text-left text-xs font-medium text-gray-400 uppercase tracking-wider">
@@ -369,6 +372,9 @@ export default function AdminUsers() {
                         {u.role}
                       </span>
                     </td>
+                    <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-300" title={signInSourceHint(u)}>
+                      {signInSourceLabel(u)}
+                    </td>
                     <td className="px-6 py-4 whitespace-nowrap">
                       <span
                         className={`rs-mark inline-flex px-2 py-1 text-xs font-semibold rounded-full ${
@@ -402,7 +408,7 @@ export default function AdminUsers() {
                 ))
               ) : (
                 <tr>
-                  <td colSpan={7} className="px-6 py-8 text-center text-gray-400">
+                  <td colSpan={8} className="px-6 py-8 text-center text-gray-400">
                     No users found
                   </td>
                 </tr>

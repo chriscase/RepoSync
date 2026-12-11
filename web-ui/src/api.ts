@@ -265,6 +265,8 @@ export interface User {
   role: string;
   enabled: boolean;
   created_at: string;
+  /** 'ldap': signs in with the directory password; no local password can be set. */
+  auth_source?: 'local' | 'ldap';
 }
 
 export interface CredentialSummary {
