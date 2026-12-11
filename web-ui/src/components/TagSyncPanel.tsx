@@ -2,7 +2,7 @@ import { useEffect, useId, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Tag } from 'lucide-react';
 import { api, type RepoTagSync } from '../api';
-import { tagReasonText, tagsNeedingAttention } from '../tagSync';
+import { nextTagSyncForm, tagReasonText, tagsNeedingAttention, tagSyncForm, type TagSyncForm } from '../tagSync';
 import { useViewMutation as useMutation } from '../useViewMutation';
 
 /**
@@ -18,18 +18,23 @@ export default function TagSyncPanel({ repoId, isAdmin }: { repoId: string; isAd
     queryFn: () => api.getRepoTags(repoId),
     refetchInterval: 30_000,
   });
-  const [enabled, setEnabled] = useState(false);
-  const [path, setPath] = useState('');
+  // Filled from the settings when they are first read for this pair and
+  // after a save; a periodic refresh never overwrites what is being edited.
+  const [form, setForm] = useState<TagSyncForm | null>(null);
   useEffect(() => {
-    if (query.data) {
-      setEnabled(query.data.sync_tags);
-      setPath(query.data.svn_tags_path ?? '');
-    }
-  }, [query.data]);
+    setForm(current => nextTagSyncForm(current, repoId, query.data));
+  }, [repoId, query.data]);
+  const shown = nextTagSyncForm(form, repoId, query.data);
+  const enabled = shown?.enabled ?? false;
+  const path = shown?.path ?? '';
+  const edit = (change: Partial<Pick<TagSyncForm, 'enabled' | 'path'>>) => {
+    if (shown) setForm({ ...shown, ...change });
+  };
   const save = useMutation({
     mutationFn: () => api.updateRepoTags(repoId, { sync_tags: enabled, svn_tags_path: path.trim() || null }),
     onSuccess: (data: RepoTagSync) => {
       queryClient.setQueryData(['repo-tags', repoId], data);
+      setForm(tagSyncForm(repoId, data));
     },
   });
   const data = query.data;
@@ -62,7 +67,7 @@ export default function TagSyncPanel({ repoId, isAdmin }: { repoId: string; isAd
               onSubmit={event => { event.preventDefault(); save.mutate(); }}
             >
               <label className="flex items-center gap-2" htmlFor={`${fieldId}-on`}>
-                <input id={`${fieldId}-on`} type="checkbox" checked={enabled} onChange={event => setEnabled(event.target.checked)} />
+                <input id={`${fieldId}-on`} type="checkbox" checked={enabled} onChange={event => edit({ enabled: event.target.checked })} />
                 Sync Git tags to SVN
               </label>
               <div>
@@ -72,7 +77,7 @@ export default function TagSyncPanel({ repoId, isAdmin }: { repoId: string; isAd
                   className="bg-gray-700 border border-gray-600 rounded-md px-3 py-1.5 text-sm text-gray-100 font-mono"
                   value={path}
                   placeholder={data.effective_svn_tags_path ?? 'tags'}
-                  onChange={event => setPath(event.target.value)}
+                  onChange={event => edit({ path: event.target.value })}
                 />
               </div>
               <button type="submit" className="rs-btn rs-btn--primary px-3 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 rs-text-on-accent text-sm disabled:opacity-50" disabled={save.isPending}>
