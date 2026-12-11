@@ -8,9 +8,10 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
-use crate::api::auth::validate_session;
+use crate::api::auth::validate_session_with_role;
 use crate::api::status::AppError;
 use crate::AppState;
+use reposync_core::db::queries::AuditLogEntry;
 
 // ---------------------------------------------------------------------------
 // Request / response types
@@ -55,20 +56,13 @@ struct AuditListResponse {
 // ---------------------------------------------------------------------------
 
 pub fn routes() -> Router<Arc<AppState>> {
-    Router::new().route("/api/audit", get(list_audit))
+    Router::new()
+        .route("/api/audit", get(list_audit))
+        .route("/api/audit/sign-in", get(list_sign_in_audit))
 }
 
-async fn list_audit(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Query(query): Query<AuditQuery>,
-) -> Result<Json<AuditListResponse>, AppError> {
-    validate_session(
-        &state,
-        headers.get("authorization").and_then(|v| v.to_str().ok()),
-    )
-    .await?;
-
+/// The page a query asks for, after the checks both lists make.
+fn page_of(query: &AuditQuery) -> Result<(u32, u64), AppError> {
     if query.page == Some(0) || query.limit == Some(0) || query.repo_id.as_deref() == Some("") {
         return Err(AppError::BadRequest(
             "page/limit must be positive and repo_id must not be empty".into(),
@@ -80,16 +74,15 @@ async fn list_audit(
         .page
         .map(|page| u64::from(page - 1) * u64::from(limit))
         .unwrap_or(u64::from(query.offset.unwrap_or(0)));
-    let (entries, total) = state
-        .db
-        .list_audit_log_filtered(
-            query.repo_id.as_deref(),
-            query.success,
-            query.action.as_deref().filter(|s| !s.is_empty()),
-            limit,
-            offset,
-        )
-        .map_err(|e| AppError::Internal(format!("database error: {e}")))?;
+    Ok((limit, offset))
+}
+
+fn page_response(
+    entries: Vec<AuditLogEntry>,
+    total: u64,
+    limit: u32,
+    offset: u64,
+) -> Json<AuditListResponse> {
     let entries = entries
         .into_iter()
         .map(|e| AuditEntryView {
@@ -105,7 +98,7 @@ async fn list_audit(
             repo_id: e.repo_id,
         })
         .collect();
-    Ok(Json(AuditListResponse {
+    Json(AuditListResponse {
         entries,
         total,
         page: offset
@@ -114,5 +107,67 @@ async fn list_audit(
         per_page: limit,
         total_pages: total.div_ceil(u64::from(limit)),
         offset,
-    }))
+    })
+}
+
+/// The synchronization history, for every signed-in user. Sign-in entries
+/// are not in it: they are in their own table with their own ids
+/// (`/api/audit/sign-in`), so a sign-in attempt changes no id, total or
+/// row of this list.
+async fn list_audit(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<AuditQuery>,
+) -> Result<Json<AuditListResponse>, AppError> {
+    validate_session_with_role(
+        &state,
+        headers.get("authorization").and_then(|v| v.to_str().ok()),
+    )
+    .await?;
+    let (limit, offset) = page_of(&query)?;
+    let (entries, total) = state
+        .db
+        .list_audit_log_filtered(
+            query.repo_id.as_deref(),
+            query.success,
+            query.action.as_deref().filter(|s| !s.is_empty()),
+            limit,
+            offset,
+        )
+        .map_err(|e| AppError::Internal(format!("database error: {e}")))?;
+    Ok(page_response(entries, total, limit, offset))
+}
+
+/// The sign-in log: refusals, local sign-ins beside the directory, sign-in
+/// source changes and directory attribute choices. They name accounts and
+/// say which names the directory has, so only administrators read them.
+/// Sign-in entries belong to no repository: a repository filter matches
+/// none.
+async fn list_sign_in_audit(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<AuditQuery>,
+) -> Result<Json<AuditListResponse>, AppError> {
+    let (_user_id, role) = validate_session_with_role(
+        &state,
+        headers.get("authorization").and_then(|v| v.to_str().ok()),
+    )
+    .await?;
+    if role != "admin" {
+        return Err(AppError::Forbidden("admin access required".into()));
+    }
+    let (limit, offset) = page_of(&query)?;
+    if query.repo_id.is_some() {
+        return Ok(page_response(Vec::new(), 0, limit, offset));
+    }
+    let (entries, total) = state
+        .db
+        .list_sign_in_audit(
+            query.success,
+            query.action.as_deref().filter(|s| !s.is_empty()),
+            limit,
+            offset,
+        )
+        .map_err(|e| AppError::Internal(format!("database error: {e}")))?;
+    Ok(page_response(entries, total, limit, offset))
 }

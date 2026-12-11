@@ -8,8 +8,10 @@ import { CheckCircle, XCircle } from 'lucide-react';
 import { api, type AuditEntry } from '../api';
 import { DirectionBadge } from '../components/Badges';
 import { renderAuditEvent, renderAuditIcon } from '../components/ActivityEventRenderers';
+import { getStoredUser } from '../utils/auth';
 import {
   AUDIT_ACTION_GROUPS,
+  SIGN_IN_ACTION_GROUPS,
   AUDIT_REPOSITORY_NOT_RECORDED,
   auditEntryToActivityEvent,
   auditListState,
@@ -22,7 +24,13 @@ type RepoNames = readonly { id: string; name: string }[] | undefined;
 
 export default function AuditLog() {
   const [searchParams,setSearchParams]=useSearchParams();
-  const filters=auditFilters(searchParams);
+  // Only administrators read the sign-in log; for anyone else the address cannot choose it.
+  const isAdmin=getStoredUser()?.role==='admin';
+  const parsed=auditFilters(searchParams);
+  const filters=isAdmin || !parsed.log ? parsed:{...parsed,log:undefined};
+  const signIn=filters.log==='sign-in';
+  const actionGroups=signIn ? SIGN_IN_ACTION_GROUPS:AUDIT_ACTION_GROUPS;
+  const setLog=(value:string)=>{const next=changeListFilter(searchParams,'log',value);next.delete('action');next.delete('repo_id');setSearchParams(next);};
   const page=filters.page,PAGE_SIZE=filters.perPage;
   const actionFilter=filters.action ?? '';
   const successFilter=filters.success===false ? 'failure':filters.success===true ? 'success':'';
@@ -33,7 +41,7 @@ export default function AuditLog() {
 
   const {data:response,isPending,isError,error,refetch,dataUpdatedAt}=useQuery({
     queryKey:auditPageKey(filters),
-    queryFn:()=>api.getAuditLog(PAGE_SIZE,page,filters.success,filters.repoId,filters.action),
+    queryFn:()=>api.getAuditLog(PAGE_SIZE,page,filters.success,filters.repoId,filters.action,filters.log),
     refetchInterval:15000,enabled:!filters.error,
   });
   const {data:repos,isError:reposFailed}=useQuery({queryKey:['repos'],queryFn:api.getRepos});
@@ -51,7 +59,9 @@ export default function AuditLog() {
         <div>
           <h1 className="rs-title text-2xl font-bold text-gray-100">Audit Log</h1>
           <p className="text-sm text-gray-400 mt-1">
-            Complete activity trail of all sync operations, events, and changes
+            {signIn
+              ? 'Sign-in refusals, local sign-ins beside the directory, sign-in source changes and directory attribute choices. Administrators only.'
+              : 'Complete activity trail of all sync operations, events, and changes'}
           </p>
         </div>
         <div className="flex items-center space-x-3">
@@ -68,21 +78,27 @@ export default function AuditLog() {
 
       {/* Filters. gap-3 equals the former space-x-3 on one row; the row now wraps when it cannot fit. */}
       <div className="flex flex-wrap items-center gap-3">
-        <select aria-label="Repository filter" value={filters.repoId ?? 'all'} onChange={e=>setSearchParams(changeListFilter(searchParams,'repo_id',e.target.value==='all' ? '':e.target.value))} className="rs-in rounded-md border border-gray-600 bg-gray-700 text-gray-200 px-3 py-2 text-sm">
+        {isAdmin && (
+          <select aria-label="Log" value={signIn ? 'sign-in':''} onChange={e=>setLog(e.target.value)} className="rs-in rounded-md border border-gray-600 bg-gray-700 text-gray-200 px-3 py-2 text-sm">
+            <option value="">Synchronization</option>
+            <option value="sign-in">Sign-in</option>
+          </select>
+        )}
+        {!signIn && <select aria-label="Repository filter" value={filters.repoId ?? 'all'} onChange={e=>setSearchParams(changeListFilter(searchParams,'repo_id',e.target.value==='all' ? '':e.target.value))} className="rs-in rounded-md border border-gray-600 bg-gray-700 text-gray-200 px-3 py-2 text-sm">
           <option value="all">All Repositories</option>
           {filters.repoId && !repos?.some(r=>r.id===filters.repoId) && <option value={filters.repoId}>Repository {filters.repoId}</option>}
           {repos?.map(r=><option key={r.id} value={r.id}>{r.name}</option>)}
           {reposFailed && !repos && <option value="" disabled>Repository list could not be loaded</option>}
-        </select>
+        </select>}
         <select
           value={actionFilter}
           aria-label="Action filter"
           onChange={(e) => setActionFilter(e.target.value)}
           className="rs-in rounded-md border border-gray-600 bg-gray-700 text-gray-200 px-3 py-2 text-sm focus:ring-blue-500 focus:border-blue-500"
         >
-          {actionFilter && !isListedAuditAction(actionFilter) && <option value={actionFilter}>{actionFilter}</option>}
+          {actionFilter && !isListedAuditAction(actionFilter, actionGroups) && <option value={actionFilter}>{actionFilter}</option>}
           <option value="">All Actions</option>
-          {AUDIT_ACTION_GROUPS.map((group) => (
+          {actionGroups.map((group) => (
             <optgroup key={group.label} label={group.label}>
               {group.options.map((at) => (
                 <option key={at.value} value={at.value}>{at.label}</option>

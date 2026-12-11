@@ -34,6 +34,7 @@ installation, and it does not close #71 (see [Held and unavailable](held-and-una
 | Push, pull and understand what RepoSync does with your commits | [Ordinary sync](ordinary-sync.md) |
 | Start a branch from SVN-derived history, or pair an existing Git branch later | [SVN-origin rule and pairing](svn-origin-and-pairing.md) |
 | Bring a long-lived pair up to date with its parent | [Requesting a refresh](refresh.md) |
+| Get Git tags into SVN, and read a held tag | [Git tags in SVN](git-tags.md) |
 | See what RepoSync thinks, or respond to a stop | [Status and reconciliation](status-and-reconciliation.md) |
 | Know when a rebase is safe, and what an SVN merge or branch recreation means | [History rewrites and SVN merges](history-rewrites-and-svn-merges.md) |
 | Decide what to enforce and where (Actions, local hooks, server rules) | [Branch policy, hooks and Actions](branch-policy-and-hooks.md) |

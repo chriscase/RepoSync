@@ -322,6 +322,23 @@ fn auth_state(t: &TempDir) -> Arc<AppState> {
     })
 }
 
+fn disable(auth: &AppState, id: &str) {
+    let change = auth
+        .db
+        .set_user_access(
+            id,
+            &reposync_core::db::queries::AccessUpdate {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        change,
+        reposync_core::db::queries::AccessChange::Applied { .. }
+    ));
+}
+
 fn named_session(auth: &AppState, id: &str, token: &str, role: &str) {
     let now = chrono::Utc::now().to_rfc3339();
     auth.db
@@ -331,6 +348,7 @@ fn named_session(auth: &AppState, id: &str, token: &str, role: &str) {
             display_name: id.into(),
             email: format!("{id}@example.invalid"),
             password_hash: "fixture-only".into(),
+            auth_source: Default::default(),
             role: role.into(),
             enabled: true,
             created_at: now.clone(),
@@ -943,14 +961,11 @@ async fn scoped_read_authorization_journey() {
     assert!(!demoted.body.contains("OWNERLESS_CANARY"));
     wire.push(demoted);
     context.set_diagnostics("operator", true).await;
+    // The only administrator: the users API and `set_user_access` keep it,
+    // so the demotion is written directly.
     auth.db
-        .update_user(
-            "operator",
-            "operator",
-            "operator@example.invalid",
-            "viewer",
-            true,
-        )
+        .conn()
+        .execute("UPDATE users SET role = 'viewer' WHERE id = 'operator'", [])
         .unwrap();
     let role_demoted = request(
         &app,
@@ -982,7 +997,7 @@ async fn scoped_read_authorization_journey() {
         .await,
     );
     denied_count += 1;
-    auth.db.disable_user("disabled").unwrap();
+    disable(&auth, "disabled");
     wire.push(
         denied(
             &app,
@@ -1227,7 +1242,7 @@ async fn scoped_read_authorization_journey() {
         )
         .await,
     );
-    auth.db.disable_user("user-b").unwrap();
+    disable(&auth, "user-b");
     wire.push(
         denied(
             &app,

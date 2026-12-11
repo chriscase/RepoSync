@@ -396,12 +396,92 @@ static MIGRATIONS: &[(u32, &str, &str)] = &[
             ON canonical_mapping_outcomes (scope_uuid, generation, direction);
         "#,
     ),
+    (
+        15,
+        "users.auth_source: the directory or the local password signs an account in; sign-in entries in their own table",
+        // The column and its first values are written by
+        // [`add_users_auth_source`], which looks first: SQLite has no ADD
+        // COLUMN IF NOT EXISTS, and this migration is applied again when a
+        // database that already has the column is taken through the v13
+        // upgrade path once more. The first values are written only when
+        // the column is new, so an applying again never undoes a source an
+        // administrator has chosen since.
+        r#"-- users.auth_source: see add_users_auth_source
+
+        -- Sign-in entries (who signed in and how, which names the directory
+        -- has) are kept apart from the synchronization history, with their
+        -- own id sequence: an attempt to sign in, which anyone can make,
+        -- never takes an id, a count or a row of the history every signed-in
+        -- user reads. Only administrators read this table.
+        CREATE TABLE IF NOT EXISTS sign_in_audit (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            action      TEXT NOT NULL,
+            author      TEXT,
+            details     TEXT,
+            created_at  TEXT NOT NULL,
+            success     INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE INDEX IF NOT EXISTS idx_sign_in_audit_action ON sign_in_audit (action);
+        CREATE INDEX IF NOT EXISTS idx_sign_in_audit_created_at ON sign_in_audit (created_at);
+
+        -- Sign-in entries earlier versions wrote to audit_log move here, in
+        -- their order. The users.auth_source backfill has read its evidence
+        -- from them before this runs.
+        INSERT INTO sign_in_audit (action, author, details, created_at, success)
+            SELECT action, author, details, created_at, success FROM audit_log
+             WHERE action LIKE 'login\_%' ESCAPE '\' OR action LIKE 'ldap\_%' ESCAPE '\'
+             ORDER BY id;
+        DELETE FROM audit_log
+         WHERE action LIKE 'login\_%' ESCAPE '\' OR action LIKE 'ldap\_%' ESCAPE '\';
+        "#,
+    ),
+    (
+        16,
+        "Git tag sync: repositories.sync_tags, svn_tags_path and tag_sync_fingerprint; pair_tags",
+        // The two repository columns are added by [`add_repository_tag_columns`],
+        // which looks first, for the same reason as v15: this migration can be
+        // applied again on the v13 upgrade path.
+        r#"-- repositories.sync_tags, svn_tags_path, tag_sync_fingerprint: see add_repository_tag_columns
+
+        -- One row for each Git tag name of a pair that tag sync has seen:
+        -- the SVN copy the engine created for it (svn_path and
+        -- svn_revision_created, both set or both NULL; only a row with them
+        -- set is the engine's own copy), the tag it waits for or holds with a
+        -- reason, and an SVN write in flight (intent_*). The intent is
+        -- written before the SVN write and cleared when it is confirmed, so
+        -- a crash between the two is settled from SVN at the next cycle.
+        CREATE TABLE IF NOT EXISTS pair_tags (
+            repo_id                   TEXT NOT NULL,
+            name                      TEXT NOT NULL,
+            git_target_sha            TEXT,
+            svn_path                  TEXT,
+            svn_revision_created      INTEGER,
+            svn_source_revision       INTEGER,
+            svn_copy_git_sha          TEXT,
+            state                     TEXT NOT NULL
+                CHECK (state IN ('created', 'waiting', 'held', 'pending')),
+            reason                    TEXT,
+            intent_id                 TEXT,
+            intent_action             TEXT
+                CHECK (intent_action IS NULL OR intent_action IN ('create', 'replace', 'delete')),
+            intent_git_sha            TEXT,
+            intent_svn_path           TEXT,
+            intent_source_revision    INTEGER,
+            intent_pre_write_revision INTEGER,
+            updated_at                TEXT NOT NULL,
+            PRIMARY KEY (repo_id, name),
+            CHECK ((svn_path IS NULL) = (svn_revision_created IS NULL)),
+            CHECK ((intent_id IS NULL) = (intent_action IS NULL)),
+            CHECK ((intent_id IS NULL) = (state != 'pending'))
+        );
+        "#,
+    ),
 ];
 
 /// Operational schema version for ordinary startup. Candidate CopySession
 /// `pair_lineages` / `pair_frontiers` / `pair_outcomes` SQL is not registered
 /// here and must not be applied by [`run_migrations`].
-pub const CURRENT_SCHEMA_VERSION: u32 = 14;
+pub const CURRENT_SCHEMA_VERSION: u32 = 16;
 
 /// Bootstrap verified empty storage inside the startup owner's transaction.
 pub(crate) fn initialize_empty_startup_in_transaction(
@@ -526,7 +606,7 @@ fn repositories_table_has_scope_uuid_column(conn: &Connection) -> Result<bool, D
 }
 
 /// Apply deferred v13 scope identity and any later operational migrations
-/// (currently v14 canonical lineage) when startup deferred them for a legacy install.
+/// (v14 canonical lineage, v15 account sign-in source, v16 tag sync) when startup deferred them for a legacy install.
 pub fn ensure_v13_migration(conn: &Connection) -> Result<(), DatabaseError> {
     if get_schema_version(conn)? >= CURRENT_SCHEMA_VERSION {
         return Ok(());
@@ -590,6 +670,18 @@ fn apply_migration_body(conn: &Connection, version: u32, sql: &str) -> Result<()
     if version >= 13 {
         super::pair_refresh_operations::require_no_pair_refresh_hold(conn, None)?;
     }
+    if version == 15 {
+        add_users_auth_source(conn).map_err(|e| DatabaseError::MigrationFailed {
+            version,
+            detail: e.to_string(),
+        })?;
+    }
+    if version == 16 {
+        add_repository_tag_columns(conn).map_err(|e| DatabaseError::MigrationFailed {
+            version,
+            detail: e.to_string(),
+        })?;
+    }
     conn.execute_batch(sql)
         .map_err(|e| DatabaseError::MigrationFailed {
             version,
@@ -607,6 +699,126 @@ fn apply_migration_body(conn: &Connection, version: u32, sql: &str) -> Result<()
         version,
         detail: e.to_string(),
     })?;
+    Ok(())
+}
+
+/// v15: `users.auth_source`, unless the column is already there. A new
+/// column starts as `'local'` everywhere and is then filled from what
+/// earlier versions left behind ([`backfill_users_auth_source`]).
+fn add_users_auth_source(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('users') WHERE name = 'auth_source')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        conn.execute_batch(
+            "ALTER TABLE users ADD COLUMN auth_source TEXT NOT NULL DEFAULT 'local'
+                CHECK (auth_source IN ('local','ldap'));",
+        )?;
+        backfill_users_auth_source(conn)?;
+    }
+    Ok(())
+}
+
+/// v16: `repositories.sync_tags` (off unless an administrator turns it on),
+/// `repositories.svn_tags_path` (NULL: derived from a standard layout) and
+/// `repositories.tag_sync_fingerprint` (what the last completed tag pass
+/// saw; NULL: none), each unless the column is already there.
+fn add_repository_tag_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let has = |column: &str| -> Result<bool, rusqlite::Error> {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('repositories') WHERE name = ?1)",
+            [column],
+            |row| row.get(0),
+        )
+    };
+    if !has("sync_tags")? {
+        conn.execute_batch(
+            "ALTER TABLE repositories ADD COLUMN sync_tags INTEGER NOT NULL DEFAULT 0
+                CHECK (sync_tags IN (0, 1));",
+        )?;
+    }
+    if !has("svn_tags_path")? {
+        conn.execute_batch("ALTER TABLE repositories ADD COLUMN svn_tags_path TEXT;")?;
+    }
+    if !has("tag_sync_fingerprint")? {
+        conn.execute_batch("ALTER TABLE repositories ADD COLUMN tag_sync_fingerprint TEXT;")?;
+    }
+    Ok(())
+}
+
+/// Mark as `'ldap'` the accounts an earlier version is known to have created
+/// or signed in through the directory. Earlier versions kept no mark; the
+/// one trace used is a successful `ldap_attribute_choice` audit entry under
+/// the account's exact name, written by the version just before v15 when a
+/// directory attribute had several values or none.
+///
+/// The address earlier versions made up for an entry without mail
+/// (`<name>@<domain of the base DN>`) is not used: a genuine local account
+/// often has exactly that address. Nothing else tells a provisioned account
+/// apart: earlier versions wrote no audit entry for a directory sign-in, and
+/// its random password looks like any other hash. Every other account stays
+/// `'local'` until the directory first says it has the name, or an
+/// administrator changes it.
+///
+/// Like the automatic change at sign-in, this never takes the last enabled
+/// local administrator, and it ends the sessions of the accounts it changes.
+fn backfill_users_auth_source(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let has_table = |name: &str| -> Result<bool, rusqlite::Error> {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [name],
+            |row| row.get(0),
+        )
+    };
+    // The entries are in `audit_log`, where earlier versions wrote them;
+    // `sign_in_audit`, where they move, is read too should it exist already.
+    let mut sources = Vec::new();
+    for table in ["audit_log", "sign_in_audit"] {
+        if has_table(table)? {
+            sources.push(table);
+        }
+    }
+    if sources.is_empty() {
+        return Ok(());
+    }
+    let entries = sources
+        .iter()
+        .map(|table| {
+            format!(
+                "SELECT 1 FROM {table} a
+                  WHERE a.action = 'ldap_attribute_choice'
+                    AND a.success = 1
+                    AND a.author = u.username"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    let evidence: Vec<String> = {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT u.id FROM users u
+              WHERE EXISTS ({entries})
+              ORDER BY u.created_at, u.id"
+        ))?;
+        let ids = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        ids.collect::<Result<_, _>>()?
+    };
+    let has_sessions = has_table("sessions")?;
+    for id in evidence {
+        let changed = conn.execute(
+            &format!(
+                "UPDATE users SET auth_source = 'ldap' WHERE id = ?1
+                   AND (NOT (role = 'admin' AND enabled = 1)
+                        OR {})",
+                super::queries::LEAVES_A_LOCAL_ADMINISTRATOR_SQL
+            ),
+            [&id],
+        )?;
+        if changed > 0 && has_sessions {
+            conn.execute("DELETE FROM sessions WHERE user_id = ?1", [&id])?;
+        }
+    }
     Ok(())
 }
 
@@ -675,6 +887,361 @@ mod tests {
         assert_eq!(leftover, 0, "partial SQL must roll back with user_version");
     }
 
+    fn insert_v14_user(conn: &Connection, name: &str) {
+        conn.execute(
+            "INSERT INTO users (id, username, display_name, email, password_hash, created_at, updated_at)
+             VALUES (?1, ?1, ?1, '', 'hash', 't', 't')",
+            [name],
+        )
+        .unwrap();
+    }
+
+    fn auth_source(conn: &Connection, name: &str) -> String {
+        conn.query_row(
+            "SELECT auth_source FROM users WHERE username = ?1",
+            [name],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn v14_database_upgrades_to_v15_and_classifies_existing_accounts() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations_up_to(&conn, 14).unwrap();
+        assert_eq!(get_schema_version(&conn).unwrap(), 14);
+        let has_column = |conn: &Connection| -> bool {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('users') WHERE name='auth_source')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert!(!has_column(&conn));
+
+        for name in ["admin", "carol", "twomail", "nomail", "refused", "Eve"] {
+            insert_v14_user(&conn, name);
+        }
+        // The only trace an earlier version left of a directory sign-in.
+        conn.execute_batch(
+            "INSERT INTO audit_log (action, author, details, created_at, success) VALUES
+               ('ldap_attribute_choice', 'twomail', '{}', 't', 1),
+               ('ldap_attribute_choice', 'twomail', '{}', 't', 1),
+               ('ldap_attribute_choice', 'nomail', '{}', 't', 1),
+               ('ldap_attribute_choice', 'refused', '{}', 't', 0),
+               ('ldap_attribute_choice', 'eve', '{}', 't', 1),
+               ('ldap_attribute_choice', NULL, '{}', 't', 1),
+               ('login', 'carol', '{}', 't', 1);",
+        )
+        .unwrap();
+
+        run_migrations(&conn).unwrap();
+        assert_eq!(get_schema_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(has_column(&conn));
+        // The sign-in entries moved to their own table, in their order,
+        // after the backfill read them; everything else stayed.
+        let authors = |conn: &Connection, table: &str| -> Vec<Option<String>> {
+            conn.prepare(&format!("SELECT author FROM {table} ORDER BY id"))
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let moved = vec![
+            Some("twomail".to_string()),
+            Some("twomail".to_string()),
+            Some("nomail".to_string()),
+            Some("refused".to_string()),
+            Some("eve".to_string()),
+            None,
+        ];
+        assert_eq!(authors(&conn, "sign_in_audit"), moved);
+        assert_eq!(authors(&conn, "audit_log"), vec![Some("carol".to_string())]);
+
+        assert_eq!(auth_source(&conn, "twomail"), "ldap");
+        assert_eq!(auth_source(&conn, "nomail"), "ldap");
+        // No evidence of a directory sign-in: local until the next one.
+        assert_eq!(auth_source(&conn, "admin"), "local");
+        assert_eq!(auth_source(&conn, "carol"), "local");
+        // A failed entry and another account's name are not evidence.
+        assert_eq!(auth_source(&conn, "refused"), "local");
+        assert_eq!(auth_source(&conn, "Eve"), "local");
+
+        // Nothing else of the rows changed.
+        let kept: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM users WHERE password_hash = 'hash' AND role = 'user' AND enabled = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 6);
+
+        // A row written without the column is a local account, and only the
+        // two known values are stored.
+        insert_v14_user(&conn, "later");
+        assert_eq!(auth_source(&conn, "later"), "local");
+        assert!(conn
+            .execute(
+                "UPDATE users SET auth_source = 'kerberos' WHERE username = 'later'",
+                [],
+            )
+            .is_err());
+        assert_eq!(auth_source(&conn, "later"), "local");
+
+        // Running again changes nothing.
+        run_migrations(&conn).unwrap();
+        assert_eq!(get_schema_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(auth_source(&conn, "twomail"), "ldap");
+        assert_eq!(authors(&conn, "sign_in_audit"), moved);
+
+        // Nor does applying v15 again to a database that already has the
+        // column: an account that became a directory account since stays one.
+        conn.execute(
+            "UPDATE users SET auth_source = 'ldap' WHERE username = 'carol'",
+            [],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 14).unwrap();
+        run_migrations(&conn).unwrap();
+        assert_eq!(get_schema_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(auth_source(&conn, "carol"), "ldap");
+        assert_eq!(auth_source(&conn, "twomail"), "ldap");
+        assert_eq!(auth_source(&conn, "admin"), "local");
+
+        // An administrator made twomail local since: the evidence is not
+        // read again, so that choice stands.
+        conn.execute(
+            "UPDATE users SET auth_source = 'local' WHERE username = 'twomail'",
+            [],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 14).unwrap();
+        run_migrations(&conn).unwrap();
+        assert_eq!(auth_source(&conn, "twomail"), "local");
+        assert_eq!(authors(&conn, "sign_in_audit"), moved, "moved once");
+        assert_eq!(authors(&conn, "audit_log"), vec![Some("carol".to_string())]);
+    }
+
+    fn insert_v14_account(conn: &Connection, name: &str, email: &str, role: &str) {
+        conn.execute(
+            "INSERT INTO users (id, username, display_name, email, password_hash, role, created_at, updated_at)
+             VALUES (?1, ?1, ?1, ?2, 'hash', ?3, 't', 't')",
+            [name, email, role],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn v15_backfill_does_not_take_a_made_up_looking_address_as_evidence() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations_up_to(&conn, 14).unwrap();
+        conn.execute_batch(
+            "INSERT INTO kv_state (key, value, updated_at)
+             VALUES ('ldap_base_dn', 'DC=corp, dc=Example,dc=com', 't');",
+        )
+        .unwrap();
+        // `<name>@<base DN domain>` is what earlier versions made up for a
+        // directory entry without mail, and also what many genuine local
+        // accounts have. It is not evidence.
+        insert_v14_account(&conn, "Dora", "dora@corp.example.com", "user");
+        insert_v14_account(&conn, "root", "root@corp.example.com", "admin");
+        insert_v14_account(&conn, "boss", "boss@corp.example.com", "admin");
+        // An attribute-choice entry is, and that account loses its sessions.
+        insert_v14_account(&conn, "erin", "erin@corp.example.com", "user");
+        conn.execute_batch(
+            "INSERT INTO audit_log (action, author, details, created_at, success)
+               VALUES ('ldap_attribute_choice', 'erin', '{}', 't', 1);
+             INSERT INTO sessions (token, user_id, expires_at, created_at)
+               VALUES ('erin-token', 'erin', '9999', 't'), ('dora-token', 'Dora', '9999', 't');",
+        )
+        .unwrap();
+
+        run_migrations(&conn).unwrap();
+        for name in ["Dora", "root", "boss"] {
+            assert_eq!(auth_source(&conn, name), "local", "{name}");
+        }
+        assert_eq!(auth_source(&conn, "erin"), "ldap");
+        let sessions: Vec<String> = conn
+            .prepare("SELECT token FROM sessions ORDER BY token")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(sessions, vec!["dora-token".to_string()]);
+    }
+
+    #[test]
+    fn v15_backfill_reads_attribute_choice_entries_already_in_the_sign_in_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations_up_to(&conn, 14).unwrap();
+        insert_v14_account(&conn, "admin", "", "admin");
+        insert_v14_account(&conn, "erin", "", "user");
+        insert_v14_account(&conn, "dora", "", "user");
+        conn.execute_batch(
+            "CREATE TABLE sign_in_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL, author TEXT,
+                details TEXT, created_at TEXT NOT NULL, success INTEGER NOT NULL DEFAULT 1);
+             INSERT INTO sign_in_audit (action, author, details, created_at, success)
+               VALUES ('ldap_attribute_choice', 'erin', '{}', 't', 1);
+             INSERT INTO audit_log (action, author, details, created_at, success)
+               VALUES ('ldap_attribute_choice', 'dora', '{}', 't', 1);",
+        )
+        .unwrap();
+        run_migrations(&conn).unwrap();
+        assert_eq!(auth_source(&conn, "erin"), "ldap");
+        assert_eq!(auth_source(&conn, "dora"), "ldap");
+        assert_eq!(auth_source(&conn, "admin"), "local");
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sign_in_audit", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 2);
+    }
+
+    #[test]
+    fn v15_backfill_without_a_base_dn_uses_the_attribute_choice_entries_only() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations_up_to(&conn, 14).unwrap();
+        insert_v14_account(&conn, "dora", "dora@", "user");
+        insert_v14_account(&conn, "admin", "", "admin");
+        // The only local administrator, signed in through the directory once.
+        conn.execute_batch(
+            "INSERT INTO audit_log (action, author, details, created_at, success)
+             VALUES ('ldap_attribute_choice', 'admin', '{}', 't', 1);",
+        )
+        .unwrap();
+        run_migrations(&conn).unwrap();
+        assert_eq!(auth_source(&conn, "dora"), "local");
+        assert_eq!(
+            auth_source(&conn, "admin"),
+            "local",
+            "the last enabled local administrator is kept"
+        );
+    }
+
+    #[test]
+    fn v15_database_is_refused_by_an_executable_that_stops_at_v14() {
+        // What a v14 executable does with this database: the same check,
+        // with 14 as the newest version it supports.
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations_up_to(&conn, 15).unwrap();
+        let found = get_schema_version(&conn).unwrap();
+        assert_eq!(found, 15);
+        assert!(
+            found > 14,
+            "a v14 executable refuses any user_version above 14"
+        );
+        // And this executable refuses the version after its own.
+        conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION + 1)
+            .unwrap();
+        assert!(matches!(
+            run_migrations(&conn),
+            Err(DatabaseError::UnsupportedSchema { found, supported })
+                if found == CURRENT_SCHEMA_VERSION + 1 && supported == CURRENT_SCHEMA_VERSION
+        ));
+        assert_eq!(auth_source_default(&conn), "'local'");
+    }
+
+    #[test]
+    fn v15_database_upgrades_to_v16_with_tag_sync_off() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations_up_to(&conn, 15).unwrap();
+        conn.execute(
+            "INSERT INTO repositories (id, name, svn_url, created_at, updated_at)
+             VALUES ('pair', 'pair', 'file:///repo', 't', 't')",
+            [],
+        )
+        .unwrap();
+        let tag_table = |conn: &Connection| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'pair_tags'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(tag_table(&conn), 0);
+
+        run_migrations(&conn).unwrap();
+        assert_eq!(get_schema_version(&conn).unwrap(), 16);
+        assert_eq!(tag_table(&conn), 1);
+        let settings = |conn: &Connection| -> (i64, Option<String>) {
+            conn.query_row(
+                "SELECT sync_tags, svn_tags_path FROM repositories WHERE id = 'pair'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        // An existing pair keeps tag sync off and has no tags path, and no
+        // tag pass has run for it.
+        assert_eq!(settings(&conn), (0, None));
+        let fingerprint: Option<String> = conn
+            .query_row(
+                "SELECT tag_sync_fingerprint FROM repositories WHERE id = 'pair'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(fingerprint, None);
+        assert!(conn
+            .execute(
+                "UPDATE repositories SET sync_tags = 2 WHERE id = 'pair'",
+                []
+            )
+            .is_err());
+        assert!(conn
+            .execute(
+                "INSERT INTO pair_tags (repo_id, name, state, updated_at)
+                 VALUES ('pair', 'v1', 'unknown', 't')",
+                [],
+            )
+            .is_err());
+        // A copy is recorded with its revision, and an intent with its state.
+        assert!(conn
+            .execute(
+                "INSERT INTO pair_tags (repo_id, name, svn_path, state, updated_at)
+                 VALUES ('pair', 'v1', 'tags/v1', 'created', 't')",
+                [],
+            )
+            .is_err());
+        assert!(conn
+            .execute(
+                "INSERT INTO pair_tags (repo_id, name, state, intent_id, intent_action, updated_at)
+                 VALUES ('pair', 'v1', 'held', 'op', 'create', 't')",
+                [],
+            )
+            .is_err());
+
+        // Applied again on the v13 path, v16 keeps what was set since.
+        conn.execute_batch(
+            "UPDATE repositories SET sync_tags = 1, svn_tags_path = 'tags' WHERE id = 'pair';
+             INSERT INTO pair_tags (repo_id, name, svn_path, svn_revision_created, state, updated_at)
+               VALUES ('pair', 'v1', 'tags/v1', 7, 'created', 't');",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 15).unwrap();
+        run_migrations(&conn).unwrap();
+        assert_eq!(get_schema_version(&conn).unwrap(), 16);
+        assert_eq!(settings(&conn), (1, Some("tags".into())));
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pair_tags", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    fn auth_source_default(conn: &Connection) -> String {
+        conn.query_row(
+            "SELECT dflt_value FROM pragma_table_info('users') WHERE name='auth_source'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
     #[test]
     fn test_future_user_version_is_refused() {
         let conn = Connection::open_in_memory().unwrap();
@@ -691,7 +1258,7 @@ mod tests {
         assert_eq!(get_schema_version(&conn).unwrap(), 99);
         let candidate_tables: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM sqlite_schema WHERE name LIKE 'pair_%'",
+                "SELECT COUNT(*) FROM sqlite_schema WHERE name LIKE 'pair_%' AND name <> 'pair_tags'",
                 [],
                 |row| row.get(0),
             )
@@ -729,7 +1296,7 @@ mod tests {
         assert!(tables.contains(&"canonical_mapping_outcomes".to_string()));
         let candidate_tables: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM sqlite_schema WHERE name LIKE 'pair_%'",
+                "SELECT COUNT(*) FROM sqlite_schema WHERE name LIKE 'pair_%' AND name <> 'pair_tags'",
                 [],
                 |row| row.get(0),
             )

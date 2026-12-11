@@ -1578,6 +1578,7 @@ token_env = ""
             display_name: "Admin".into(),
             email: "admin@localhost".into(),
             password_hash: "x".into(),
+            auth_source: Default::default(),
             role: "admin".into(),
             enabled: true,
             created_at: now.clone(),

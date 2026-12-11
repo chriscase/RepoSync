@@ -17093,3 +17093,6 @@ mod svn_operations_parity;
 
 #[path = "team_mode_e2e/lfs_ongoing.rs"]
 mod lfs_ongoing;
+
+#[path = "team_mode_e2e/tag_sync.rs"]
+mod tag_sync;

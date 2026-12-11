@@ -20,6 +20,7 @@ pub mod ordinary_writer_windows;
 mod pair_refresh_competing_journals;
 pub mod pair_refresh_credentials;
 pub mod pair_refresh_operations;
+pub mod pair_tags;
 pub mod personal_scope;
 pub mod queries;
 pub mod repo_scope_identity;

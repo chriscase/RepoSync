@@ -140,6 +140,16 @@ new_secret() {
   printf '%s!Aa\n' "$(openssl rand -hex 16)"
 }
 
+# Add NAME=<new secret> to secrets.env unless the run already has NAME.
+ensure_secret() {
+  local name="$1"
+  if ! awk -F= -v name="$name" '$1==name { found=1 } END { exit !found }' "$RUN_DIR/secrets.env"; then
+    printf '%s=%s\n' "$name" "$(new_secret)" >> "$RUN_DIR/secrets.env"
+    chmod 600 "$RUN_DIR/secrets.env"
+    log "added $name to the secrets of run $RUN_ID"
+  fi
+}
+
 parse_args() {
   if [ "$#" -lt 1 ]; then
     usage
@@ -358,6 +368,7 @@ mapping = {
     "@@OBSERVER_PASSWORD@@": secrets["OBSERVER_PASSWORD"],
     "@@NOMAIL_PASSWORD@@": secrets["NOMAIL_PASSWORD"],
     "@@TWOMAIL_PASSWORD@@": secrets["TWOMAIL_PASSWORD"],
+    "@@SAMENAME_PASSWORD@@": secrets["SAMENAME_PASSWORD"],
     "@@DUP_PASSWORD@@": secrets["DUP_PASSWORD"],
     "@@SAM_PASSWORD@@": secrets["SAM_PASSWORD"],
 }
@@ -526,6 +537,9 @@ ensure_layout() {
   if [ -f "$RUN_DIR/run.json" ]; then
     load_run
     load_pins
+    # Secrets added after this run was prepared. The directory of such a run
+    # was seeded without the matching entry; the case that needs it says so.
+    ensure_secret SAMENAME_PASSWORD
     return 0
   fi
   umask 077
@@ -552,6 +566,7 @@ BOB_PASSWORD=$(new_secret)
 OBSERVER_PASSWORD=$(new_secret)
 NOMAIL_PASSWORD=$(new_secret)
 TWOMAIL_PASSWORD=$(new_secret)
+SAMENAME_PASSWORD=$(new_secret)
 DUP_PASSWORD=$(new_secret)
 SAM_PASSWORD=$(new_secret)
 GITEA_ADMIN_PASSWORD=$(new_secret)

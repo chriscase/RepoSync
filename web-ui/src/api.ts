@@ -265,6 +265,8 @@ export interface User {
   role: string;
   enabled: boolean;
   created_at: string;
+  /** 'ldap': signs in with the directory password; no local password can be set. */
+  auth_source?: 'local' | 'ldap';
 }
 
 export interface CredentialSummary {
@@ -291,6 +293,8 @@ export interface UpdateUserRequest {
   enabled?: boolean;
   password?: string;
   current_password?: string;
+  /** Administrators only. 'local' needs `password`, the account's new local password. */
+  auth_source?: 'local' | 'ldap';
 }
 
 export interface StoreCredentialRequest {
@@ -374,13 +378,15 @@ export const api = {
   deferConflict: (id: string) =>
     fetchJson<{ ok: boolean }>(`/conflicts/${id}/defer`, { method: 'POST' }),
 
-  getAuditLog: (limit = 50, page?: number, success?: boolean, repoId?: string, action?: string) => {
+  /** `log: 'sign-in'` reads the sign-in log, which only administrators may read. */
+  getAuditLog: (limit = 50, page?: number, success?: boolean, repoId?: string, action?: string, log?: 'sign-in') => {
     const params = new URLSearchParams({ limit: String(limit) });
     if (page !== undefined) params.append('page', String(page));
     if (success !== undefined) params.append('success', String(success));
     if (repoId) params.append('repo_id', repoId);
     if(action)params.append('action',action);
-    return fetchJson<unknown>(`/audit?${params.toString()}`).then(value=>decodeAuditPage(value,{page:page ?? 1,perPage:limit,success,repoId,action}));
+    const path=log==='sign-in' ? '/audit/sign-in':'/audit';
+    return fetchJson<unknown>(`${path}?${params.toString()}`).then(value=>decodeAuditPage(value,{page:page ?? 1,perPage:limit,success,repoId,action}));
   },
 
   acknowledgeErrors: (scope: ErrorScope, observation: ErrorObservation) =>
@@ -480,6 +486,11 @@ export const api = {
       body: JSON.stringify(body),
     }),
   getRepo: (id: string) => fetchJson<Repository>(`/repos/${id}`),
+  /** Git→SVN tag sync of a pair: settings, the SVN tags path in use, and its tags (#416). */
+  getRepoTags: (id: string) => fetchJson<RepoTagSync>(`/repos/${encodeURIComponent(id)}/tags`),
+  /** Administrators only. `svn_tags_path` null or empty uses the path derived from a standard layout. */
+  updateRepoTags: (id: string, body: { sync_tags: boolean; svn_tags_path: string | null }) =>
+    fetchJson<RepoTagSync>(`/repos/${encodeURIComponent(id)}/tags`, { method: 'PUT', body: JSON.stringify(body) }),
   updateRepo: (id: string, data: Partial<Repository>, options?: { requestId?: string; expectedUpdatedAt?: string; signal?: AbortSignal }) =>
     fetchJson<Repository>(`/repos/${id}`, { method: 'PUT', signal: options?.signal, body: JSON.stringify({ ...data, save_request_id: options?.requestId, expected_updated_at: options?.expectedUpdatedAt }) }),
   /** Legacy root DELETE — disable only (non-destructive). Prefer `disableRepo`. */
@@ -937,6 +948,29 @@ export interface WizardSetupConfig {
   data_dir: string;
   admin_password_env?: string;
   admin_password_set: boolean;
+}
+
+/** One Git tag name of a pair as tag sync left it. */
+export interface PairTag {
+  name: string;
+  git_target_sha: string | null;
+  /** The SVN copy the engine created, when there is one. */
+  svn_path: string | null;
+  svn_revision_created: number | null;
+  svn_source_revision: number | null;
+  svn_copy_git_sha: string | null;
+  state: 'created' | 'waiting' | 'held' | 'pending';
+  reason: string | null;
+  updated_at: string;
+}
+
+export interface RepoTagSync {
+  sync_tags: boolean;
+  svn_tags_path: string | null;
+  effective_svn_tags_path: string | null;
+  svn_tags_path_problem: string | null;
+  held_count: number;
+  tags: PairTag[];
 }
 
 export interface Repository {

@@ -44,9 +44,9 @@ fn login(
 }
 
 fn choices(db: &Database) -> Vec<serde_json::Value> {
-    let mut rows = db
-        .list_audit_log_by_action("ldap_attribute_choice", 100)
-        .expect("audit");
+    let (mut rows, _) = db
+        .list_sign_in_audit(None, Some("ldap_attribute_choice"), 100, 0)
+        .expect("sign-in log");
     rows.reverse();
     rows.into_iter()
         .map(|row| {
@@ -199,6 +199,7 @@ fn an_existing_row_keeps_its_name_role_and_state() {
         display_name: "Alice".into(),
         email: "alice@lab.invalid".into(),
         password_hash: "x".into(),
+        auth_source: Default::default(),
         role: "admin".into(),
         enabled: true,
         created_at: now.clone(),

@@ -457,6 +457,7 @@ async fn candidate_64c_named_admin_only_without_legacy_fallback() {
                 display_name: id.into(),
                 email: format!("{id}@example.invalid"),
                 password_hash: "fixture".into(),
+                auth_source: Default::default(),
                 role: role.into(),
                 enabled,
                 created_at: now.to_rfc3339(),

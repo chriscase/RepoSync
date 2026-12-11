@@ -65,8 +65,22 @@ Settings, not in this file). Details are in
   one spelled as typed is used, otherwise the oldest.
 - When several directory entries carry one email, a Git commit with that
   email is not attributed to any of them through LDAP.
-- Each choice or fallback at web login is written to the audit log as
-  `ldap_attribute_choice`.
+- Each choice or fallback at web login is written to the sign-in log
+  (administrators only) as `ldap_attribute_choice`.
+
+### Which password signs a web account in
+
+With LDAP sign-in enabled, a user the directory knows signs in with the
+directory password only: when the directory refuses the password, the local
+password stored under the same name is not tried. Local accounts the
+directory does not know, such as the built-in `admin`, keep their local
+password, also while the directory is unreachable. Directory accounts are
+refused while it is unreachable, and while LDAP sign-in is disabled. An empty
+password is always refused. The full rule, the audit entries and the upgrade
+to schema version 15 are in
+[identity-mapping.md](identity-mapping.md#which-password-signs-an-account-in).
+Schema version 16 adds per-pair Git tag sync; see
+[Git tags in SVN](coworker/git-tags.md#upgrading-to-schema-version-16).
 
 ## [web]
 
@@ -96,7 +110,7 @@ Settings, not in this file). Details are in
 | `mode` | string | `"direct"` | Leave this at `"direct"`. PR-gated sync is not implemented: `"pr"` is accepted but does not change how sync pushes, and pair refresh refuses any value other than `"direct"`. The pair page and setup wizard do not offer this choice. |
 | `auto_merge` | boolean | `true` | Attempt 3-way merge for non-overlapping changes. This is the service-wide switch: when it is `false`, no pair auto-merges. When it is `true`, a pair whose own auto-merge setting is off still holds every conflict for review. The pair setting applies to scheduled sync and to publishing a late branch pair; the `sync now` command uses only this service setting, and is refused once any pair is registered (use Sync Now in the service). |
 | `sync_branches` | array of strings | `[]` | Branch names to synchronize. An empty list selects all branches. |
-| `sync_tags` | boolean | `true` | Sync tag creation |
+| `sync_tags` | boolean | `true` | Has no effect. Team mode tag sync is a per-pair setting, off by default; see [Git tags in SVN](coworker/git-tags.md). |
 
 ### [sync.pr] (not applied)
 

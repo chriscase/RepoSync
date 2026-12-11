@@ -229,6 +229,57 @@ git -C <data_dir>/repos/<pair id>/git-repo config lfs.url https://lfs.example.co
 That server is then trusted to direct LFS transfers. It receives the pair's
 token only if it is on the same host and port as the Git remote.
 
+### A user cannot sign in to the web UI with LDAP enabled
+
+The users page (Sign-in column) shows whether the account is a directory or a
+local account. The sign-in log (Audit Log page, Log: **Sign-in**;
+administrators only) shows the decision: `login_refused_directory`
+with a `reason`, or `login_local_fallback` for a local sign-in beside the
+directory. The rule is in
+[identity-mapping.md](identity-mapping.md#which-password-signs-an-account-in).
+
+- **Directory user, `directory_rejected`**: the directory has the name and
+  refused the password. A local password for the same name is never tried.
+  Reset the password in the directory, or unlock the account there. Nothing in
+  RepoSync needs to change.
+- **A local account with the same name as a directory user**: its local
+  password stops working the first time the directory says it has the name:
+  any sign-in attempt with a bind account, the first successful directory
+  sign-in without one. An administrator can make it a directory account at
+  once (users page, Edit, Sign-in: Directory). The person
+  signs in with the directory password. If the local account belongs to
+  somebody else, rename one of them: create a local account under another
+  name and disable this one.
+- **Directory account, `directory_unavailable`**: the directory could not be
+  reached, or the bind account was refused. Directory accounts cannot sign in
+  until it answers again. Local accounts, such as `admin`, still sign in with
+  their local password: use one to check the LDAP settings (the LDAP page,
+  Test Connection). Look in the daemon log for `LDAP auth failed`.
+- **Directory account, `directory_account_not_found`**: the person was removed
+  from the directory, or the search filter or base DN no longer finds them.
+  Fix the directory or the settings. To give the person access without the
+  directory, an administrator makes the account local with a new password
+  (`PUT /api/users/<id>` with `"auth_source": "local"` and `"password"`).
+- **Directory account, `directory_sign_in_disabled`**: LDAP sign-in is off and
+  directory accounts have no usable local password. Enable it again, or make
+  the account local as above.
+- **Saving the LDAP settings with sign-in disabled answers 409**: no enabled
+  administrator is a local account, so disabling would lock every
+  administrator out. Create a local administrator first.
+- **Changing an administrator answers 409**: it is the last enabled
+  administrator with a local password, the only way in while the directory
+  is unreachable or LDAP sign-in is off. The rule holds with LDAP sign-in on
+  or off; administrators who are directory accounts do not count. Make
+  another administrator local first.
+- **A user was signed out**: an account that becomes a directory account (by
+  an administrator, or the first time the directory says it has the name)
+  loses its sessions. It signs in again with the directory password.
+- **A disabled account**: it gets the ordinary refusal for a wrong password,
+  and `account is disabled` only after its correct password.
+- **The audit log shows no sign-in entries**: they are in the sign-in log,
+  which administrators choose on the Audit Log page (Log: **Sign-in**) or
+  read with `GET /api/audit/sign-in`; other users cannot read it.
+
 ### Author mapping not working
 
 **Symptom**: Commits appear as wrong author or as the sync service account
@@ -605,6 +656,47 @@ The count `came from the parent pair's branch by a merge or fast-forward` names 
 The preview line `The old bridge never carried these commits` is not a refusal. It lists Git commits the old bridge neither wrote nor carried to SVN, for example a team commit whose sync failed once and was passed over. The trees are equal, so their content is in SVN, and apply starts the pair above them so they are never replayed. If one of them should not be in SVN in its current form, fix that in the old installation before applying.
 
 After a successful site apply no pair is expected to be held with `svn_identity_changed` or `ambiguous_checkpoint`. If one is, keep it paused, compare SVN and Git with its `historical_site_lineage_enrolled` audit entry, and report it.
+
+### A Git tag does not reach SVN
+
+Tag sync is off for every pair until an administrator turns it on for the
+pair (pair page, **Git tags to SVN**). With it on, the same section lists each
+held or waiting tag with its reason, and `reposync audit` shows one
+`tag_held` entry when a tag is first held. Tags never hold commit sync. A held
+tag is looked at again whenever the tags, SVN or the synced commits change,
+and clears by itself once its cause is gone.
+
+- **`commit_not_synced_yet`** (waiting): the commit is on the pair's branch
+  but not in SVN yet. Nothing to do; if it stays, see "Commits not syncing".
+- **`tag_exists_in_svn`**: `<tags path>/NAME` exists in SVN and RepoSync did
+  not create it. RepoSync never writes over it. Keep it and use another Git
+  tag name, or remove it in SVN if it should not exist; the next cycle then
+  copies the Git tag.
+- **`svn_tag_changed_outside`**: the copy RepoSync made was committed to or
+  replaced in SVN since (or between RepoSync's check and its write, which SVN
+  then refused), so RepoSync will not move or delete it. Decide in SVN what
+  that tag should hold. Removing the path in SVN lets the next cycle copy the
+  Git tag again. If the Git tag is deleted meanwhile, RepoSync stops tracking
+  the copy and leaves it in SVN.
+- **`commit_not_on_pair_branch`**: the tagged commit is not on the pair's Git
+  branch. Such a tag never reaches SVN; tag a commit on the branch instead.
+- **`commit_has_no_svn_revision`**: the commit was synced without an SVN
+  revision of its own (every file it changed is filtered out, or it was
+  skipped). Tag the nearest commit that has one.
+- **`tag_name_nested`**: the name contains `/`. Nested names are not carried.
+- **`tag_name_not_svn_safe`**: only letters, digits, `.`, `_`, `+` and `-`
+  (first a letter or digit, at most 200 characters) are carried.
+- **`tag_not_a_commit`**: the tag names a tree or a blob.
+- **`tags_path_overlaps_pair`**: the tags path is, contains, or lies inside
+  another pair's SVN branch in the same repository. Set a tags path apart
+  from every pair's branch.
+- **No tag at all is written** and the daemon log has `tag sync pass ended early`: the
+  pair's tags path is not valid (set it in **Git tags to SVN**), or an SVN
+  write failed (for example the service account may not write under the tags
+  path, or `svnmucc` is not installed). A failed write is checked against
+  SVN at the next cycle and never repeated blindly.
+
+See [Git tags in SVN](coworker/git-tags.md).
 
 ### Webhook not received
 

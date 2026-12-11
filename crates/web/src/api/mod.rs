@@ -7,6 +7,7 @@ pub mod conflicts;
 #[cfg(feature = "reliability-fixture")]
 pub mod copy_inspection;
 pub mod pair_refresh;
+pub mod repo_tags;
 pub mod repos;
 pub mod seed;
 pub mod setup;
