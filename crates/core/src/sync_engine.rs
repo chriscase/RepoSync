@@ -451,6 +451,53 @@ fn sync_git_command_output(
     timeout: Duration,
     http_auth_token: Option<String>,
 ) -> Option<std::process::Output> {
+    sync_git_command_output_with_env(repo_path, args, &[], timeout, http_auth_token)
+}
+
+/// `git check-attr -z --all` for `path` as commit `sha` defines its
+/// attributes, read from that commit's `.gitattributes` files and not from
+/// the checkout. Git before 2.40 (Debian 12 ships 2.39) has no
+/// `check-attr --source`, so the commit's tree is read into a throwaway
+/// index and asked with `--cached`; the checkout's own index is not touched.
+/// `None` when Git could not answer.
+fn commit_attributes_output(
+    git: &GitClient,
+    sha: &str,
+    path: &str,
+) -> Option<std::process::Output> {
+    let scratch = tempfile::Builder::new()
+        .prefix("reposync-attributes-")
+        .tempdir_in(git.repo().path())
+        .ok()?;
+    let index = scratch.path().join("index");
+    let env = [("GIT_INDEX_FILE", index.as_os_str())];
+    let tree = format!("{sha}^{{tree}}");
+    sync_git_command_output_with_env(
+        git.repo_path(),
+        &["read-tree", &tree],
+        &env,
+        Duration::from_secs(30),
+        None,
+    )
+    .filter(|output| output.status.success())?;
+    sync_git_command_output_with_env(
+        git.repo_path(),
+        &["check-attr", "-z", "--cached", "--all", "--", path],
+        &env,
+        Duration::from_secs(5),
+        None,
+    )
+    .filter(|output| output.status.success())
+}
+
+/// [`sync_git_command_output`] with extra environment variables for Git.
+fn sync_git_command_output_with_env(
+    repo_path: &Path,
+    args: &[&str],
+    env: &[(&str, &std::ffi::OsStr)],
+    timeout: Duration,
+    http_auth_token: Option<String>,
+) -> Option<std::process::Output> {
     let arg_refs: Vec<&str> = args.to_vec();
     let mut command = crate::git::subprocess_auth::build_git_cli_command(
         repo_path,
@@ -462,6 +509,9 @@ fn sync_git_command_output(
         )
         .as_ref(),
     );
+    for (key, value) in env {
+        command.env(key, value);
+    }
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
     {
@@ -6898,15 +6948,7 @@ impl SyncEngine {
                 "LFS pointer filter is ambiguous because local attribute overrides exist",
             ));
         }
-        let source = format!("--source={sha}");
-        let attributes = sync_git_command_output(
-            git.repo_path(),
-            &["check-attr", "-z", &source, "--all", "--", path],
-            Duration::from_secs(5),
-            None,
-        )
-        .filter(|output| output.status.success())
-        .ok_or_else(|| {
+        let attributes = commit_attributes_output(git, sha, path).ok_or_else(|| {
             hold(
                 "unsupported_git_semantics",
                 "LFS pointer source attributes could not be verified; no SVN publication is permitted",
