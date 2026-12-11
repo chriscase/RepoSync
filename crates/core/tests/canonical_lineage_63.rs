@@ -34,7 +34,7 @@ fn version(conn: &Connection) -> i64 {
 
 fn pair_table_count(conn: &Connection) -> i64 {
     conn.query_row(
-        "SELECT count(*) FROM sqlite_schema WHERE name LIKE 'pair_%'",
+        "SELECT count(*) FROM sqlite_schema WHERE name LIKE 'pair_%' AND name <> 'pair_tags'",
         [],
         |row| row.get(0),
     )

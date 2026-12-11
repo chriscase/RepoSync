@@ -240,6 +240,9 @@ pub struct SyncEngine {
     /// [`crate::lfs::TEAM_LFS_OBJECT_MAX_BYTES`].
     #[cfg(debug_assertions)]
     lfs_object_max_bytes_override: std::sync::Mutex<Option<u64>>,
+    /// Fixture-only: stop tag sync where a crash would.
+    #[cfg(debug_assertions)]
+    tag_sync_test_fault: std::sync::Mutex<Option<crate::tag_sync::TagSyncFault>>,
 }
 
 /// What SVN receives for a regular file of a Git commit.
@@ -445,7 +448,7 @@ fn restore_bridge_checkout(
     Ok(())
 }
 
-fn sync_git_command_output(
+pub(crate) fn sync_git_command_output(
     repo_path: &Path,
     args: &[&str],
     timeout: Duration,
@@ -774,7 +777,52 @@ impl SyncEngine {
             lfs_probe_search_path: std::sync::Mutex::new(None),
             #[cfg(debug_assertions)]
             lfs_object_max_bytes_override: std::sync::Mutex::new(None),
+            #[cfg(debug_assertions)]
+            tag_sync_test_fault: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Stop the next tag sync passes where a crash would (fixture tests).
+    #[cfg(debug_assertions)]
+    pub fn set_tag_sync_test_fault(&self, fault: Option<crate::tag_sync::TagSyncFault>) {
+        *self
+            .tag_sync_test_fault
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = fault;
+    }
+
+    /// Git→SVN tag sync after the cycle's commits (#416). Off unless the
+    /// pair turned it on; it never fails the cycle.
+    async fn sync_tags_after_commits(&self) {
+        let Some(rid) = self.effective_repo_id() else {
+            return;
+        };
+        let svn = self
+            .svn_client
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let (git_dir, git_token) = {
+            let git = self.git_client.lock().unwrap_or_else(|p| p.into_inner());
+            (git.repo_path().to_path_buf(), git.stored_http_auth_token())
+        };
+        #[cfg(debug_assertions)]
+        let fault = *self
+            .tag_sync_test_fault
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        #[cfg(not(debug_assertions))]
+        let fault = None;
+        let context = crate::tag_sync::TagSyncContext {
+            db: &self.db,
+            repo_id: rid,
+            svn,
+            git_dir,
+            git_token,
+            fault,
+        };
+        let report = crate::tag_sync::run(&context).await;
+        debug!(repo_id = rid, ?report, "tag sync");
     }
 
     /// Force credential reload to fail before authenticated transport (fixture tests).
@@ -3578,6 +3626,9 @@ impl SyncEngine {
         if git_fetch.clear_continuation {
             self.clear_git_replay_continuation()?;
         }
+
+        // 5. Git tags, after the commits they may point at (#416).
+        self.sync_tags_after_commits().await;
 
         info!(
             svn_to_git = stats.svn_to_git_count,

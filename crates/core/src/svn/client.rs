@@ -19,6 +19,16 @@ use crate::errors::SvnError;
 /// Default timeout for SVN commands (5 minutes).
 const SVN_COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// A node in the youngest revision, as `svn info` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SvnNodeAtHead {
+    /// `dir` or `file`.
+    pub kind: String,
+    /// The revision that last changed the node (for a copy, the copy's own
+    /// revision until something changes inside it).
+    pub last_changed_rev: i64,
+}
+
 /// One node changed by a revision, relative to the client URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SvnRevisionEntry {
@@ -1379,6 +1389,205 @@ impl SvnClient {
             .find(|n| n.has_tag_name("size"))
             .and_then(|n| n.text())
             .and_then(|text| text.trim().parse().ok()))
+    }
+
+    // -- Repository URL writes for tag sync ----------------------------------
+
+    /// The node at `url` in HEAD: its kind and the revision that last changed
+    /// it, or `None` when HEAD has no such path. `url` is a full repository
+    /// URL, not relative to this client's address.
+    pub async fn node_at_head(&self, url: &str) -> Result<Option<SvnNodeAtHead>, SvnError> {
+        let output = match self
+            .run_svn(&["info", "--xml", "--", &literal_url(url, None)?])
+            .await
+        {
+            Ok(output) => output,
+            Err(SvnError::CommandFailed { stderr, .. })
+                if stderr.contains("W170000")
+                    || stderr.contains("E170000")
+                    || stderr.contains("E200009")
+                    || stderr.contains("W160013")
+                    || stderr.contains("E160013") =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let document = roxmltree::Document::parse(&output)
+            .map_err(|e| SvnError::XmlParseError(e.to_string()))?;
+        let Some(entry) = document.descendants().find(|n| n.has_tag_name("entry")) else {
+            return Ok(None);
+        };
+        let kind = entry
+            .attribute("kind")
+            .ok_or_else(|| SvnError::XmlParseError("svn info entry has no kind".into()))?
+            .to_string();
+        let last_changed_rev = entry
+            .descendants()
+            .find(|n| n.has_tag_name("commit"))
+            .and_then(|n| n.attribute("revision"))
+            .and_then(|r| r.parse().ok())
+            .ok_or_else(|| SvnError::XmlParseError("svn info entry has no commit".into()))?;
+        Ok(Some(SvnNodeAtHead {
+            kind,
+            last_changed_rev,
+        }))
+    }
+
+    /// The log message of revision `rev`, read through `url` as it was then.
+    pub async fn revision_message(&self, url: &str, rev: i64) -> Result<String, SvnError> {
+        let range = rev.to_string();
+        let output = self
+            .run_svn(&[
+                "log",
+                "--xml",
+                "-r",
+                &range,
+                "--",
+                &literal_url(url, Some(rev))?,
+            ])
+            .await?;
+        parse_svn_log(&output)?
+            .into_iter()
+            .find(|entry| entry.revision == rev)
+            .map(|entry| entry.message)
+            .ok_or(SvnError::RevisionNotFound(rev))
+    }
+
+    /// Commit URL operations as one revision with `svnmucc` and return it.
+    /// Each action is `svnmucc` syntax with full URLs (no peg revisions:
+    /// `svnmucc` takes `@` literally). The message goes through standard
+    /// input, never the argument list.
+    pub async fn url_operations(&self, actions: &[String], message: &str) -> Result<i64, SvnError> {
+        let mut cmd = Command::new("svnmucc");
+        cmd.arg("--non-interactive")
+            .arg("--no-auth-cache")
+            .arg("--username")
+            .arg(&self.username)
+            .arg("--password")
+            .arg(&self.password)
+            .arg("--file")
+            .arg("-")
+            .stdin(Stdio::from(crate::commit_message::input(message)?))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        self.apply_refresh_configuration(&mut cmd);
+        cmd.args(actions);
+        debug!(actions = actions.len(), "running svnmucc");
+        let output = crate::process::run(cmd, SVN_COMMAND_TIMEOUT, self.cancel.as_ref())
+            .await
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    SvnError::BinaryNotFound("svnmucc".into())
+                } else {
+                    SvnError::IoError(e)
+                }
+            })?;
+        if !output.status.success() {
+            let stderr = self.command_stderr(&output.stderr);
+            let exit_code = output.status.code().unwrap_or(-1);
+            warn!(exit_code, %stderr, "svnmucc failed");
+            return Err(SvnError::CommandFailed { exit_code, stderr });
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // "r5 committed by svc-sync at 2026-01-01T00:00:00.000000Z"
+        stdout
+            .lines()
+            .find_map(|line| {
+                let rest = line.trim().strip_prefix('r')?;
+                let (number, tail) = rest.split_once(' ')?;
+                tail.starts_with("committed").then(|| number.parse().ok())?
+            })
+            .ok_or_else(|| SvnError::CommandFailed {
+                exit_code: 0,
+                stderr: "could not read the committed revision from svnmucc".into(),
+            })
+    }
+
+    /// Copy `source_url` at `source_rev` to the absent `target_url` with
+    /// `svn copy --parents`, as one revision. Used where `svnmucc` is not
+    /// installed; the caller has seen that the target is absent.
+    pub async fn url_copy(
+        &self,
+        source_url: &str,
+        source_rev: i64,
+        target_url: &str,
+        message: &str,
+    ) -> Result<i64, SvnError> {
+        let rev = source_rev.to_string();
+        self.run_url_write(
+            &[
+                "copy",
+                "--parents",
+                "-r",
+                &rev,
+                "--file",
+                "-",
+                "--encoding",
+                "UTF-8",
+                "--",
+                &literal_url(source_url, Some(source_rev))?,
+                &literal_url(target_url, None)?,
+            ],
+            message,
+        )
+        .await
+    }
+
+    /// Delete `url` with `svn rm`, as one revision.
+    pub async fn url_delete(&self, url: &str, message: &str) -> Result<i64, SvnError> {
+        self.run_url_write(
+            &[
+                "rm",
+                "--file",
+                "-",
+                "--encoding",
+                "UTF-8",
+                "--",
+                &literal_url(url, None)?,
+            ],
+            message,
+        )
+        .await
+    }
+
+    async fn run_url_write(&self, args: &[&str], message: &str) -> Result<i64, SvnError> {
+        let mut cmd = self.svn_command();
+        let (verb, rest) = args
+            .split_first()
+            .ok_or_else(|| SvnError::XmlParseError("missing SVN command".into()))?;
+        cmd.arg(verb)
+            .arg("--non-interactive")
+            .arg("--no-auth-cache")
+            .arg("--username")
+            .arg(&self.username)
+            .arg("--password")
+            .arg(&self.password)
+            .stdin(Stdio::from(crate::commit_message::input(message)?))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        self.apply_refresh_configuration(&mut cmd);
+        cmd.args(rest);
+        let output = crate::process::run(cmd, SVN_COMMAND_TIMEOUT, self.cancel.as_ref())
+            .await
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    SvnError::BinaryNotFound("svn".into())
+                } else {
+                    SvnError::IoError(e)
+                }
+            })?;
+        if !output.status.success() {
+            let stderr = self.command_stderr(&output.stderr);
+            let exit_code = output.status.code().unwrap_or(-1);
+            warn!(exit_code, %stderr, "svn URL write failed");
+            return Err(SvnError::CommandFailed { exit_code, stderr });
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        parse_committed_revision(&stdout).ok_or_else(|| SvnError::CommandFailed {
+            exit_code: 0,
+            stderr: "could not read the committed revision of an SVN URL write".into(),
+        })
     }
 
     // -- Internal helpers ----------------------------------------------------

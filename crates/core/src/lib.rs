@@ -44,6 +44,7 @@ pub mod svn;
 pub mod svn_commit;
 pub mod sync_engine;
 pub mod sync_status;
+pub mod tag_sync;
 pub mod writer_fence;
 
 // Re-exports for convenience.
