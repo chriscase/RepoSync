@@ -1,0 +1,446 @@
+{
+ "title": "RepoSync Codex handoff",
+ "repo": "chriscase/RepoSync",
+ "base": "epic/reposync-reliability-61",
+ "goal": "Finish what is still buildable on the Reliability epic (#61) before the team trial candidate: the known limits from the file-type stories, the open #268 and #73 items, and the acceptance lab's harness-only PARTIAL rows.",
+ "updated": "2026-12-11",
+ "defaults": [
+  "Goal: the remaining open, buildable work on the Reliability epic #61. Partial Sync #52 is finished on its own branch and stays out, as do tags, releases, the live team instance, runners and the hook-gate lane (#213, #309), which Chris keeps.",
+  "Base branch: epic/reposync-reliability-61. main is 540 commits behind and the older candidate branch is being replaced, so every Codex PR targets the epic.",
+  "Folder: docs/codex/ in the repo (this generator), delivered by a reviewed PR, with a copy of the built page in the project files.",
+  "Wave 1 waits for Claude's LFS story (#403) to merge, because #403 rewrites sync_engine.rs, svn_content.rs, lfs.rs, conflict_apply.rs and the lab handlers that wave 1 touches.",
+  "No per-language locale files exist. The house rule names web-ui/src/layouts/textCatalogue.ts (both wordings) and the docs as the text to keep in step.",
+  "Migrations: prefer kv_state records; a needed migration takes the next number above the base at PR time and renumbers if another lands first. Claude's LDAP story (#415) and tag story (#416) are expected to take the next two numbers.",
+  "Personal reconcile (#388) stays Codex's existing PR; Claude reviews it, and Personal file kinds (#408) wait for it.",
+  "Claude keeps shared foundations and contracts: LFS after pairing, LDAP, Git tags, the writer lease, folding candidate-only fixes, and the contracts for #411 and #412 before Codex builds them.",
+  "The WEB-RECONNECT lab row is treated as satisfied by polling with a visible unavailable state, not a WebSocket client. #406 changes the row's wording; say if you want a real reconnecting socket instead.",
+  "Decisions, not Codex stories yet: remote-SVN pair refresh (#414), the inert auto-merge setting, and refusing webhooks with no secret."
+ ],
+ "lanes": [
+  {
+   "id": "claude",
+   "name": "Claude track",
+   "color": "#ff2e7e"
+  },
+  {
+   "id": "engine",
+   "name": "Git to SVN engine",
+   "color": "#1f6fd1"
+  },
+  {
+   "id": "kinds",
+   "name": "Import and file kinds",
+   "color": "#0e9384"
+  },
+  {
+   "id": "refresh",
+   "name": "Pair refresh",
+   "color": "#7a4cc2"
+  },
+  {
+   "id": "personal",
+   "name": "Personal mode",
+   "color": "#d97706"
+  },
+  {
+   "id": "settings",
+   "name": "Settings and cleanup",
+   "color": "#5b6b2e"
+  },
+  {
+   "id": "conflicts",
+   "name": "Conflicts",
+   "color": "#b42318"
+  },
+  {
+   "id": "lab",
+   "name": "Acceptance lab",
+   "color": "#475467"
+  }
+ ],
+ "waves": [
+  {
+   "n": 0,
+   "name": "In flight",
+   "gate": "Already running before this plan.",
+   "gate_state": "open"
+  },
+  {
+   "n": 1,
+   "name": "Wave 1",
+   "gate": "Waits for Claude's LFS-after-pairing PR #403 to merge into the epic.",
+   "gate_state": "waiting",
+   "prompts": true
+  },
+  {
+   "n": 2,
+   "name": "Wave 2",
+   "gate": "Waits for every wave 1 PR and Personal reconcile #388 to merge, and for Chris to confirm the next wave.",
+   "gate_state": "waiting",
+   "prompts": true
+  },
+  {
+   "n": 3,
+   "name": "Wave 3",
+   "gate": "Waits for every wave 2 PR, Claude's contracts for #411 and #412, and LDAP #415 to merge, and for Chris to confirm.",
+   "gate_state": "waiting",
+   "prompts": false
+  },
+  {
+   "n": 4,
+   "name": "Wave 4",
+   "gate": "Waits for Chris to decide #414 (remote SVN refresh), the auto-merge setting and webhook secrets.",
+   "gate_state": "decision",
+   "prompts": false
+  }
+ ],
+ "stories": [
+  {
+   "id": "403",
+   "wave": 0,
+   "lane": "claude",
+   "owner": "claude",
+   "issue": 403,
+   "kind": "pr",
+   "title": "Git LFS after pairing",
+   "status": "in-review",
+   "note": "Claude's PR in review round 3. Gate for wave 1.",
+   "short": "LFS after pairing"
+  },
+  {
+   "id": "388",
+   "wave": 0,
+   "lane": "personal",
+   "owner": "codex",
+   "issue": 388,
+   "kind": "pr",
+   "title": "Personal reconcile (Codex)",
+   "status": "in-review",
+   "note": "Codex's existing PR; Claude reviews it in place. Gate for #408.",
+   "short": "Personal reconcile"
+  },
+  {
+   "id": "268",
+   "wave": 1,
+   "lane": "settings",
+   "owner": "codex",
+   "issue": 268,
+   "branch": "codex/268-pair-settings-refusals",
+   "title": "Refuse unusable pair settings at save; record scheduler refusals",
+   "prompt": "stories/w1-268-pair-settings.md",
+   "status": "waiting",
+   "closes": true,
+   "owns": [
+    "crates/web/src/api/setup.rs",
+    "crates/web/src/api/repos.rs",
+    "crates/core/src/models.rs",
+    "crates/core/src/db/queries.rs",
+    "crates/daemon/src/scheduler.rs",
+    "docs/configuration.md"
+   ],
+   "short": "Pair settings"
+  },
+  {
+   "id": "404",
+   "wave": 1,
+   "lane": "kinds",
+   "owner": "codex",
+   "issue": 404,
+   "branch": "codex/404-commit-map-author",
+   "title": "Commit map records the author Git stored",
+   "prompt": "stories/w1-404-commit-map-author.md",
+   "status": "waiting",
+   "closes": true,
+   "owns": [
+    "crates/core/src/identity/",
+    "crates/core/src/import.rs",
+    "docs/identity-mapping.md"
+   ],
+   "short": "Commit-map author"
+  },
+  {
+   "id": "405",
+   "wave": 1,
+   "lane": "engine",
+   "owner": "codex",
+   "issue": 405,
+   "branch": "codex/405-git-to-svn-named-holds",
+   "title": "Git to SVN refuses by name what SVN cannot hold",
+   "prompt": "stories/w1-405-git-to-svn-named-holds.md",
+   "status": "waiting",
+   "closes": true,
+   "owns": [
+    "crates/core/src/sync_engine.rs",
+    "crates/core/src/svn_commit.rs",
+    "crates/core/src/skip_commit.rs",
+    "docs/troubleshooting.md",
+    "docs/coworker/held-and-unavailable.md",
+    "docs/coworker/ordinary-sync.md"
+   ],
+   "short": "Git→SVN holds"
+  },
+  {
+   "id": "73",
+   "wave": 1,
+   "lane": "conflicts",
+   "owner": "codex",
+   "issue": 73,
+   "branch": "codex/73-conflict-applier-gaps",
+   "title": "Close the conflict applier's test gaps",
+   "prompt": "stories/w1-73-conflict-applier-gaps.md",
+   "status": "waiting",
+   "closes": false,
+   "owns": [
+    "crates/core/src/sync_engine/conflict_apply.rs",
+    "crates/core/tests/rs73_overlap_conflict/",
+    "docs/reliability/73-conflict-decision-record.md",
+    "docs/conflict-resolution.md"
+   ],
+   "short": "Applier gaps"
+  },
+  {
+   "id": "406",
+   "wave": 1,
+   "lane": "lab",
+   "owner": "codex",
+   "issue": 406,
+   "branch": "codex/406-lab-partial-rows",
+   "title": "Lab: real verdicts for harness-only PARTIAL rows",
+   "prompt": "stories/w1-406-lab-partial-rows.md",
+   "status": "waiting",
+   "closes": true,
+   "owns": [
+    "tests/acceptance-lab/",
+    "docs/acceptance-lab/README.md"
+   ],
+   "short": "Lab PARTIAL rows"
+  },
+  {
+   "id": "415",
+   "wave": 1,
+   "lane": "claude",
+   "owner": "claude",
+   "issue": 415,
+   "title": "LDAP: refuse local password when the directory rejects it",
+   "status": "planned",
+   "note": "Schema migration; Codex migrations number after it.",
+   "short": "LDAP refusal"
+  },
+  {
+   "id": "407",
+   "wave": 2,
+   "lane": "kinds",
+   "owner": "codex",
+   "issue": 407,
+   "branch": "codex/407-snapshot-late-publish-file-kinds",
+   "title": "Snapshot import and late publish carry links and stored-form files",
+   "prompt": "stories/w2-407-snapshot-late-publish-file-kinds.md",
+   "status": "waiting",
+   "closes": true,
+   "owns": [
+    "crates/core/src/snapshot.rs",
+    "crates/core/src/late_pair_publish.rs",
+    "crates/core/src/late_pair.rs",
+    "crates/core/src/import.rs",
+    "crates/core/src/import_links.rs",
+    "crates/core/src/svn/client.rs"
+   ],
+   "short": "Snapshot + late publish",
+   "after": [
+    "404"
+   ]
+  },
+  {
+   "id": "408",
+   "wave": 2,
+   "lane": "personal",
+   "owner": "codex",
+   "issue": 408,
+   "branch": "codex/408-personal-file-kinds",
+   "title": "Personal mode carries links and stored-form files",
+   "prompt": "stories/w2-408-personal-file-kinds.md",
+   "status": "waiting",
+   "closes": true,
+   "owns": [
+    "crates/personal/",
+    "crates/cli/src/personal/",
+    "docs/personal-branch/"
+   ],
+   "short": "Personal file kinds",
+   "after": [
+    "388"
+   ]
+  },
+  {
+   "id": "409",
+   "wave": 2,
+   "lane": "refresh",
+   "owner": "codex",
+   "issue": 409,
+   "branch": "codex/409-pair-refresh-file-kinds",
+   "title": "Pair refresh compares links and stored-form files",
+   "prompt": "stories/w2-409-pair-refresh-file-kinds.md",
+   "status": "waiting",
+   "closes": true,
+   "owns": [
+    "crates/core/src/pair_refresh/",
+    "crates/core/src/pair_refresh.rs",
+    "docs/coworker/refresh.md"
+   ],
+   "short": "Refresh file kinds"
+  },
+  {
+   "id": "416",
+   "wave": 2,
+   "lane": "claude",
+   "owner": "claude",
+   "issue": 416,
+   "title": "Git tags sync to SVN, opt-in per pair",
+   "status": "planned",
+   "note": "Needs Chris's per-pair choices first. Schema migration.",
+   "short": "Git tags",
+   "after": [
+    "415"
+   ]
+  },
+  {
+   "id": "c-contracts",
+   "wave": 2,
+   "lane": "claude",
+   "owner": "claude",
+   "issue": null,
+   "title": "Contracts for #411 and #412",
+   "status": "planned",
+   "note": "Committed under docs/reliability/contracts/ before wave 3.",
+   "short": "Contracts"
+  },
+  {
+   "id": "410",
+   "wave": 3,
+   "lane": "kinds",
+   "owner": "codex",
+   "issue": 410,
+   "title": "Full import when history changes which files are LFS",
+   "status": "mapped",
+   "short": "LFS history import"
+  },
+  {
+   "id": "412",
+   "wave": 3,
+   "lane": "engine",
+   "owner": "codex",
+   "issue": 412,
+   "title": "Skip a held side-branch commit after main moved",
+   "status": "mapped",
+   "note": "Builds on Claude's contract.",
+   "short": "Side-branch skip",
+   "after": [
+    "c-contracts"
+   ]
+  },
+  {
+   "id": "411",
+   "wave": 3,
+   "lane": "settings",
+   "owner": "codex",
+   "issue": 411,
+   "title": "Repair keyword files expanded by pre-#394 imports",
+   "status": "mapped",
+   "note": "Builds on Claude's contract.",
+   "short": "Keyword repair",
+   "after": [
+    "c-contracts"
+   ]
+  },
+  {
+   "id": "413",
+   "wave": 3,
+   "lane": "settings",
+   "owner": "codex",
+   "issue": 413,
+   "title": "Remove leftover pair state",
+   "status": "mapped",
+   "short": "Leftover state"
+  },
+  {
+   "id": "418",
+   "wave": 3,
+   "lane": "claude",
+   "owner": "claude",
+   "issue": 418,
+   "title": "Release a stale writer lease safely",
+   "status": "planned",
+   "short": "Writer lease"
+  },
+  {
+   "id": "417",
+   "wave": 3,
+   "lane": "claude",
+   "owner": "claude",
+   "issue": 417,
+   "title": "Fold candidate-only fixes into the epic",
+   "status": "planned",
+   "note": "Then a full lab run and the Dec 5 parity probe on the result.",
+   "short": "Fold candidate",
+   "after": [
+    "416"
+   ]
+  },
+  {
+   "id": "414",
+   "wave": 4,
+   "lane": "refresh",
+   "owner": "codex",
+   "issue": 414,
+   "title": "Pair refresh against remote SVN",
+   "status": "decision",
+   "short": "Remote refresh"
+  },
+  {
+   "id": "d-automerge",
+   "wave": 4,
+   "lane": "conflicts",
+   "owner": "decision",
+   "issue": null,
+   "title": "Auto-merge: make it work or remove the setting",
+   "status": "decision",
+   "short": "Auto-merge"
+  },
+  {
+   "id": "d-webhook",
+   "wave": 4,
+   "lane": "settings",
+   "owner": "decision",
+   "issue": null,
+   "title": "Refuse webhooks with no secret",
+   "status": "decision",
+   "short": "Webhook secret"
+  }
+ ],
+ "excluded": [
+  [
+   "#52 Partial Sync",
+   "Finished on its own epic; promoting it is Chris's decision and the branches are kept apart."
+  ],
+  [
+   "#41, #316",
+   "Live enterprise soak and the real-site upgrade need the company servers (trial plan)."
+  ],
+  [
+   "#213, #309, #305, #214",
+   "Hook-gate and isolated-runner qualification; runners are Chris's."
+  ],
+  [
+   "#118",
+   "Archive and Docker qualification already pass; publishing is a release step Chris keeps."
+  ],
+  [
+   "#121, #264",
+   "Code is in; what is left is a screen-reader run and Chris's usability check, which need people."
+  ],
+  [
+   "#62, #71",
+   "Umbrella records; their remaining items are covered by the stories above or by Chris's decisions."
+  ]
+ ]
+}
