@@ -1,0 +1,31 @@
+name: PR hygiene
+
+# Always runs on pull requests, including docs-only ones, so a missing local
+# test receipt is visible when the heavy workflows are path-filtered off.
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  local-test-receipt:
+    name: Local test receipt
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Warn when the Local test receipt is missing
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          if ! printf '%s\n' "$PR_BODY" | grep -q 'Local test receipt'; then
+            echo "::warning title=Local test receipt missing::Run the fast test tier (make test-fast) locally before each push and add a 'Local test receipt' block to the pull request body. This warning does not fail the check."
+          else
+            echo "Local test receipt block is present."
+          fi

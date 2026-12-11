@@ -1,4 +1,4 @@
-.PHONY: build release test lint clean web-ui test-env-up test-env-down test-all install \
+.PHONY: build release test test-fast lint clean web-ui test-env-up test-env-down test-all install \
        validate validate-quick validate-soak validate-ghe-live validate-ghe-live-dry-run \
        reliability-matrix
 
@@ -11,6 +11,11 @@ release:
 
 test:
 	cargo test --workspace
+
+# Fast tier: formatting, lint, and workspace tests. No Docker, E2E stack, or acceptance lab.
+test-fast:
+	$(MAKE) lint
+	$(MAKE) test
 
 lint:
 	cargo clippy --workspace -- -D warnings
