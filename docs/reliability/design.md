@@ -1,6 +1,6 @@
 # Phase 0 design proposal: lineage, operations, and safe upgrade
 
-**Status:** current bounded compatibility plus operational #63 activation at SQLite `user_version=14`. Candidate CopySession `pair_%` tables remain fixture-only. No general #64 operation service is claimed. This document covers #63, #64 and #66 and defines admission rules needed later by #65 and #67–#69. [GOAL.md](GOAL.md) and the existing issue bodies remain authoritative. The live #63 contract is [contracts/63-lineage-checkpoints.md](contracts/63-lineage-checkpoints.md).
+**Status:** current bounded compatibility plus operational #63 activation (SQLite `user_version=14`); the current operational schema is `user_version=15`, which adds `users.auth_source` (see [identity-mapping.md](../identity-mapping.md#upgrading-to-schema-version-15)). Candidate CopySession `pair_%` tables remain fixture-only. No general #64 operation service is claimed. This document covers #63, #64 and #66 and defines admission rules needed later by #65 and #67–#69. [GOAL.md](GOAL.md) and the existing issue bodies remain authoritative. The live #63 contract is [contracts/63-lineage-checkpoints.md](contracts/63-lineage-checkpoints.md).
 
 ## Operational schema matrix (activated)
 
@@ -8,14 +8,15 @@
 | --- | --- | --- |
 | 12 | Lone file-backed legacy install stays here through `Database::initialize` | Exclusive owner later applies v13+v14 in one checked path |
 | 13 | Durable `repositories.scope_uuid` | Echo/receipt/checkpoint KV scope; intermediate committed state |
-| 14 | **Current.** Canonical lineage + typed directional checkpoints | `canonical_*` tables; zero `pair_%` tables; `commit_map.git_sha` stays NOT NULL (#54 deferred) |
-| >14 | Refused | `UnsupportedSchema`; no write; `user_version` unchanged |
+| 14 | Canonical lineage + typed directional checkpoints | `canonical_*` tables; zero `pair_%` tables; `commit_map.git_sha` stays NOT NULL (#54 deferred) |
+| 15 | **Current.** `users.auth_source` (`local`/`ldap`) | Added once, then filled from the traces earlier versions left; see [identity-mapping.md](../identity-mapping.md#upgrading-to-schema-version-15) |
+| >15 | Refused | `UnsupportedSchema`; no write; `user_version` unchanged |
 
 Each registered migration SQL batch and its `PRAGMA user_version` bump run in **one** SQLite transaction. Mixed-version policy: one `{data_dir}/reposync.lock` owner. An old executable is not a safe writer after new records exist. Honest rollback is restore of a pre-upgrade snapshot **only before** new SVN/Git effects; after remote writes, inspect and roll forward. No destructive down migration.
 
 ## Evidence from reviewed main
 
-Reviewed main is `87379741779a6259f7eeb52a68cc6f061174e5ef`; a fresh remote fetch on 2026-09-23 found the same SHA. That snapshot stored schema version 12 with separately applied SQL/`user_version` writes. Operational current is version 14 as tabulated above; `commit_map.git_sha` is still NOT NULL. Repository columns, per-repository `kv_state`, global `kv_state`, and commit-map fallbacks can each supply checkpoints. The team engine pulls Git with a hard reset before checking the stored SHA, and `get_commits_since` stops at 1,000 commits even if the checkpoint has not been reached. Pair creation's `skip_import` records current tips. Import cancellation is held only in memory; setup has a cancel route, per-repository import does not. The diagnostic tests in this PR exercise the real team engine with disposable SVN/Git repositories; they are not evidence of the deployed version.
+Reviewed main is `87379741779a6259f7eeb52a68cc6f061174e5ef`; a fresh remote fetch on 2026-09-23 found the same SHA. That snapshot stored schema version 12 with separately applied SQL/`user_version` writes. Operational current is version 15 as tabulated above (version 14 carried the lineage work); `commit_map.git_sha` is still NOT NULL. Repository columns, per-repository `kv_state`, global `kv_state`, and commit-map fallbacks can each supply checkpoints. The team engine pulls Git with a hard reset before checking the stored SHA, and `get_commits_since` stops at 1,000 commits even if the checkpoint has not been reached. Pair creation's `skip_import` records current tips. Import cancellation is held only in memory; setup has a cancel route, per-repository import does not. The diagnostic tests in this PR exercise the real team engine with disposable SVN/Git repositories; they are not evidence of the deployed version.
 
 ## Canonical pair identity and directional state (#63)
 

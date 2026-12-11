@@ -52,9 +52,9 @@ pub enum EnrollmentOutcome {
 pub(super) fn is_installed(conn: &Connection) -> Result<bool, DatabaseError> {
     let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     let installed = schema::installed_team::pending(conn, version)?;
-    if !installed
-        && (version != schema::CURRENT_SCHEMA_VERSION || !schema::installed_team::converted(conn)?)
-    {
+    // A converted registry is at 14 until the next ordinary startup applies
+    // the later migrations; both are the current Team catalog.
+    if !installed && !schema::installed_team::converted(conn)? {
         return Err(refused(
             "a supported installed or current Team catalog is required",
         ));

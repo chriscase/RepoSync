@@ -422,6 +422,8 @@ function ProfileSection({ user }: { user: User }) {
   const [error, setError] = useState('');
 
   const isLdap = user.role === 'ldap';
+  // A directory account signs in with the directory password; none is kept here.
+  const directoryAccount = user.auth_source === 'ldap';
 
   const handleSaveProfile = async () => {
     const session = clientSession(); const origin = session.snapshot();
@@ -543,7 +545,15 @@ function ProfileSection({ user }: { user: User }) {
       )}
 
       {/* Change Password - local users only */}
-      {!isLdap && (
+      {directoryAccount && (
+        <div className="mt-8 pt-6 border-t border-gray-700">
+          <h3 className="rs-heading text-lg font-semibold text-gray-100 mb-4">{t('account.directoryPassword')}</h3>
+          <p className="text-sm text-gray-400">
+            This account signs in with the directory password. Change it in the directory; no password is kept here.
+          </p>
+        </div>
+      )}
+      {!isLdap && !directoryAccount && (
         <div className="mt-8 pt-6 border-t border-gray-700">
           <h3 className="rs-heading text-lg font-semibold text-gray-100 mb-4">{t('account.changePassword')}</h3>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-4">

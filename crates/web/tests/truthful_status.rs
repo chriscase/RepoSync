@@ -430,6 +430,7 @@ fn actor_session(state: &AppState, token: &str, role: &str) {
             display_name: id.clone(),
             email: "fixture@example.invalid".into(),
             password_hash: "unused".into(),
+            auth_source: Default::default(),
             role: role.into(),
             enabled: true,
             created_at: now.clone(),

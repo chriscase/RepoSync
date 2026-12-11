@@ -311,6 +311,36 @@ pub struct WebAuditEntry {
 // Multi-user auth types
 // ---------------------------------------------------------------------------
 
+/// Which password signs an account in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthSource {
+    /// The password stored with the account.
+    #[default]
+    Local,
+    /// The directory's password. The stored hash is never used.
+    Ldap,
+}
+
+impl AuthSource {
+    /// The value stored in `users.auth_source`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AuthSource::Local => "local",
+            AuthSource::Ldap => "ldap",
+        }
+    }
+
+    /// Read a stored value. `None` for anything but `local` and `ldap`.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "local" => Some(AuthSource::Local),
+            "ldap" => Some(AuthSource::Ldap),
+            _ => None,
+        }
+    }
+}
+
 /// A user account.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
@@ -320,6 +350,9 @@ pub struct User {
     pub email: String,
     #[serde(skip_serializing)]
     pub password_hash: String,
+    /// Whether the directory or the stored password signs this account in.
+    #[serde(default)]
+    pub auth_source: AuthSource,
     pub role: String,
     pub enabled: bool,
     pub created_at: String,

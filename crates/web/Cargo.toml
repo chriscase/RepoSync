@@ -37,6 +37,8 @@ reqwest = { workspace = true }
 serde_json = { workspace = true }
 git2 = { workspace = true }
 libc = "0.2"
+# Cheap password hashes for sign-in tests; the server verifies any cost.
+bcrypt = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { version = "1", features = ["process"] }

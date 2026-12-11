@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 
 use rusqlite::Connection;
 
-use super::{apply_migration_body, get_schema_version, MIGRATIONS};
+use super::{apply_migration_body, get_schema_version, CURRENT_SCHEMA_VERSION, MIGRATIONS};
 use crate::errors::DatabaseError;
 
 // These statements match the two deployed schema registries (blob 7feb27af).
@@ -36,6 +36,8 @@ struct Catalogs {
     operational_13: Catalog,
     operational_14: Catalog,
     converted_14: Catalog,
+    /// The converted registry after every later operational migration.
+    converted_current: Catalog,
 }
 
 fn shared_schema() -> Result<Connection, DatabaseError> {
@@ -62,12 +64,19 @@ fn build_reference_catalogs() -> Result<Catalogs, DatabaseError> {
     for &(version, _, sql) in MIGRATIONS.iter().filter(|entry| entry.0 == 14) {
         apply_migration_body(&operational, version, sql)?;
     }
+    let operational_14 = catalog(&operational)?;
+    let converted_14 = catalog(&installed)?;
+    // A converted registry then takes the later migrations like any other.
+    for &(version, _, sql) in MIGRATIONS.iter().filter(|entry| entry.0 > 14) {
+        apply_migration_body(&installed, version, sql)?;
+    }
     Ok(Catalogs {
         installed_13,
         installed_14,
         operational_13,
-        operational_14: catalog(&operational)?,
-        converted_14: catalog(&installed)?,
+        operational_14,
+        converted_14,
+        converted_current: catalog(&installed)?,
     })
 }
 
@@ -91,11 +100,18 @@ fn is_copy_artifact(name: &str) -> bool {
     )
 }
 
-/// Distinguish the converted installed Team registry from a native Reliability database.
+/// Distinguish the converted installed Team registry (as converted, or after
+/// the later migrations) from a native Reliability database.
 pub(crate) fn converted(conn: &Connection) -> Result<bool, DatabaseError> {
-    Ok(reference_catalogs()?
-        .converted_14
-        .is_subset(&catalog(conn)?))
+    let known = reference_catalogs()?;
+    let actual = catalog(conn)?;
+    // Conversion leaves the registry at 14; the later migrations follow at
+    // the next ordinary startup.
+    Ok(match get_schema_version(conn)? {
+        14 => known.converted_14.is_subset(&actual),
+        version if version == CURRENT_SCHEMA_VERSION => known.converted_current.is_subset(&actual),
+        _ => false,
+    })
 }
 
 /// True only for the complete installed schema. Converted and native operational
@@ -364,7 +380,19 @@ mod tests {
             db.get_state("user-configuration").unwrap().as_deref(),
             Some("keep this")
         );
-        assert!(!pending(&db.conn(), 14).unwrap());
+        let conn = db.conn();
+        // The converted registry also took the migrations after 14.
+        assert_eq!(get_schema_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(!pending(&conn, CURRENT_SCHEMA_VERSION).unwrap());
+        assert!(converted(&conn).unwrap());
+        let source: String = conn
+            .query_row(
+                "SELECT dflt_value FROM pragma_table_info('users') WHERE name='auth_source'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(source, "'local'");
     }
 
     #[test]
@@ -392,7 +420,10 @@ mod tests {
         .unwrap();
         drop(conn);
         let db = Database::open_cli_writer(dir.path()).unwrap();
-        assert!(!pending(&db.conn(), 14).unwrap());
+        let conn = db.conn();
+        assert_eq!(get_schema_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(!pending(&conn, CURRENT_SCHEMA_VERSION).unwrap());
+        assert!(converted(&conn).unwrap());
     }
 
     #[test]
@@ -406,8 +437,11 @@ mod tests {
         upgrade_on_claim(&conn).unwrap();
         conn.execute_batch("COMMIT").unwrap();
         assert!(!pending(&conn, 14).unwrap());
+        assert!(converted(&conn).unwrap());
+        // The layout checks below are about the registry as it stood at 14.
         let native = Connection::open_in_memory().unwrap();
-        super::super::run_migrations(&native).unwrap();
+        super::super::run_migrations_up_to(&native, 14).unwrap();
+        assert!(!converted(&native).unwrap());
         native
             .execute_batch("CREATE TABLE extension_notes(note TEXT)")
             .unwrap();

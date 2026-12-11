@@ -265,6 +265,8 @@ export interface User {
   role: string;
   enabled: boolean;
   created_at: string;
+  /** 'ldap': signs in with the directory password; no local password can be set. */
+  auth_source?: 'local' | 'ldap';
 }
 
 export interface CredentialSummary {
@@ -291,6 +293,8 @@ export interface UpdateUserRequest {
   enabled?: boolean;
   password?: string;
   current_password?: string;
+  /** Administrators only. 'local' needs `password`, the account's new local password. */
+  auth_source?: 'local' | 'ldap';
 }
 
 export interface StoreCredentialRequest {
@@ -374,13 +378,15 @@ export const api = {
   deferConflict: (id: string) =>
     fetchJson<{ ok: boolean }>(`/conflicts/${id}/defer`, { method: 'POST' }),
 
-  getAuditLog: (limit = 50, page?: number, success?: boolean, repoId?: string, action?: string) => {
+  /** `log: 'sign-in'` reads the sign-in log, which only administrators may read. */
+  getAuditLog: (limit = 50, page?: number, success?: boolean, repoId?: string, action?: string, log?: 'sign-in') => {
     const params = new URLSearchParams({ limit: String(limit) });
     if (page !== undefined) params.append('page', String(page));
     if (success !== undefined) params.append('success', String(success));
     if (repoId) params.append('repo_id', repoId);
     if(action)params.append('action',action);
-    return fetchJson<unknown>(`/audit?${params.toString()}`).then(value=>decodeAuditPage(value,{page:page ?? 1,perPage:limit,success,repoId,action}));
+    const path=log==='sign-in' ? '/audit/sign-in':'/audit';
+    return fetchJson<unknown>(`${path}?${params.toString()}`).then(value=>decodeAuditPage(value,{page:page ?? 1,perPage:limit,success,repoId,action}));
   },
 
   acknowledgeErrors: (scope: ErrorScope, observation: ErrorObservation) =>

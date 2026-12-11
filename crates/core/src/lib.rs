@@ -29,6 +29,7 @@ pub mod legacy_site_recovery;
 pub mod legacy_site_tree;
 pub mod legacy_svn_recovery;
 pub mod lfs;
+pub mod login_route;
 pub mod managed_remove;
 pub mod models;
 pub mod notify;

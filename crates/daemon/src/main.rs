@@ -469,6 +469,7 @@ async fn main() -> Result<()> {
                         display_name: "Administrator".to_string(),
                         email: "admin@localhost".to_string(),
                         password_hash: hash,
+                        auth_source: reposync_core::models::AuthSource::Local,
                         role: "admin".to_string(),
                         enabled: true,
                         created_at: now.clone(),

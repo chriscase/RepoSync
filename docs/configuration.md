@@ -65,8 +65,20 @@ Settings, not in this file). Details are in
   one spelled as typed is used, otherwise the oldest.
 - When several directory entries carry one email, a Git commit with that
   email is not attributed to any of them through LDAP.
-- Each choice or fallback at web login is written to the audit log as
-  `ldap_attribute_choice`.
+- Each choice or fallback at web login is written to the sign-in log
+  (administrators only) as `ldap_attribute_choice`.
+
+### Which password signs a web account in
+
+With LDAP sign-in enabled, a user the directory knows signs in with the
+directory password only: when the directory refuses the password, the local
+password stored under the same name is not tried. Local accounts the
+directory does not know, such as the built-in `admin`, keep their local
+password, also while the directory is unreachable. Directory accounts are
+refused while it is unreachable, and while LDAP sign-in is disabled. An empty
+password is always refused. The full rule, the audit entries and the upgrade
+to schema version 15 are in
+[identity-mapping.md](identity-mapping.md#which-password-signs-an-account-in).
 
 ## [web]
 

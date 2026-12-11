@@ -159,6 +159,7 @@ fn add_session(state: &AppState, token: &str, role: &str, enabled: bool, expired
             display_name: token.into(),
             email: "fixture@example.invalid".into(),
             password_hash: "unused".into(),
+            auth_source: Default::default(),
             role: role.into(),
             enabled,
             created_at: now.clone(),

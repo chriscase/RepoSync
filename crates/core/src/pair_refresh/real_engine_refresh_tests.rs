@@ -331,6 +331,7 @@ token_env=""
         display_name: "Fixture".into(),
         email: "fixture@example.invalid".into(),
         password_hash: "fixture".into(),
+        auth_source: Default::default(),
         role: "admin".into(),
         enabled: true,
         created_at: created.clone(),

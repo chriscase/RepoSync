@@ -66,6 +66,11 @@ pub struct LdapUser {
     /// Every attribute where a value had to be picked among several, or
     /// made up because the directory had none. Empty for an ordinary entry.
     pub choices: Vec<AttributeChoice>,
+    /// The entry's own names: the values of the attribute the search filter
+    /// compares with the typed name (`uid` for `(uid={0})`). They can differ
+    /// from the typed name when the filter also matches an alias. Empty when
+    /// the filter names no such attribute or the entry has no value.
+    pub directory_names: Vec<String>,
 }
 
 /// What is already known locally when a directory entry is read: the stored
@@ -301,8 +306,23 @@ pub enum LdapAuthError {
     #[error("user not found in LDAP")]
     UserNotFound,
 
+    /// The directory has an entry for the name and refused its password.
     #[error("invalid credentials")]
-    InvalidCredentials,
+    InvalidCredentials {
+        /// The entry's own names, as [`LdapUser::directory_names`].
+        directory_names: Vec<String>,
+    },
+
+    /// The directory refused a bind made from the name alone (no service
+    /// account searched first). A wrong password and a name the directory
+    /// does not have get this same answer.
+    #[error("the directory rejected the name or the password")]
+    NameOrPasswordRejected,
+
+    /// The directory has an entry for the name, and the bind as that entry
+    /// or the read of it afterwards did not complete.
+    #[error("LDAP sign-in as a known user failed: {0}")]
+    KnownUserBindFailed(String),
 
     #[error("LDAP error: {0}")]
     Other(String),
@@ -349,6 +369,7 @@ impl LdapUser {
             email: selected.email,
             groups: selected.groups,
             choices: selected.choices,
+            directory_names: Vec::new(),
         }
     }
 }
@@ -369,6 +390,14 @@ impl LdapConfig {
         password: &str,
         context: &AttributeContext,
     ) -> Result<LdapUser, LdapAuthError> {
+        // A simple bind with a name and an empty password is an
+        // unauthenticated bind (RFC 4513 section 5.1.2), which many servers
+        // answer with success. It proves nothing, so it is never sent.
+        // The directory is not asked, so nothing is learned about the name.
+        if password.is_empty() {
+            return Err(LdapAuthError::NameOrPasswordRejected);
+        }
+
         // Build connection settings — optionally accept self-signed certificates.
         let mut tls_builder = TlsConnector::builder();
         if !self.tls_verify {
@@ -390,8 +419,11 @@ impl LdapConfig {
         let escaped_username = escape_ldap_filter_value(username);
         let search_filter = self.search_filter.replace("{0}", &escaped_username);
 
+        // The attribute that holds the entry's own name.
+        let name_attribute = self.name_attribute();
+
         // Step 1: Find the user DN.
-        let user_dn = if let (Some(bind_dn), Some(bind_pw)) =
+        let (user_dn, directory_names) = if let (Some(bind_dn), Some(bind_pw)) =
             (self.bind_dn.as_deref(), self.bind_password.as_deref())
         {
             // Bind as service account first.
@@ -409,7 +441,12 @@ impl LdapConfig {
             );
 
             let (entries, _result) = ldap
-                .search(&self.base_dn, Scope::Subtree, &search_filter, vec!["dn"])
+                .search(
+                    &self.base_dn,
+                    Scope::Subtree,
+                    &search_filter,
+                    vec![name_attribute.as_deref().unwrap_or("dn")],
+                )
                 .await
                 .map_err(|e| LdapAuthError::SearchFailed(e.to_string()))?
                 .success()
@@ -420,7 +457,8 @@ impl LdapConfig {
             }
 
             let entry = SearchEntry::construct(entries.into_iter().next().unwrap());
-            entry.dn
+            let names = self.directory_names(Some(&entry));
+            (entry.dn, names)
         } else {
             // No service account — try common AD bind formats.
             // AD supports UPN (user@domain), DOMAIN\user, and DN-based bind.
@@ -452,7 +490,7 @@ impl LdapConfig {
                         &self.base_dn,
                         Scope::Subtree,
                         &search_filter,
-                        vec![&self.display_name_attr, &self.email_attr, &self.group_attr],
+                        self.entry_attributes(),
                     )
                     .await
                     .map_err(|e| LdapAuthError::SearchFailed(e.to_string()))?
@@ -496,7 +534,8 @@ impl LdapConfig {
                 .map_err(|e| LdapAuthError::BindFailed(e.to_string()))?;
 
             if bind_result2.rc != 0 {
-                return Err(LdapAuthError::InvalidCredentials);
+                // Neither bind form says whether the directory has the name.
+                return Err(LdapAuthError::NameOrPasswordRejected);
             }
 
             // DOMAIN\user bind succeeded — search for attributes
@@ -506,7 +545,7 @@ impl LdapConfig {
                     &self.base_dn,
                     Scope::Subtree,
                     &search_filter2,
-                    vec![&self.display_name_attr, &self.email_attr, &self.group_attr],
+                    self.entry_attributes(),
                 )
                 .await
                 .map_err(|e| LdapAuthError::SearchFailed(e.to_string()))?
@@ -521,38 +560,85 @@ impl LdapConfig {
         debug!("LDAP: attempting bind for user DN '{}'", user_dn);
 
         // Step 2: Bind as the user to verify credentials (service account path).
+        // From here on the directory is known to have the user, so no
+        // failure may be read as "the directory does not know this name".
         let bind_result = ldap
             .simple_bind(&user_dn, password)
             .await
-            .map_err(|e| LdapAuthError::BindFailed(e.to_string()))?;
+            .map_err(|e| LdapAuthError::KnownUserBindFailed(e.to_string()))?;
 
         if bind_result.rc != 0 {
             debug!("LDAP: user bind failed with rc={}", bind_result.rc);
-            return Err(LdapAuthError::InvalidCredentials);
+            return Err(LdapAuthError::InvalidCredentials { directory_names });
         }
 
         // Step 3: Search for user attributes.
-        let attrs = vec![
-            self.display_name_attr.as_str(),
-            self.email_attr.as_str(),
-            self.group_attr.as_str(),
-        ];
-
         let (entries, _result) = ldap
-            .search(&self.base_dn, Scope::Subtree, &search_filter, attrs)
+            .search(
+                &self.base_dn,
+                Scope::Subtree,
+                &search_filter,
+                self.entry_attributes(),
+            )
             .await
-            .map_err(|e| LdapAuthError::SearchFailed(e.to_string()))?
+            .map_err(|e| LdapAuthError::KnownUserBindFailed(format!("attribute search: {}", e)))?
             .success()
-            .map_err(|e| LdapAuthError::SearchFailed(e.to_string()))?;
+            .map_err(|e| LdapAuthError::KnownUserBindFailed(format!("attribute search: {}", e)))?;
 
         let _ = ldap.unbind().await;
 
         if entries.is_empty() {
-            return Err(LdapAuthError::UserNotFound);
+            // The service account found the entry a moment ago.
+            return Err(LdapAuthError::KnownUserBindFailed(
+                "the user cannot read its own entry".into(),
+            ));
         }
 
         let entry = SearchEntry::construct(entries.into_iter().next().unwrap());
         Ok(self.user_from_entry(username, Some(&entry), context))
+    }
+
+    /// The attribute the search filter compares with the typed name: the
+    /// first `(<attribute>={0})` in it. `uid` for `(uid={0})`,
+    /// `sAMAccountName` for `(&(objectClass=user)(sAMAccountName={0}))`.
+    pub fn name_attribute(&self) -> Option<String> {
+        let at = self.search_filter.find("={0})")?;
+        let start = self.search_filter[..at].rfind('(')? + 1;
+        let name = self.search_filter[start..at].trim();
+        (!name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == ';'))
+        .then(|| name.to_string())
+    }
+
+    /// The attributes read from a signed-in user's entry.
+    fn entry_attributes(&self) -> Vec<String> {
+        let mut attributes = vec![
+            self.display_name_attr.clone(),
+            self.email_attr.clone(),
+            self.group_attr.clone(),
+        ];
+        attributes.extend(self.name_attribute());
+        attributes
+    }
+
+    /// The entry's own names ([`LdapUser::directory_names`]).
+    fn directory_names(&self, entry: Option<&SearchEntry>) -> Vec<String> {
+        self.name_attribute()
+            .and_then(|name| entry.and_then(|e| attribute_values(&e.attrs, &name)))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .collect()
+    }
+
+    /// True when a service account is configured, so the user's entry is
+    /// searched for before the user's password is sent. Only then can the
+    /// directory tell an unknown name from a wrong password.
+    pub fn searches_before_bind(&self) -> bool {
+        self.bind_dn.is_some() && self.bind_password.is_some()
     }
 
     /// Build the user from one directory entry (or from none, when the bind
@@ -569,13 +655,15 @@ impl LdapConfig {
                 .and_then(|e| attribute_values(&e.attrs, attr))
                 .unwrap_or_default()
         };
-        LdapUser::from_values(
+        let mut user = LdapUser::from_values(
             username,
             &values(&self.display_name_attr),
             &values(&self.email_attr),
             &values(&self.group_attr),
             context,
-        )
+        );
+        user.directory_names = self.directory_names(entry);
+        user
     }
 
     /// Test LDAP connectivity by attempting a bind (service account or anonymous).
@@ -608,6 +696,66 @@ impl LdapConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_empty_password_is_refused_without_contacting_the_directory() {
+        // Nothing listens here; reaching the network would be a connection
+        // error, not a rejection.
+        for (bind_dn, bind_password) in [
+            (None, None),
+            (
+                Some("cn=svc,dc=example,dc=com".to_string()),
+                Some("s".to_string()),
+            ),
+        ] {
+            let config = LdapConfig {
+                url: "ldap://127.0.0.1:1".into(),
+                base_dn: "dc=example,dc=com".into(),
+                search_filter: "(uid={0})".into(),
+                display_name_attr: "cn".into(),
+                email_attr: "mail".into(),
+                group_attr: "memberOf".into(),
+                bind_dn,
+                bind_password,
+                tls_verify: true,
+            };
+            let result = config
+                .authenticate("alice", "", &AttributeContext::default())
+                .await;
+            assert!(
+                matches!(result, Err(LdapAuthError::NameOrPasswordRejected)),
+                "got {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_name_attribute_is_the_first_one_the_filter_compares_with_the_typed_name() {
+        let config = |filter: &str| LdapConfig {
+            url: String::new(),
+            base_dn: String::new(),
+            search_filter: filter.into(),
+            display_name_attr: "cn".into(),
+            email_attr: "mail".into(),
+            group_attr: "memberOf".into(),
+            bind_dn: None,
+            bind_password: None,
+            tls_verify: true,
+        };
+        let name = |filter: &str| config(filter).name_attribute();
+        assert_eq!(name("(uid={0})").as_deref(), Some("uid"));
+        assert_eq!(
+            name("(&(objectClass=user)(sAMAccountName={0}))").as_deref(),
+            Some("sAMAccountName")
+        );
+        assert_eq!(name("(|(uid={0})(mail={0}))").as_deref(), Some("uid"));
+        assert_eq!(name("(objectClass=person)"), None);
+        assert_eq!(name("(cn=*{0}*)"), None);
+        assert_eq!(
+            config("(uid={0})").entry_attributes(),
+            strings(&["cn", "mail", "memberOf", "uid"])
+        );
+    }
 
     fn strings(values: &[&str]) -> Vec<String> {
         values.iter().map(|v| v.to_string()).collect()

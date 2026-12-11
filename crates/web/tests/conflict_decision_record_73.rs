@@ -104,6 +104,7 @@ token_env = ""
             display_name: "Dana".into(),
             email: "dana@example.invalid".into(),
             password_hash: "fixture".into(),
+            auth_source: Default::default(),
             role: "user".into(),
             enabled: true,
             created_at: now.to_rfc3339(),

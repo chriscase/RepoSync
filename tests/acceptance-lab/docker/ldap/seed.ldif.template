@@ -70,6 +70,14 @@ mail: twomail.b@lab.invalid
 mail: twomail.a@lab.invalid
 userPassword: @@TWOMAIL_PASSWORD@@
 
+dn: uid=samename,ou=people,dc=lab,dc=invalid
+objectClass: inetOrgPerson
+cn: Same Name
+sn: Name
+uid: samename
+mail: samename@lab.invalid
+userPassword: @@SAMENAME_PASSWORD@@
+
 dn: uid=dupmail-a,ou=people,dc=lab,dc=invalid
 objectClass: inetOrgPerson
 cn: Dup A
