@@ -285,26 +285,117 @@ for (const fault of ["none", "second-user", "flip", "foreign", "role", "case-row
   });
 }
 
-test("the fallthrough row still ends in its declared gap after the attribute row was split from it", async () => {
-  let reason = "";
-  const fake: any = {
-    enableLdap: async () => {},
-    sh: async (_service: string, script: string) => {
-      expect(script).toContain("identity lookup nomail");
-      expect(script).toContain("identity lookup dupmail-a");
-      return "No mapping";
-    },
-    gap: (text: string) => {reason = text; throw new Error(text);},
-    pass: () => {throw new Error("fallthrough must not PASS");},
-  };
-  await expect(runCase(fake, {id: "LDAP-FALLTHROUGH", title: "fixture", suite: "full"})).rejects.toThrow("product decision");
-  expect(reason).toContain("Observed: No mapping");
-});
+for (const fault of ["none", "fallthrough", "fallthrough-after", "admin-refused", "outage-admin", "outage-directory", "empty", "body", "second-row", "source",
+  "create", "no-audit", "secret-audit", "no-fallback-audit", "after-outage"]) {
+  test(`a directory user signs in only with the directory password, local accounts keep theirs: ${fault}`, async () => {
+    let passed = false, url = "ldaps://ldap:636", enables = 0;
+    const observed: Array<{name: string; data: any}> = [];
+    const reference = {error: "invalid username or password"};
+    const directory = new Map([["alice", "synthetic-alice"], ["samename", "synthetic-samename"]]);
+    type Row = {id: string; username: string; auth_source: string; password: string; created: number};
+    const rows: Row[] = [{id: "id-admin", username: "admin", auth_source: "local", password: "synthetic-admin", created: 0}];
+    const audit: Array<{id: number; action: string; author: string; details: string}> = [];
+    const typed: Array<[string, string]> = [];
+    const record = (action: string, author: string, details: Record<string, unknown>) => audit.push({id: audit.length + 1, action, author, details: JSON.stringify(details)});
+    const ok = (row: Row) => ({status: 200, json: {token: `synthetic-token-${typed.length}`, user: {id: row.id, username: row.username, auth_source: row.auth_source}}});
+    const refuse = (body: unknown = reference) => ({status: 401, json: body});
+    const fake: any = {
+      adminUser: "admin", adminPassword: "synthetic-admin", alicePassword: "synthetic-alice", samenamePassword: "synthetic-samename", localPassword: "synthetic-local",
+      ldapConfig: () => ({enabled: true, url: "ldaps://ldap:636", bind_dn: "uid=svc-bind,ou=services,dc=lab,dc=invalid"}),
+      enableLdap: async () => {url = "ldaps://ldap:636"; enables++;},
+      login: async (username: string, password: string) => {
+        typed.push([username, url]);
+        if (password === "") return fault === "empty" ? ok(rows[0]) : refuse();
+        const up = url === "ldaps://ldap:636";
+        const person = directory.get(username);
+        const row = rows.find(item => item.username === username);
+        if (fault === "after-outage" && enables > 1 && up && username === "alice") return refuse();
+        if (up && person !== undefined) {
+          if (password === person) {
+            if (!row || fault === "second-row") {
+              const created = {id: `id-${username}-${rows.length}`, username, auth_source: "ldap", password: "", created: rows.length};
+              rows.push(created);
+              return ok(created);
+            }
+            if (fault !== "source") row.auth_source = "ldap";
+            return ok(row);
+          }
+          if (row && row.password === password) {
+            if (fault === "fallthrough" || (fault === "fallthrough-after" && row.auth_source === "ldap")) return ok(row);
+            if (fault === "body") return refuse({error: "the directory refused this account"});
+          }
+          if (fault !== "no-audit") record("login_refused_directory", username, {reason: "directory_rejected", directory: "rejected", ...(fault === "secret-audit" ? {tried: password} : {})});
+          return refuse();
+        }
+        const state = up ? "not_found" : "unavailable";
+        if (row?.auth_source === "local") {
+          if ((fault === "admin-refused" && up) || (fault === "outage-admin" && !up)) return refuse();
+          if (row.password !== password) return refuse();
+          if (fault !== "no-fallback-audit") record("login_local_fallback", username, {directory: state});
+          return ok(row);
+        }
+        if (row?.auth_source === "ldap") {
+          if (fault === "outage-directory" && password === person) return ok(row);
+          if (fault !== "no-audit") record("login_refused_directory", username, {reason: "directory_unavailable", directory: state});
+        }
+        return refuse();
+      },
+      api: async (method: string, path: string, body: any) => {
+        if (method === "POST" && path === "/api/users") {
+          expect(body).toMatchObject({username: "samename", password: "synthetic-local", role: "user"});
+          if (fault === "create") return {status: 409, json: {error: "exists"}};
+          const row = {id: "id-samename-local", username: "samename", auth_source: "local", password: body.password, created: rows.length};
+          rows.push(row);
+          return {status: 200, json: {id: row.id, username: row.username, auth_source: "local"}};
+        }
+        expect([method, path]).toEqual(["PUT", "/api/admin/ldap"]);
+        expect(body.url).toBe("ldaps://ldap:639");
+        expect(body.bind_dn).toBe("uid=svc-bind,ou=services,dc=lab,dc=invalid");
+        url = body.url;
+        return {status: 200, json: {ok: true}};
+      },
+      sqlRows: async (sql: string) => {
+        if (sql.includes("MAX(id)")) return [{id: audit.length}];
+        if (sql.includes("FROM users")) {
+          const name = /lower\(username\)='([a-z]+)'/.exec(sql)?.[1];
+          if (!name) throw new Error(`unexpected query ${sql}`);
+          return rows.filter(row => row.username.toLowerCase() === name).map(({id, username, auth_source}) => ({id, username, auth_source}));
+        }
+        const since = Number(/id>([0-9]+)/.exec(sql)?.[1]);
+        if (!sql.includes("FROM audit_log") || !Number.isFinite(since)) throw new Error(`unexpected query ${sql}`);
+        return audit.filter(entry => entry.id > since).map(({action, author, details}) => ({action, author, details}));
+      },
+      observation: (name: string, data: unknown) => {observed.push({name, data});},
+      pass: () => {passed = true;},
+      gap: () => {throw new Error("the row must not end in a gap");},
+      mark: () => {throw new Error("the row must pass or fail");},
+    };
+    const run = runCase(fake, {id: "LDAP-FALLTHROUGH", title: "fixture", suite: "full", contract: "SUPPORTED"});
+    if (fault === "none") {
+      await run;
+      expect(passed).toBe(true);
+      expect(enables).toBe(2);
+      expect(url).toBe("ldaps://ldap:636");
+      // The unreachable directory saw the administrator, samename and alice.
+      expect(typed.filter(([, at]) => at === "ldaps://ldap:639").map(([name]) => name)).toEqual(["admin", "samename", "alice"]);
+      expect(rows.filter(row => row.username === "samename")).toEqual([expect.objectContaining({id: "id-samename-local", auth_source: "ldap"})]);
+      expect(observed).toHaveLength(1);
+      expect(observed[0].name).toBe("ldap-fallthrough");
+      expect(observed[0].data.same_name).toMatchObject({before: "local", after: "ldap"});
+    } else {
+      await expect(run).rejects.toThrow();
+      expect(passed).toBe(false);
+      expect(observed).toHaveLength(0);
+      // A failed outage step still puts the working directory back.
+      expect(url).toBe("ldaps://ldap:636");
+    }
+  });
+}
 
-test("the catalog states the decided contract of the duplicate or missing LDAP attribute row", () => {
+test("the catalog states the decided contracts of the duplicate or missing LDAP attribute and fallthrough rows", () => {
   const rows = (catalog as {operations: Array<{id: string; contract: string; supports_workflow: boolean}>}).operations;
   expect(rows.find(row => row.id === "LDAP-DUP-OR-MISSING-ATTR")).toMatchObject({contract: "SUPPORTED", supports_workflow: true});
-  expect(rows.find(row => row.id === "LDAP-FALLTHROUGH")).toMatchObject({contract: "NEEDS_PRODUCT_DECISION", supports_workflow: false});
+  expect(rows.find(row => row.id === "LDAP-FALLTHROUGH")).toMatchObject({contract: "SUPPORTED", supports_workflow: true});
 });
 
 for (const fault of ["none", "login", "fresh", "logout", "reuse"]) {

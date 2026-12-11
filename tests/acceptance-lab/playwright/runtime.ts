@@ -224,6 +224,8 @@ export class Lab {
   // Directory entries without mail and with two mail values.
   readonly nomailPassword = required("NOMAIL_PASSWORD");
   readonly twomailPassword = required("TWOMAIL_PASSWORD");
+  // Directory entry that LDAP-FALLTHROUGH also gives a local account of the same name.
+  readonly samenamePassword = required("SAMENAME_PASSWORD");
   readonly bindPassword = required("LDAP_BIND_PASSWORD");
   readonly webhookSecret = required("LAB_WEBHOOK_SECRET");
   readonly svnWebhookSecret = required("LAB_SVN_WEBHOOK_SECRET");
@@ -265,7 +267,7 @@ export class Lab {
   observation(name: string, data: unknown): void {
     let text = JSON.stringify(data);
     for (const secret of [this.svnPassword, this.gitToken, this.adminPassword, this.alicePassword,
-      this.bobPassword, this.nomailPassword, this.twomailPassword, this.bindPassword, this.localPassword, this.webhookSecret, this.svnWebhookSecret, ...this.minted]) {
+      this.bobPassword, this.nomailPassword, this.twomailPassword, this.samenamePassword, this.bindPassword, this.localPassword, this.webhookSecret, this.svnWebhookSecret, ...this.minted]) {
       if (secret) text = text.replaceAll(secret, "[redacted]");
     }
     this.info.annotations.push({type: "labObservation", description: `${name}: ${text}`});
@@ -342,6 +344,7 @@ export class Lab {
         this.bobPassword,
         this.nomailPassword,
         this.twomailPassword,
+        this.samenamePassword,
         this.bindPassword,
         this.localPassword,
         this.webhookSecret,
