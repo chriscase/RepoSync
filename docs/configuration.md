@@ -65,8 +65,8 @@ Settings, not in this file). Details are in
   one spelled as typed is used, otherwise the oldest.
 - When several directory entries carry one email, a Git commit with that
   email is not attributed to any of them through LDAP.
-- Each choice or fallback at web login is written to the audit log as
-  `ldap_attribute_choice`.
+- Each choice or fallback at web login is written to the sign-in log
+  (administrators only) as `ldap_attribute_choice`.
 
 ### Which password signs a web account in
 

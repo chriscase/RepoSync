@@ -232,7 +232,8 @@ token only if it is on the same host and port as the Git remote.
 ### A user cannot sign in to the web UI with LDAP enabled
 
 The users page (Sign-in column) shows whether the account is a directory or a
-local account. The audit log shows the decision: `login_refused_directory`
+local account. The sign-in log (Audit Log page, Log: **Sign-in**;
+administrators only) shows the decision: `login_refused_directory`
 with a `reason`, or `login_local_fallback` for a local sign-in beside the
 directory. The rule is in
 [identity-mapping.md](identity-mapping.md#which-password-signs-an-account-in).
@@ -275,8 +276,9 @@ directory. The rule is in
   loses its sessions. It signs in again with the directory password.
 - **A disabled account**: it gets the ordinary refusal for a wrong password,
   and `account is disabled` only after its correct password.
-- **The audit log shows no sign-in entries**: they are listed to
-  administrators only.
+- **The audit log shows no sign-in entries**: they are in the sign-in log,
+  which administrators choose on the Audit Log page (Log: **Sign-in**) or
+  read with `GET /api/audit/sign-in`; other users cannot read it.
 
 ### Author mapping not working
 
