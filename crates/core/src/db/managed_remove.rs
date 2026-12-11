@@ -2387,6 +2387,8 @@ impl Database {
             }
             let scoped_svn_rev_at_removal = scoped_svn_rev(tx, repo_id)?;
             crate::db::repo_scope_identity::purge_repository_kv_before_row_delete(tx, repo_id)?;
+            // Tag sync records go with the registration; SVN copies stay.
+            tx.execute("DELETE FROM pair_tags WHERE repo_id=?1", [repo_id])?;
             if tx.execute("DELETE FROM repositories WHERE id=?1", [repo_id])? != 1 {
                 return Err(DatabaseError::Other(
                     "registration row was not removed".into(),

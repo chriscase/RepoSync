@@ -48,6 +48,24 @@ export type Snap = { svn: string; git: string; maps: string; records: string; wa
 // RS199-HARNESS-ASTRA-20261117: additive, source-only until qualified execution.
 export type RemoteTips = { svn: string; git: string };
 
+/// How a path's current incarnation came to be in SVN.
+export type CopyOrigin = { revision: string; action: string; from: string | null; fromRev: string | null };
+
+/// The oldest entry of `svn log -v --xml --stop-on-copy <path>` that adds or
+/// replaces `path`: the revision that made this incarnation.
+export function copyOrigin(xml: string, path: string): CopyOrigin | null {
+  const entries = [...xml.matchAll(/<logentry\s+revision="([0-9]+)">([\s\S]*?)<\/logentry>/g)];
+  for (const entry of entries.reverse()) {
+    for (const node of entry[2].matchAll(/<path\b([^>]*)>([^<]*)<\/path>/g)) {
+      if (node[2] !== path) continue;
+      const attributes = Object.fromEntries([...node[1].matchAll(/([a-z-]+)="([^"]*)"/g)].map(match => [match[1], match[2]]));
+      if (attributes.action !== "A" && attributes.action !== "R") continue;
+      return {revision: entry[1], action: attributes.action, from: attributes["copyfrom-path"] ?? null, fromRev: attributes["copyfrom-rev"] ?? null};
+    }
+  }
+  return null;
+}
+
 export type Archive199Side = "git" | "svn";
 export type Archive199Observation = {
   pairId: string;
@@ -117,7 +135,7 @@ function required(name: string): string {
   return value;
 }
 
-function safe(value: string, label: string): string {
+export function safe(value: string, label: string): string {
   if (!/^[A-Za-z0-9][A-Za-z0-9._/-]{0,80}$/.test(value)) {
     throw new Error(`unsafe ${label}`);
   }
@@ -1274,6 +1292,66 @@ svn commit --non-interactive --username ${user} --password "${password}" -m "lab
     const committed = output.match(/^Committed revision ([0-9]+)\.$/m);
     if (!committed) throw new Error("SVN commit did not return a committed revision");
     return committed[1];
+  }
+
+  /// The node at `<repository>/<path>` in HEAD: the revision that made it, with
+  /// its action and copy source, as `svn log --stop-on-copy` reports it. Null
+  /// when HEAD has no such path.
+  async svnCopyOrigin(pair: Pair, path: string): Promise<CopyOrigin | null> {
+    const rel = safeRelativePath(path);
+    const output = await this.observer(`
+set -eu
+export LC_ALL=C
+url=${pair.svnUrl}/${rel}
+err=$(mktemp)
+trap 'rm -f "$err"' EXIT
+if ! svn info --non-interactive --config-dir "$HOME/.svn" --username svc-sync --password "$SVN_PASSWORD" "$url" >/dev/null 2>"$err"; then
+  if grep -Eq 'W170000|E170000|E200009' "$err"; then printf 'LAB_ABSENT\n'; exit 0; fi
+  cat "$err" >&2; exit 1
+fi
+svn log --xml -v --stop-on-copy --non-interactive --config-dir "$HOME/.svn" --username svc-sync --password "$SVN_PASSWORD" "$url"
+`);
+    if (output.trim() === "LAB_ABSENT") return null;
+    return copyOrigin(output, `/${rel}`);
+  }
+
+  /// The revision that last changed `<repository>/<path>`, or null when HEAD has no such path.
+  async svnLastChanged(pair: Pair, path: string): Promise<string | null> {
+    const rel = safeRelativePath(path);
+    const output = (await this.observer(`
+set -eu
+export LC_ALL=C
+err=$(mktemp)
+trap 'rm -f "$err"' EXIT
+if ! svn info --show-item last-changed-revision --non-interactive --config-dir "$HOME/.svn" --username svc-sync --password "$SVN_PASSWORD" ${pair.svnUrl}/${rel} 2>"$err"; then
+  if grep -Eq 'W170000|E170000|E200009' "$err"; then printf 'LAB_ABSENT\n'; exit 0; fi
+  cat "$err" >&2; exit 1
+fi
+`)).trim();
+    if (output === "LAB_ABSENT") return null;
+    if (!/^[0-9]+$/.test(output)) throw new Error(`cannot read the last changed revision of ${rel}`);
+    return output;
+  }
+
+  /// A copy made by a person in SVN, outside RepoSync: `from` to `to`, once.
+  async svnCopyByHand(pair: Pair, from: string, to: string): Promise<void> {
+    const source = safeRelativePath(from);
+    const target = safeRelativePath(to);
+    await this.observer(`
+set -eu
+export LC_ALL=C
+if ! svn info --non-interactive --config-dir "$HOME/.svn" --username svc-sync --password "$SVN_PASSWORD" ${pair.svnUrl}/${target} >/dev/null 2>&1; then
+  svn copy --non-interactive --config-dir "$HOME/.svn" --username svc-sync --password "$SVN_PASSWORD" \
+    --parents -m "hand-made ${target}" ${pair.svnUrl}/${source} ${pair.svnUrl}/${target}
+fi
+`);
+  }
+
+  /// The SVN revision RepoSync mapped a Git commit of this pair to, or null.
+  async mappedSvnRevision(pair: Pair, sha: string): Promise<string | null> {
+    if (!/^[0-9a-f]{40,64}$/.test(sha)) throw new Error("invalid Git commit");
+    const rows = await this.sqlRows(`SELECT svn_rev FROM sync_records WHERE repo_id='${safe(pair.id, "repo id")}' AND git_sha='${sha}' AND status='applied' AND svn_rev IS NOT NULL ORDER BY synced_at DESC LIMIT 1;`);
+    return rows.length === 1 ? String(rows[0].svn_rev) : null;
   }
 
   async svnRevisionLog(pair: Pair, revision: string): Promise<string> {

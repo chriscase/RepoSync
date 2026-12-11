@@ -630,11 +630,11 @@
       "title": "Create, delete, or move a Git tag. Pair refresh fetch uses --no-tags",
       "suite": "full",
       "disposition": "execute",
-      "supports_workflow": false,
+      "supports_workflow": true,
       "r_criteria": [
         "R01"
       ],
-      "contract": "NOT_IMPLEMENTED",
+      "contract": "SUPPORTED",
       "mode": "team",
       "audit_evidence": "NOT_RUN"
     },

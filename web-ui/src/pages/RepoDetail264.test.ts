@@ -140,13 +140,13 @@ describe('page regions on /repos/:id', () => {
     seed({ repo: repo(), status: status({}, 'paused'), records: [record] });
     const found = regions(renderPage('/repos/r1?section=activity'));
     expect(found.map(item => item.name)).toEqual([
-      'head', 'head', 'status-line', 'svn', 'git', 'credentials', 'sync', 'about', 'paused', 'status', 'status', 'import',
+      'head', 'head', 'status-line', 'svn', 'git', 'credentials', 'sync', 'tags', 'about', 'paused', 'status', 'status', 'import',
       'records', 'commit-map', 'audit', 'pairs', 'server', 'stop-remove',
     ]);
     const sections = Object.fromEntries(found.map(item => [item.name, item.sections]));
     expect(sections).toEqual({
       head: EVERY, 'status-line': EVERY, svn: 'settings', git: 'settings', credentials: 'settings', sync: 'settings',
-      about: 'settings', paused: 'overview', status: 'overview', import: 'overview operations', records: 'overview activity',
+      tags: 'settings', about: 'settings', paused: 'overview', status: 'overview', import: 'overview operations', records: 'overview activity',
       'commit-map': 'activity', audit: 'activity', pairs: 'overview branches', server: 'overview', 'stop-remove': 'settings',
     });
     expect(found.filter(item => item.derived).map(item => item.name)).toEqual(['status-line', 'credentials']);

@@ -435,12 +435,53 @@ static MIGRATIONS: &[(u32, &str, &str)] = &[
          WHERE action LIKE 'login\_%' ESCAPE '\' OR action LIKE 'ldap\_%' ESCAPE '\';
         "#,
     ),
+    (
+        16,
+        "Git tag sync: repositories.sync_tags, svn_tags_path and tag_sync_fingerprint; pair_tags",
+        // The two repository columns are added by [`add_repository_tag_columns`],
+        // which looks first, for the same reason as v15: this migration can be
+        // applied again on the v13 upgrade path.
+        r#"-- repositories.sync_tags, svn_tags_path, tag_sync_fingerprint: see add_repository_tag_columns
+
+        -- One row for each Git tag name of a pair that tag sync has seen:
+        -- the SVN copy the engine created for it (svn_path and
+        -- svn_revision_created, both set or both NULL; only a row with them
+        -- set is the engine's own copy), the tag it waits for or holds with a
+        -- reason, and an SVN write in flight (intent_*). The intent is
+        -- written before the SVN write and cleared when it is confirmed, so
+        -- a crash between the two is settled from SVN at the next cycle.
+        CREATE TABLE IF NOT EXISTS pair_tags (
+            repo_id                   TEXT NOT NULL,
+            name                      TEXT NOT NULL,
+            git_target_sha            TEXT,
+            svn_path                  TEXT,
+            svn_revision_created      INTEGER,
+            svn_source_revision       INTEGER,
+            svn_copy_git_sha          TEXT,
+            state                     TEXT NOT NULL
+                CHECK (state IN ('created', 'waiting', 'held', 'pending')),
+            reason                    TEXT,
+            intent_id                 TEXT,
+            intent_action             TEXT
+                CHECK (intent_action IS NULL OR intent_action IN ('create', 'replace', 'delete')),
+            intent_git_sha            TEXT,
+            intent_svn_path           TEXT,
+            intent_source_revision    INTEGER,
+            intent_pre_write_revision INTEGER,
+            updated_at                TEXT NOT NULL,
+            PRIMARY KEY (repo_id, name),
+            CHECK ((svn_path IS NULL) = (svn_revision_created IS NULL)),
+            CHECK ((intent_id IS NULL) = (intent_action IS NULL)),
+            CHECK ((intent_id IS NULL) = (state != 'pending'))
+        );
+        "#,
+    ),
 ];
 
 /// Operational schema version for ordinary startup. Candidate CopySession
 /// `pair_lineages` / `pair_frontiers` / `pair_outcomes` SQL is not registered
 /// here and must not be applied by [`run_migrations`].
-pub const CURRENT_SCHEMA_VERSION: u32 = 15;
+pub const CURRENT_SCHEMA_VERSION: u32 = 16;
 
 /// Bootstrap verified empty storage inside the startup owner's transaction.
 pub(crate) fn initialize_empty_startup_in_transaction(
@@ -565,7 +606,7 @@ fn repositories_table_has_scope_uuid_column(conn: &Connection) -> Result<bool, D
 }
 
 /// Apply deferred v13 scope identity and any later operational migrations
-/// (v14 canonical lineage, v15 account sign-in source) when startup deferred them for a legacy install.
+/// (v14 canonical lineage, v15 account sign-in source, v16 tag sync) when startup deferred them for a legacy install.
 pub fn ensure_v13_migration(conn: &Connection) -> Result<(), DatabaseError> {
     if get_schema_version(conn)? >= CURRENT_SCHEMA_VERSION {
         return Ok(());
@@ -635,6 +676,12 @@ fn apply_migration_body(conn: &Connection, version: u32, sql: &str) -> Result<()
             detail: e.to_string(),
         })?;
     }
+    if version == 16 {
+        add_repository_tag_columns(conn).map_err(|e| DatabaseError::MigrationFailed {
+            version,
+            detail: e.to_string(),
+        })?;
+    }
     conn.execute_batch(sql)
         .map_err(|e| DatabaseError::MigrationFailed {
             version,
@@ -670,6 +717,33 @@ fn add_users_auth_source(conn: &Connection) -> Result<(), rusqlite::Error> {
                 CHECK (auth_source IN ('local','ldap'));",
         )?;
         backfill_users_auth_source(conn)?;
+    }
+    Ok(())
+}
+
+/// v16: `repositories.sync_tags` (off unless an administrator turns it on),
+/// `repositories.svn_tags_path` (NULL: derived from a standard layout) and
+/// `repositories.tag_sync_fingerprint` (what the last completed tag pass
+/// saw; NULL: none), each unless the column is already there.
+fn add_repository_tag_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let has = |column: &str| -> Result<bool, rusqlite::Error> {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('repositories') WHERE name = ?1)",
+            [column],
+            |row| row.get(0),
+        )
+    };
+    if !has("sync_tags")? {
+        conn.execute_batch(
+            "ALTER TABLE repositories ADD COLUMN sync_tags INTEGER NOT NULL DEFAULT 0
+                CHECK (sync_tags IN (0, 1));",
+        )?;
+    }
+    if !has("svn_tags_path")? {
+        conn.execute_batch("ALTER TABLE repositories ADD COLUMN svn_tags_path TEXT;")?;
+    }
+    if !has("tag_sync_fingerprint")? {
+        conn.execute_batch("ALTER TABLE repositories ADD COLUMN tag_sync_fingerprint TEXT;")?;
     }
     Ok(())
 }
@@ -863,7 +937,7 @@ mod tests {
         .unwrap();
 
         run_migrations(&conn).unwrap();
-        assert_eq!(get_schema_version(&conn).unwrap(), 15);
+        assert_eq!(get_schema_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
         assert!(has_column(&conn));
         // The sign-in entries moved to their own table, in their order,
         // after the backfill read them; everything else stayed.
@@ -919,7 +993,7 @@ mod tests {
 
         // Running again changes nothing.
         run_migrations(&conn).unwrap();
-        assert_eq!(get_schema_version(&conn).unwrap(), 15);
+        assert_eq!(get_schema_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
         assert_eq!(auth_source(&conn, "twomail"), "ldap");
         assert_eq!(authors(&conn, "sign_in_audit"), moved);
 
@@ -932,7 +1006,7 @@ mod tests {
         .unwrap();
         conn.pragma_update(None, "user_version", 14).unwrap();
         run_migrations(&conn).unwrap();
-        assert_eq!(get_schema_version(&conn).unwrap(), 15);
+        assert_eq!(get_schema_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
         assert_eq!(auth_source(&conn, "carol"), "ldap");
         assert_eq!(auth_source(&conn, "twomail"), "ldap");
         assert_eq!(auth_source(&conn, "admin"), "local");
@@ -1053,7 +1127,7 @@ mod tests {
         // What a v14 executable does with this database: the same check,
         // with 14 as the newest version it supports.
         let conn = Connection::open_in_memory().unwrap();
-        run_migrations(&conn).unwrap();
+        run_migrations_up_to(&conn, 15).unwrap();
         let found = get_schema_version(&conn).unwrap();
         assert_eq!(found, 15);
         assert!(
@@ -1069,6 +1143,94 @@ mod tests {
                 if found == CURRENT_SCHEMA_VERSION + 1 && supported == CURRENT_SCHEMA_VERSION
         ));
         assert_eq!(auth_source_default(&conn), "'local'");
+    }
+
+    #[test]
+    fn v15_database_upgrades_to_v16_with_tag_sync_off() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations_up_to(&conn, 15).unwrap();
+        conn.execute(
+            "INSERT INTO repositories (id, name, svn_url, created_at, updated_at)
+             VALUES ('pair', 'pair', 'file:///repo', 't', 't')",
+            [],
+        )
+        .unwrap();
+        let tag_table = |conn: &Connection| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'pair_tags'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(tag_table(&conn), 0);
+
+        run_migrations(&conn).unwrap();
+        assert_eq!(get_schema_version(&conn).unwrap(), 16);
+        assert_eq!(tag_table(&conn), 1);
+        let settings = |conn: &Connection| -> (i64, Option<String>) {
+            conn.query_row(
+                "SELECT sync_tags, svn_tags_path FROM repositories WHERE id = 'pair'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        // An existing pair keeps tag sync off and has no tags path, and no
+        // tag pass has run for it.
+        assert_eq!(settings(&conn), (0, None));
+        let fingerprint: Option<String> = conn
+            .query_row(
+                "SELECT tag_sync_fingerprint FROM repositories WHERE id = 'pair'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(fingerprint, None);
+        assert!(conn
+            .execute(
+                "UPDATE repositories SET sync_tags = 2 WHERE id = 'pair'",
+                []
+            )
+            .is_err());
+        assert!(conn
+            .execute(
+                "INSERT INTO pair_tags (repo_id, name, state, updated_at)
+                 VALUES ('pair', 'v1', 'unknown', 't')",
+                [],
+            )
+            .is_err());
+        // A copy is recorded with its revision, and an intent with its state.
+        assert!(conn
+            .execute(
+                "INSERT INTO pair_tags (repo_id, name, svn_path, state, updated_at)
+                 VALUES ('pair', 'v1', 'tags/v1', 'created', 't')",
+                [],
+            )
+            .is_err());
+        assert!(conn
+            .execute(
+                "INSERT INTO pair_tags (repo_id, name, state, intent_id, intent_action, updated_at)
+                 VALUES ('pair', 'v1', 'held', 'op', 'create', 't')",
+                [],
+            )
+            .is_err());
+
+        // Applied again on the v13 path, v16 keeps what was set since.
+        conn.execute_batch(
+            "UPDATE repositories SET sync_tags = 1, svn_tags_path = 'tags' WHERE id = 'pair';
+             INSERT INTO pair_tags (repo_id, name, svn_path, svn_revision_created, state, updated_at)
+               VALUES ('pair', 'v1', 'tags/v1', 7, 'created', 't');",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 15).unwrap();
+        run_migrations(&conn).unwrap();
+        assert_eq!(get_schema_version(&conn).unwrap(), 16);
+        assert_eq!(settings(&conn), (1, Some("tags".into())));
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pair_tags", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
     }
 
     fn auth_source_default(conn: &Connection) -> String {
@@ -1096,7 +1258,7 @@ mod tests {
         assert_eq!(get_schema_version(&conn).unwrap(), 99);
         let candidate_tables: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM sqlite_schema WHERE name LIKE 'pair_%'",
+                "SELECT COUNT(*) FROM sqlite_schema WHERE name LIKE 'pair_%' AND name <> 'pair_tags'",
                 [],
                 |row| row.get(0),
             )
@@ -1134,7 +1296,7 @@ mod tests {
         assert!(tables.contains(&"canonical_mapping_outcomes".to_string()));
         let candidate_tables: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM sqlite_schema WHERE name LIKE 'pair_%'",
+                "SELECT COUNT(*) FROM sqlite_schema WHERE name LIKE 'pair_%' AND name <> 'pair_tags'",
                 [],
                 |row| row.get(0),
             )

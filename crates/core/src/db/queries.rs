@@ -2248,7 +2248,13 @@ impl Database {
                 conn, repo_id,
             )?;
             crate::db::repo_scope_identity::ensure_repository_removal_ready(conn)?;
-            let tables_with_repo_id = ["sync_records", "commit_map", "conflicts", "audit_log"];
+            let tables_with_repo_id = [
+                "sync_records",
+                "commit_map",
+                "conflicts",
+                "audit_log",
+                "pair_tags",
+            ];
             for table in &tables_with_repo_id {
                 let sql = format!("DELETE FROM {} WHERE repo_id = ?1", table);
                 let n = conn.execute(&sql, params![repo_id])?;

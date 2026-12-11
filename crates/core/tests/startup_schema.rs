@@ -1,5 +1,5 @@
 //! Ordinary startup used by daemon callers: the current operational schema
-//! (v15), no candidate registry. `STARTUP_V14` and `ordinary_startup_stays_v14`
+//! (v16), no candidate registry. `STARTUP_V14` and `ordinary_startup_stays_v14`
 //! are case identifiers kept from the version the case was written at.
 //! `Database::new`/`initialize` stays valid without the data-dir lock; exclusive
 //! owner is `Database::open_with_exclusive_owner` (daemon ordinary startup).
@@ -7,7 +7,7 @@ use reposync_core::db::Database;
 use reposync_core::errors::DatabaseError;
 
 /// The operational schema version, written out so a change of it is seen here.
-const CURRENT: i64 = 15;
+const CURRENT: i64 = 16;
 
 #[test]
 fn ordinary_startup_stays_v14() {
@@ -26,7 +26,7 @@ fn ordinary_startup_stays_v14() {
         assert_eq!(
             db.conn()
                 .query_row(
-                    "SELECT count(*) FROM sqlite_schema WHERE name LIKE 'pair_%'",
+                    "SELECT count(*) FROM sqlite_schema WHERE name LIKE 'pair_%' AND name <> 'pair_tags'",
                     [],
                     |r| r.get::<_, i64>(0)
                 )
