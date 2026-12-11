@@ -285,8 +285,8 @@ for (const fault of ["none", "second-user", "flip", "foreign", "role", "case-row
   });
 }
 
-for (const fault of ["none", "fallthrough", "fallthrough-after", "admin-refused", "outage-admin", "outage-directory", "empty", "body", "second-row", "source",
-  "create", "no-audit", "secret-audit", "no-fallback-audit", "after-outage"]) {
+for (const fault of ["none", "rerun", "fallthrough", "fallthrough-after", "admin-refused", "outage-admin", "outage-directory", "outage-local", "empty", "body",
+  "second-row", "no-flip", "no-change-audit", "create", "reset", "no-audit", "secret-audit", "no-fallback-audit", "after-outage"]) {
   test(`a directory user signs in only with the directory password, local accounts keep theirs: ${fault}`, async () => {
     let passed = false, url = "ldaps://ldap:636", enables = 0;
     const observed: Array<{name: string; data: any}> = [];
@@ -294,6 +294,8 @@ for (const fault of ["none", "fallthrough", "fallthrough-after", "admin-refused"
     const directory = new Map([["alice", "synthetic-alice"], ["samename", "synthetic-samename"]]);
     type Row = {id: string; username: string; auth_source: string; password: string; created: number};
     const rows: Row[] = [{id: "id-admin", username: "admin", auth_source: "local", password: "synthetic-admin", created: 0}];
+    // A later run on the same lab: samename is a directory account already.
+    if (fault === "rerun" || fault === "reset") rows.push({id: "id-samename-old", username: "samename", auth_source: "ldap", password: "an-old-local", created: 1});
     const audit: Array<{id: number; action: string; author: string; details: string}> = [];
     const typed: Array<[string, string]> = [];
     const record = (action: string, author: string, details: Record<string, unknown>) => audit.push({id: audit.length + 1, action, author, details: JSON.stringify(details)});
@@ -317,12 +319,17 @@ for (const fault of ["none", "fallthrough", "fallthrough-after", "admin-refused"
               rows.push(created);
               return ok(created);
             }
-            if (fault !== "source") row.auth_source = "ldap";
+            row.auth_source = "ldap";
             return ok(row);
           }
           if (row && row.password === password) {
             if (fault === "fallthrough" || (fault === "fallthrough-after" && row.auth_source === "ldap")) return ok(row);
             if (fault === "body") return refuse({error: "the directory refused this account"});
+          }
+          // The directory has the name: the account is a directory one now.
+          if (row && row.auth_source === "local" && fault !== "no-flip") {
+            row.auth_source = "ldap";
+            if (fault !== "no-change-audit") record("login_source_changed", username, {from: "local", to: "ldap", cause: "directory_rejected"});
           }
           if (fault !== "no-audit") record("login_refused_directory", username, {reason: "directory_rejected", directory: "rejected", ...(fault === "secret-audit" ? {tried: password} : {})});
           return refuse();
@@ -336,16 +343,27 @@ for (const fault of ["none", "fallthrough", "fallthrough-after", "admin-refused"
         }
         if (row?.auth_source === "ldap") {
           if (fault === "outage-directory" && password === person) return ok(row);
+          if (fault === "outage-local" && password === row.password) return ok(row);
           if (fault !== "no-audit") record("login_refused_directory", username, {reason: "directory_unavailable", directory: state});
         }
         return refuse();
       },
       api: async (method: string, path: string, body: any) => {
         if (method === "POST" && path === "/api/users") {
+          expect(fault).not.toBe("rerun");
           expect(body).toMatchObject({username: "samename", password: "synthetic-local", role: "user"});
           if (fault === "create") return {status: 409, json: {error: "exists"}};
           const row = {id: "id-samename-local", username: "samename", auth_source: "local", password: body.password, created: rows.length};
           rows.push(row);
+          return {status: 200, json: {id: row.id, username: row.username, auth_source: "local"}};
+        }
+        if (method === "PUT" && path === "/api/users/id-samename-old") {
+          expect(body).toEqual({auth_source: "local", password: "synthetic-local", enabled: true});
+          if (fault === "reset") return {status: 409, json: {error: "refused"}};
+          const row = rows.find(item => item.id === "id-samename-old");
+          if (!row) throw new Error("no such row");
+          row.auth_source = "local";
+          row.password = body.password;
           return {status: 200, json: {id: row.id, username: row.username, auth_source: "local"}};
         }
         expect([method, path]).toEqual(["PUT", "/api/admin/ldap"]);
@@ -371,17 +389,20 @@ for (const fault of ["none", "fallthrough", "fallthrough-after", "admin-refused"
       mark: () => {throw new Error("the row must pass or fail");},
     };
     const run = runCase(fake, {id: "LDAP-FALLTHROUGH", title: "fixture", suite: "full", contract: "SUPPORTED"});
-    if (fault === "none") {
+    if (fault === "none" || fault === "rerun") {
       await run;
       expect(passed).toBe(true);
       expect(enables).toBe(2);
       expect(url).toBe("ldaps://ldap:636");
-      // The unreachable directory saw the administrator, samename and alice.
-      expect(typed.filter(([, at]) => at === "ldaps://ldap:639").map(([name]) => name)).toEqual(["admin", "samename", "alice"]);
-      expect(rows.filter(row => row.username === "samename")).toEqual([expect.objectContaining({id: "id-samename-local", auth_source: "ldap"})]);
+      // The reference refusal is a plain wrong password of the local administrator.
+      expect(typed[0]).toEqual(["admin", "ldaps://ldap:636"]);
+      // The unreachable directory saw the administrator, samename twice and alice.
+      expect(typed.filter(([, at]) => at === "ldaps://ldap:639").map(([name]) => name)).toEqual(["admin", "samename", "samename", "alice"]);
+      const id = fault === "rerun" ? "id-samename-old" : "id-samename-local";
+      expect(rows.filter(row => row.username === "samename")).toEqual([expect.objectContaining({id, auth_source: "ldap"})]);
       expect(observed).toHaveLength(1);
       expect(observed[0].name).toBe("ldap-fallthrough");
-      expect(observed[0].data.same_name).toMatchObject({before: "local", after: "ldap"});
+      expect(observed[0].data.same_name).toMatchObject({before: "local", after: "ldap", reused: fault === "rerun"});
     } else {
       await expect(run).rejects.toThrow();
       expect(passed).toBe(false);
@@ -391,6 +412,19 @@ for (const fault of ["none", "fallthrough", "fallthrough-after", "admin-refused"
     }
   });
 }
+
+test("the fallthrough row reports a gap, not a failure, on a run prepared before samename existed", async () => {
+  let reason = "";
+  const fake: any = {
+    samenamePassword: "",
+    enableLdap: async () => {},
+    gap: (text: string) => {reason = text;},
+    pass: () => {throw new Error("must not PASS");},
+    login: async () => {throw new Error("nothing is tried without the secret");},
+  };
+  await runCase(fake, {id: "LDAP-FALLTHROUGH", title: "fixture", suite: "full", contract: "SUPPORTED"});
+  expect(reason).toContain("SAMENAME_PASSWORD");
+});
 
 test("the catalog states the decided contracts of the duplicate or missing LDAP attribute and fallthrough rows", () => {
   const rows = (catalog as {operations: Array<{id: string; contract: string; supports_workflow: boolean}>}).operations;

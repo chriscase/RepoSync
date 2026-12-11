@@ -107,16 +107,23 @@ type SignInRow = {id: string; username: string; auth_source: string};
 type SignInAudit = {action: string; author: string; details: Record<string, unknown>};
 
 // LDAP-FALLTHROUGH (issue #415): a user the directory knows signs in with the
-// directory password only. The seed's `samename` entry gets a local row of the
-// same name with another (local) password before it ever signs in through the
-// directory. Passes only when the directory password signs alice and samename
-// in, the local password of samename is refused before and after its first
-// directory sign-in with the same body as an ordinary wrong password, the
-// local administrator signs in locally while the directory is enabled and
-// while it is unreachable, directory accounts are refused while it is
-// unreachable, an empty password is refused, and each decision is in the audit
-// log without a password in it.
+// directory password only. The seed's `samename` entry has a local account of
+// the same name with another (local) password, as an upgrade from an earlier
+// version can leave one. Passes only when the directory password signs alice
+// and samename in; the local password of samename is refused at the first
+// contact (which makes the account a directory account), during an outage
+// after that contact, and after it, each time with the same body as a plain
+// wrong password of a local-only account; the local administrator signs in
+// locally while the directory is enabled and while it is unreachable;
+// directory accounts are refused while it is unreachable; an empty password
+// is refused; and each decision is in the audit log without a password in it.
+// The case can run again on the same lab: an existing samename account is
+// made local again with the local password through the users API.
 async function ldapFallthrough(lab: Lab): Promise<void> {
+  if (!lab.samenamePassword) {
+    lab.gap("SAMENAME_PASSWORD is not set for this run; `scripts/acceptance-lab.sh prepare` adds it to secrets.env, and a directory seeded before it has no samename entry");
+    return;
+  }
   const secrets = [lab.alicePassword, lab.samenamePassword, lab.localPassword, lab.adminPassword];
   const accounts = async (name: string): Promise<SignInRow[]> => {
     if (!/^[a-z]+$/.test(name)) throw new Error("invalid account name");
@@ -158,11 +165,12 @@ async function ldapFallthrough(lab: Lab): Promise<void> {
     } catch (error) {
       throw new Error(`${step}: ${(error as Error).message}`);
     }
-    if (JSON.stringify(result.json) !== reference) throw new Error(`${step}: the refusal differs from an ordinary wrong password: ${JSON.stringify(result.json)}`);
+    if (JSON.stringify(result.json) !== reference) throw new Error(`${step}: the refusal differs from a plain wrong password: ${JSON.stringify(result.json)}`);
   };
 
-  // The ordinary wrong-password answer every refusal must match.
-  const wrong = await lab.login("alice", `${lab.alicePassword}-wrong`);
+  // The answer to a plain wrong password of a local-only account: every
+  // refusal below must match it.
+  const wrong = await lab.login(lab.adminUser, `${lab.adminPassword}-wrong`);
   assertAuthRefusal(wrong);
   const reference = JSON.stringify(wrong.json);
 
@@ -177,32 +185,56 @@ async function ldapFallthrough(lab: Lab): Promise<void> {
   if (admin.auth_source !== "local") throw new Error(`local administrator answered auth_source=${admin.auth_source}`);
   expectAudit(await auditSince(mark), "login_local_fallback", lab.adminUser, "directory", "not_found", "local administrator");
 
-  // (b) A local row named like a directory user, with its own local password.
-  const created = await lab.api("POST", "/api/users", {
-    username: "samename", display_name: "Same Name (local)", email: "samename.local@lab.invalid",
-    password: lab.localPassword, role: "user",
-  });
-  if (created.status !== 200) throw new Error(`creating the local samename account answered ${created.status}; the row needs a fresh lab`);
+  // (b) A local account named like a directory user, with its own local
+  // password: created on a fresh lab, made local again on a later run.
+  const existing = await accounts("samename");
+  if (existing.length > 1) throw new Error(`more than one samename account: ${JSON.stringify(existing)}`);
+  if (existing.length === 0) {
+    const created = await lab.api("POST", "/api/users", {
+      username: "samename", display_name: "Same Name (local)", email: "samename.local@lab.invalid",
+      password: lab.localPassword, role: "user",
+    });
+    if (created.status !== 200) throw new Error(`creating the local samename account answered ${created.status}`);
+  } else {
+    const local = existing[0].auth_source === "ldap"
+      ? {auth_source: "local", password: lab.localPassword, enabled: true}
+      : {password: lab.localPassword, enabled: true};
+    const reset = await lab.api("PUT", `/api/users/${existing[0].id}`, local);
+    if (reset.status !== 200) throw new Error(`making the existing samename account local again answered ${reset.status}`);
+  }
   const local = await one("samename", "local", "local samename account");
+
+  // First contact: the directory has samename and refuses the local
+  // password. From now on the account is a directory account.
   mark = await lastAudit();
-  await refused("samename", lab.localPassword, reference, "local password of a name the directory has");
-  await one("samename", "local", "after the refused local password");
-  expectAudit(await auditSince(mark), "login_refused_directory", "samename", "reason", "directory_rejected", "local password of a name the directory has");
-  const samename = await signIn("samename", lab.samenamePassword, "directory password of samename");
-  if (samename.id !== local.id || samename.auth_source !== "ldap") throw new Error(`samename signed in as ${JSON.stringify(samename)}, expected the existing account ${local.id} as a directory account`);
-  await one("samename", "ldap", "after the directory sign-in of samename");
-  await refused("samename", lab.localPassword, reference, "local password after the directory sign-in");
+  const first = await lab.login("samename", lab.localPassword);
+  if (first.status === 200) {
+    const audit = await auditSince(mark);
+    if (audit.some(entry => entry.action === "login_local_fallback" && entry.author === "samename" && entry.details.directory === "not_found")) {
+      lab.gap("the directory of this run has no samename entry (seeded before SAMENAME_PASSWORD existed); prepare a new run");
+      return;
+    }
+    throw new Error("local password of a name the directory has: signed in");
+  }
+  assertAuthRefusal(first);
+  if (JSON.stringify(first.json) !== reference) throw new Error(`local password of a name the directory has: the refusal differs from a plain wrong password: ${JSON.stringify(first.json)}`);
+  await one("samename", "ldap", "after the first refused local password");
+  const contact = await auditSince(mark);
+  expectAudit(contact, "login_refused_directory", "samename", "reason", "directory_rejected", "local password of a name the directory has");
+  expectAudit(contact, "login_source_changed", "samename", "cause", "directory_rejected", "local password of a name the directory has");
 
   // (e) An empty password is refused.
   await refused("alice", "", reference, "empty password");
 
-  // (d) The directory is unreachable.
+  // (d) The directory is unreachable. samename's local password, which an
+  // outage would have let in before the first contact, stays refused.
   mark = await lastAudit();
   try {
     const saved = await lab.api("PUT", "/api/admin/ldap", {...lab.ldapConfig(), url: UNREACHABLE_DIRECTORY});
     if (saved.status !== 200) throw new Error(`the unreachable directory configuration was rejected (${saved.status})`);
     const outageAdmin = await signIn(lab.adminUser, lab.adminPassword, "local administrator during the outage");
     if (outageAdmin.id !== admin.id) throw new Error("the administrator reached another account during the outage");
+    await refused("samename", lab.localPassword, reference, "local password of samename during the outage");
     await refused("samename", lab.samenamePassword, reference, "directory account during the outage");
     await refused("alice", lab.alicePassword, reference, "directory user during the outage");
   } finally {
@@ -213,18 +245,22 @@ async function ldapFallthrough(lab: Lab): Promise<void> {
   expectAudit(outage, "login_refused_directory", "samename", "reason", "directory_unavailable", "directory account during the outage");
   expectAudit(outage, "login_refused_directory", "alice", "reason", "directory_unavailable", "directory user during the outage");
 
-  // The directory is back: its users sign in again.
+  // The directory is back: its users sign in again, samename into the
+  // account that was local, and its local password stays refused.
   const back = await signIn("alice", lab.alicePassword, "directory user after the outage");
   if (back.id !== alice.id) throw new Error("alice reached another account after the outage");
+  const samename = await signIn("samename", lab.samenamePassword, "directory password of samename");
+  if (samename.id !== local.id || samename.auth_source !== "ldap") throw new Error(`samename signed in as ${JSON.stringify(samename)}, expected the existing account ${local.id} as a directory account`);
+  await refused("samename", lab.localPassword, reference, "local password after the directory sign-in");
 
   lab.observation("ldap-fallthrough", {
     directory_user: {username: "alice", auth_source: "ldap"},
-    same_name: {account_id: local.id, before: "local", after: (await one("samename", "ldap", "closing")).auth_source, local_password: "refused before and after the directory sign-in"},
+    same_name: {account_id: local.id, before: "local", after: (await one("samename", "ldap", "closing")).auth_source, reused: existing.length === 1, local_password: "refused at the first contact, during the outage after it, and after the directory sign-in"},
     local_admin: {username: lab.adminUser, auth_source: admin.auth_source, during_outage: "signed in"},
     outage: {url: UNREACHABLE_DIRECTORY, audit: outage},
     empty_password: "refused",
   });
-  lab.pass("directory password signed alice and samename in; samename's local password was refused before and after; the local administrator signed in with the directory enabled and unreachable; directory accounts were refused while it was unreachable; an empty password was refused; refusals matched an ordinary wrong password");
+  lab.pass("directory password signed alice and samename in; samename's local password was refused at the first contact, during the outage after it and after the directory sign-in; the local administrator signed in with the directory enabled and unreachable; directory accounts were refused while it was unreachable; an empty password was refused; refusals matched a plain wrong local password");
 }
 
 // The exact text Git LFS writes for an object. Anything else is not a pointer.

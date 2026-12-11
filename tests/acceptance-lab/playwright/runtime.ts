@@ -225,7 +225,8 @@ export class Lab {
   readonly nomailPassword = required("NOMAIL_PASSWORD");
   readonly twomailPassword = required("TWOMAIL_PASSWORD");
   // Directory entry that LDAP-FALLTHROUGH also gives a local account of the same name.
-  readonly samenamePassword = required("SAMENAME_PASSWORD");
+  // Optional: a run prepared before it existed has none, and that case reports a gap.
+  readonly samenamePassword = process.env.SAMENAME_PASSWORD || "";
   readonly bindPassword = required("LDAP_BIND_PASSWORD");
   readonly webhookSecret = required("LAB_WEBHOOK_SECRET");
   readonly svnWebhookSecret = required("LAB_SVN_WEBHOOK_SECRET");
