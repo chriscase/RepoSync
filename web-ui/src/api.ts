@@ -293,6 +293,8 @@ export interface UpdateUserRequest {
   enabled?: boolean;
   password?: string;
   current_password?: string;
+  /** Administrators only. 'local' needs `password`, the account's new local password. */
+  auth_source?: 'local' | 'ldap';
 }
 
 export interface StoreCredentialRequest {

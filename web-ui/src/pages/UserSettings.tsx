@@ -546,9 +546,12 @@ function ProfileSection({ user }: { user: User }) {
 
       {/* Change Password - local users only */}
       {directoryAccount && (
-        <p className="mt-8 pt-6 border-t border-gray-700 text-sm text-gray-400">
-          This account signs in with the directory password. Change it in the directory; no password is kept here.
-        </p>
+        <div className="mt-8 pt-6 border-t border-gray-700">
+          <h3 className="rs-heading text-lg font-semibold text-gray-100 mb-4">{t('account.directoryPassword')}</h3>
+          <p className="text-sm text-gray-400">
+            This account signs in with the directory password. Change it in the directory; no password is kept here.
+          </p>
+        </div>
       )}
       {!isLdap && !directoryAccount && (
         <div className="mt-8 pt-6 border-t border-gray-700">

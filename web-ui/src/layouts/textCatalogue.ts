@@ -78,6 +78,8 @@ export const TEXT_CATALOGUE = entries({
   // My account (pages/UserSettings.tsx). The “Change Password” button is not an entry.
   'account.profile': { existing: 'My Profile', plain: 'My profile' },
   'account.changePassword': { existing: 'Change Password', plain: 'Change password' },
+  // Shown instead of “Change Password” for an account that signs in with the directory password.
+  'account.directoryPassword': { existing: 'Directory Password', plain: 'Directory password' },
   'account.credentials': { existing: 'My Credentials', plain: 'My credentials' },
   'account.credential.svnPassword': { existing: 'SVN Password', plain: 'SVN password' },
   'account.credential.svnToken': { existing: 'SVN Token', plain: 'SVN token' },

@@ -5,7 +5,7 @@ import { LoadingSpinner } from '../components/LoadingSpinner';
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, type User, type CreateUserRequest } from '../api';
-import { getStoredUser, signInSourceHint, signInSourceLabel } from '../utils/auth';
+import { getStoredUser, signInSourceChange, signInSourceHint, signInSourceLabel } from '../utils/auth';
 import { ConfirmModal } from '../components/ConfirmModal';
 
 // ---------------------------------------------------------------------------
@@ -147,16 +147,24 @@ interface EditUserModalProps {
   onUpdated: () => void;
 }
 
-function EditUserModal({ user, onClose, onUpdated }: EditUserModalProps) {
+export function EditUserModal({ user, onClose, onUpdated }: EditUserModalProps) {
   const fieldId = useId();
   const [displayName, setDisplayName] = useState(user.display_name);
   const [email, setEmail] = useState(user.email);
   const [role, setRole] = useState(user.role);
   const [enabled, setEnabled] = useState(user.enabled);
+  const [source, setSource] = useState<'local' | 'ldap'>(user.auth_source === 'ldap' ? 'ldap' : 'local');
+  const [newPassword, setNewPassword] = useState('');
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
+  const makingLocal = user.auth_source === 'ldap' && source === 'local';
 
   const handleSubmit = async () => {
+    const sourceChange = signInSourceChange(user, source, newPassword);
+    if (!sourceChange.ok) {
+      setError(sourceChange.error);
+      return;
+    }
     setSaving(true);
     setError('');
     try {
@@ -165,6 +173,7 @@ function EditUserModal({ user, onClose, onUpdated }: EditUserModalProps) {
         email,
         role,
         enabled,
+        ...sourceChange.change,
       });
       onUpdated();
       onClose();
@@ -216,6 +225,34 @@ function EditUserModal({ user, onClose, onUpdated }: EditUserModalProps) {
               <option value="admin">Admin</option>
             </select>
           </div>
+          <div>
+            <label className="block text-sm font-medium text-gray-400 mb-1" htmlFor={`${fieldId}-source`}>Sign-in</label>
+            <select
+              value={source}
+              onChange={(e) => setSource(e.target.value === 'ldap' ? 'ldap' : 'local')}
+              className="rs-in w-full px-3 py-2 border border-gray-600 bg-gray-700 text-gray-100 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm" id={`${fieldId}-source`} aria-describedby={`${fieldId}-source-hint`}
+            >
+              <option value="local">Local</option>
+              <option value="ldap">Directory</option>
+            </select>
+            <p className="mt-1 text-xs text-gray-400" id={`${fieldId}-source-hint`}>
+              {source === 'ldap'
+                ? 'Signs in with the directory password only. Any local password is no longer used.'
+                : 'Signs in with the password stored here, also while the directory is unreachable.'}
+            </p>
+          </div>
+          {makingLocal && (
+            <div>
+              <label className="block text-sm font-medium text-gray-400 mb-1" htmlFor={`${fieldId}-new-password`}>New local password</label>
+              <input
+                type="password"
+                autoComplete="new-password"
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                className="rs-in w-full px-3 py-2 border border-gray-600 bg-gray-700 text-gray-100 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm" id={`${fieldId}-new-password`} aria-describedby={error ? `${fieldId}-error` : undefined}
+              />
+            </div>
+          )}
           <div className="flex items-center gap-3">
             <input
               type="checkbox"
