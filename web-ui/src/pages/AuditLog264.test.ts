@@ -10,6 +10,7 @@ import { renderAuditEvent } from '../components/ActivityEventRenderers';
 import {
   AUDIT_ACTION_GROUPS,
   AUDIT_REPOSITORY_NOT_RECORDED,
+  SIGN_IN_ACTION_GROUPS,
   auditEntryToActivityEvent,
   auditListState,
   auditOutcomeWord,
@@ -243,5 +244,49 @@ describe('#264 stream entries carry the repository and a visible failure word', 
   });
   it('shows an unreadable timestamp as it was received instead of a fabricated age', () => {
     expect(render(entry({ created_at: 'not-a-time' }))).toContain('>not-a-time</span>');
+  });
+});
+
+describe('sign-in log: administrators read it apart from the synchronization history', () => {
+  const signInEntry = (over: Partial<AuditEntry> = {}) => entry({ repo_id: null, action: 'login_refused_directory', direction: null, svn_rev: null, git_sha: null, author: 'bob', details: '{"reason":"directory_rejected"}', ...over });
+  it('the address chooses the sign-in log, and the page reads /api/audit/sign-in', async () => {
+    expect(auditFilters(new URLSearchParams('log=sign-in')).log).toBe('sign-in');
+    expect(auditFilters(new URLSearchParams('log=other')).log).toBeUndefined();
+    expect(auditFilters(new URLSearchParams('')).log).toBeUndefined();
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify(auditPage([signInEntry()]))));
+    await api.getAuditLog(50, 1, undefined, undefined, 'login_refused_directory', 'sign-in');
+    const url = new URL(fetchMock.mock.calls[0][0], 'http://fixture');
+    expect(url.pathname).toBe('/api/audit/sign-in');
+    expect(Object.fromEntries(url.searchParams)).toEqual({ limit: '50', page: '1', action: 'login_refused_directory' });
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify(auditPage([entry()]))));
+    await api.getAuditLog(50, 1);
+    expect(new URL(fetchMock.mock.calls[1][0], 'http://fixture').pathname).toBe('/api/audit');
+  });
+  it('an administrator chooses the log; the sign-in log lists its own actions and no repository filter', () => {
+    seed('/audit?log=sign-in', auditPage([signInEntry()]));
+    const html = renderPage('/audit?log=sign-in');
+    const log = selectFor(html, 'Log');
+    expect(log).toContain('<option value="">Synchronization</option>');
+    expect(log).toContain('<option value="sign-in" selected="">Sign-in</option>');
+    expect(html).not.toContain('aria-label="Repository filter"');
+    const actions = selectFor(html, 'Action filter');
+    expect(actions).toContain('<option value="login_refused_directory">Sign-ins Refused</option>');
+    expect(actions).not.toContain('value="sync_cycle"');
+    expect(html).toContain('Showing 1 of 1 matching entries');
+    expect(isListedAuditAction('login_source_kept', SIGN_IN_ACTION_GROUPS)).toBe(true);
+    expect(isListedAuditAction('login_source_kept')).toBe(false);
+    // The synchronization history is the default, with the repository filter.
+    seed('/audit', auditPage([entry()]));
+    const history = renderPage('/audit');
+    expect(selectFor(history, 'Log')).toContain('<option value="" selected="">Synchronization</option>');
+    expect(history).toContain('aria-label="Repository filter"');
+  });
+  it('anyone else sees no log choice, and the address cannot choose the sign-in log', () => {
+    localStorage.setItem('user', '{"id":"carol","role":"viewer"}');
+    seed('/audit', auditPage([entry()]));
+    const html = renderPage('/audit?log=sign-in');
+    expect(html).not.toContain('aria-label="Log"');
+    expect(html).toContain('aria-label="Repository filter"');
+    expect(html).toContain('Showing 1 of 1 matching entries');
   });
 });

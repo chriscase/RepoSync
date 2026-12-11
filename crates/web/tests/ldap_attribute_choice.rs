@@ -44,9 +44,9 @@ fn login(
 }
 
 fn choices(db: &Database) -> Vec<serde_json::Value> {
-    let mut rows = db
-        .list_audit_log_by_action("ldap_attribute_choice", 100)
-        .expect("audit");
+    let (mut rows, _) = db
+        .list_sign_in_audit(None, Some("ldap_attribute_choice"), 100, 0)
+        .expect("sign-in log");
     rows.reverse();
     rows.into_iter()
         .map(|row| {

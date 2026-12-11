@@ -1,7 +1,8 @@
 import type { AuditListResponse, ConflictPage } from './api';
 
 export interface ConflictFilters {page:number;perPage:number;repoId?:string;status?:string;error?:string}
-export interface AuditFilters {page:number;perPage:number;repoId?:string;success?:boolean;action?:string;error?:string}
+/** `log: 'sign-in'` reads the sign-in log (/api/audit/sign-in, administrators only) instead of the synchronization history. */
+export interface AuditFilters {page:number;perPage:number;repoId?:string;success?:boolean;action?:string;log?:'sign-in';error?:string}
 function scope(params:URLSearchParams) {
   const raw=params.get('page');const page=raw ? Number(raw):1;
   const valid=(!raw || /^[1-9][0-9]*$/.test(raw)) && Number.isSafeInteger(page) && page<=0xffffffff;
@@ -12,6 +13,7 @@ export function conflictFilters(params:URLSearchParams):ConflictFilters {return 
 export function auditFilters(params:URLSearchParams):AuditFilters {
   const raw=params.get('success');const base=scope(params);
   return {...base,perPage:50,success:raw==='true' ? true:raw==='false' ? false:undefined,action:params.get('action') || undefined,
+    ...(params.get('log')==='sign-in' ? {log:'sign-in' as const}:{}),
     error:base.error || (raw!==null && raw!=='' && raw!=='true' && raw!=='false' ? 'Invalid success filter. Choose all, success or failures.':undefined)};
 }
 /** One URL update resets the page before a changed scope/filter can be requested. */

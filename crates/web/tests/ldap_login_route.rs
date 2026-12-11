@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use reposync_core::config::{AppConfig, IdentityConfig};
+use reposync_core::db::queries::AccessUpdate;
 use reposync_core::db::Database;
 use reposync_core::git::GitClient;
 use reposync_core::identity::IdentityMapper;
@@ -223,12 +224,12 @@ impl Server {
         self.user(name).map(|user| user.auth_source)
     }
 
-    /// Audit entries of one action, oldest first, as `(author, details)`.
+    /// Sign-in log entries of one action, oldest first, as `(author, details)`.
     fn audit(&self, action: &str) -> Vec<(String, Value)> {
-        let mut rows = self
+        let (mut rows, _) = self
             .state
             .db
-            .list_audit_log_by_action(action, 100)
+            .list_sign_in_audit(None, Some(action), 100, 0)
             .expect("audit");
         rows.reverse();
         rows.into_iter()
@@ -242,9 +243,17 @@ impl Server {
             .collect()
     }
 
-    /// Nothing the audit log holds contains any of the passwords used here.
+    /// Nothing the audit and sign-in logs hold contains any of the
+    /// passwords used here.
     fn assert_no_password_in_audit(&self) {
-        let rows = self.state.db.list_audit_log(1000, 0).expect("audit");
+        let mut rows = self.state.db.list_audit_log(1000, 0).expect("audit");
+        rows.extend(
+            self.state
+                .db
+                .list_sign_in_audit(None, None, 1000, 0)
+                .expect("sign-in log")
+                .0,
+        );
         for row in rows {
             let text = format!(
                 "{} {} {}",
@@ -908,7 +917,12 @@ async fn an_administrator_makes_a_directory_account_local_with_a_new_password() 
         .await;
     assert_eq!(status, 200);
     assert_eq!(server.login("bob", "bob-newer-local-password").await.0, 200);
-    let audit = server.state.db.list_audit_log(1000, 0).unwrap();
+    server.assert_no_password_in_audit();
+    let (audit, _) = server
+        .state
+        .db
+        .list_sign_in_audit(None, None, 1000, 0)
+        .unwrap();
     assert!(audit.iter().all(|row| !row
         .details
         .as_deref()
@@ -941,7 +955,8 @@ async fn directory_sign_in_is_not_switched_off_while_no_local_administrator_exis
     server
         .state
         .db
-        .update_user(&admin_id, "admin", "admin@local.invalid", "admin", false)
+        .conn()
+        .execute("UPDATE users SET enabled = 0 WHERE id = ?1", [&admin_id])
         .unwrap();
 
     let off = json!({
@@ -1262,7 +1277,7 @@ async fn an_administrator_makes_a_local_account_a_directory_account() {
 }
 
 #[tokio::test]
-async fn only_administrators_read_the_sign_in_entries_of_the_audit_log() {
+async fn only_administrators_read_the_sign_in_log() {
     let server = Server::start().await;
     let directory = FakeDirectory::start(people()).await;
     server.enable_directory(&directory, true);
@@ -1279,12 +1294,13 @@ async fn only_administrators_read_the_sign_in_entries_of_the_audit_log() {
     let carol = server.token("carol", "carol-local-password").await;
     let alice = server.token("alice", ALICE_DIRECTORY).await;
     let admin = server.token("admin", ADMIN_LOCAL).await;
-    // And one synchronization entry.
-    server
+    // And one synchronization entry, the first of its log.
+    let sync = server
         .state
         .db
         .insert_audit_log("sync_cycle", None, None, None, None, Some("ok"), true)
         .unwrap();
+    assert_eq!(sync, 1, "sign-in entries take no id of the audit log");
 
     let actions = |body: &Value| -> Vec<String> {
         body["entries"]
@@ -1294,26 +1310,54 @@ async fn only_administrators_read_the_sign_in_entries_of_the_audit_log() {
             .map(|entry| entry["action"].as_str().unwrap().to_string())
             .collect()
     };
-    let (status, body) = server.api("GET", "/api/audit", &admin, None).await;
+    let (status, body) = server.api("GET", "/api/audit/sign-in", &admin, None).await;
     assert_eq!(status, 200, "{body}");
     let seen = actions(&body);
     for action in [
         "login_refused_directory",
         "login_source_changed",
         "login_local_fallback",
-        "sync_cycle",
     ] {
         assert!(
             seen.iter().any(|a| a == action),
             "admin sees {action}: {seen:?}"
         );
     }
+    assert!(!seen.iter().any(|a| a == "sync_cycle"), "{seen:?}");
+    assert!(body["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|entry| entry["repo_id"].is_null() && entry["success"] == true));
+    let (status, body) = server
+        .api(
+            "GET",
+            "/api/audit/sign-in?action=login_refused_directory&limit=1&page=1",
+            &admin,
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(actions(&body), vec!["login_refused_directory".to_string()]);
+    assert_eq!(body["total"], 1, "{body}");
+    let (status, body) = server
+        .api("GET", "/api/audit/sign-in?repo_id=A", &admin, None)
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(body["total"], 0, "sign-in entries belong to no repository");
+    // The audit log is the synchronization history, for administrators too.
+    let (status, body) = server.api("GET", "/api/audit", &admin, None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(actions(&body), vec!["sync_cycle".to_string()]);
 
     for token in [&carol, &alice] {
+        let (status, body) = server.api("GET", "/api/audit/sign-in", token, None).await;
+        assert_eq!(status, 403, "{body}");
+        assert!(!body.to_string().contains("bob"), "{body}");
         let (status, body) = server.api("GET", "/api/audit", token, None).await;
         assert_eq!(status, 200, "{body}");
         assert_eq!(actions(&body), vec!["sync_cycle".to_string()]);
-        assert_eq!(body["total"], 1, "the total counts what may be listed");
+        assert_eq!(body["total"], 1);
         assert!(!body.to_string().contains("bob"), "{body}");
         // Asking for a sign-in action by name gives nothing either.
         for action in [
@@ -1363,7 +1407,13 @@ async fn every_refusal_answers_the_same_after_exactly_one_password_comparison() 
     server
         .state
         .db
-        .update_user(&dave_id, "dave", "dave@local.invalid", "user", false)
+        .set_user_access(
+            &dave_id,
+            &AccessUpdate {
+                enabled: Some(false),
+                ..AccessUpdate::default()
+            },
+        )
         .unwrap();
     server.add_user(
         "erin",
@@ -1431,6 +1481,7 @@ async fn a_non_administrator_sees_nothing_move_when_someone_signs_in_wrongly() {
         "user",
     );
     server.add_user("bob", Some(BOB_LOCAL), AuthSource::Local, "user");
+    server.add_user("dan", Some("dan-local-password"), AuthSource::Local, "user");
     server
         .state
         .db
@@ -1438,6 +1489,9 @@ async fn a_non_administrator_sees_nothing_move_when_someone_signs_in_wrongly() {
         .unwrap();
     let carol = server.token("carol", "carol-local-password").await;
 
+    // Everything carol can read that a sign-in could move: the error
+    // count, its time and acknowledgement boundary, and the whole audit
+    // list with its ids and total.
     let view = || async {
         let (status, body) = server.api("GET", "/api/status", &carol, None).await;
         assert_eq!(status, 200, "{body}");
@@ -1450,29 +1504,76 @@ async fn a_non_administrator_sees_nothing_move_when_someone_signs_in_wrongly() {
             "audit": audit,
         })
     };
-    let before = view().await;
+    let mut before = view().await;
     assert_eq!(before["total_errors"], 1);
+    let mut last_id = before["audit"]["entries"][0]["id"].as_i64().unwrap();
 
-    // An unknown name, a local account, a stored directory account, and a
-    // local account the directory has (which becomes a directory account
-    // and writes two entries), then the directory down.
-    for (name, password) in [
-        ("nobody", "wrong-password"),
-        ("admin", "wrong-password"),
-        ("erin", "wrong-password"),
-        ("bob", "wrong-password"),
-        ("BOB", BOB_LOCAL),
-    ] {
-        assert_eq!(server.login(name, password).await.0, 401);
-        assert_eq!(view().await, before, "after {name}");
+    // After an attempt nothing moved; a synchronization entry written next
+    // takes the very next id, so no gap tells that the attempt wrote
+    // anything, and the list is the one before with that entry on top.
+    let attempt =
+        |name: &'static str, password: &'static str, step: &'static str, before: Value| {
+            let server = &server;
+            let view = &view;
+            async move {
+                assert_eq!(server.login(name, password).await.0, 401, "{step}");
+                assert_eq!(view().await, before, "{step}: the attempt moved something");
+                let id = server
+                    .state
+                    .db
+                    .insert_audit_log("sync_cycle", None, None, None, None, Some(step), true)
+                    .unwrap();
+                let after = view().await;
+                let mut expected = before.clone();
+                let entries = expected["audit"]["entries"].as_array_mut().unwrap();
+                entries.insert(0, after["audit"]["entries"][0].clone());
+                expected["audit"]["total"] = json!(entries.len());
+                expected["through_id"] = json!(id.to_string());
+                assert_eq!(after, expected, "{step}");
+                assert_eq!(after["audit"]["entries"][0]["details"], step);
+                (after, id)
+            }
+        };
+    let classes: [(&str, &str, &str); 7] = [
+        ("nobody", "wrong-password", "unknown name"),
+        (
+            "admin",
+            "wrong-password",
+            "local administrator, wrong password",
+        ),
+        ("erin", "wrong-password", "stored directory account"),
+        // Becomes a directory account: a refusal and a source change.
+        ("bob", "wrong-password", "local account the directory has"),
+        ("BOB", BOB_LOCAL, "case variant of a directory account"),
+        (
+            "Dan",
+            "dan-local-password",
+            "case variant of a local account",
+        ),
+        ("nobody", "", "empty password"),
+    ];
+    for (name, password, step) in classes {
+        let (after, id) = attempt(name, password, step, before.clone()).await;
+        assert_eq!(id, last_id + 1, "{step}: no gap");
+        last_id = id;
+        before = after;
     }
     assert_eq!(server.source("bob"), Some(AuthSource::Ldap));
     directory.stop().await;
-    for name in ["erin", "bob", "nobody"] {
-        assert_eq!(server.login(name, "wrong-password").await.0, 401);
-        assert_eq!(view().await, before, "directory down, after {name}");
+    for (name, step) in [
+        ("erin", "directory down: directory account"),
+        ("bob", "directory down: account made a directory one"),
+        ("admin", "directory down: local administrator"),
+        ("nobody", "directory down: unknown name"),
+    ] {
+        let (after, id) = attempt(name, "wrong-password", step, before.clone()).await;
+        assert_eq!(id, last_id + 1, "{step}: no gap");
+        last_id = id;
+        before = after;
     }
+    assert_eq!(before["total_errors"], 1);
     assert!(!server.audit("login_refused_directory").is_empty());
+    assert!(!server.audit("login_source_changed").is_empty());
 }
 
 #[tokio::test]
@@ -1518,6 +1619,58 @@ async fn sessions_end_when_an_account_becomes_a_directory_account() {
     assert_eq!(me(bob_local).await, 401);
     assert_eq!(me(bob_directory).await, 200);
     assert_eq!(me(admin).await, 200);
+}
+
+#[tokio::test]
+async fn a_disabled_account_keeps_no_session() {
+    let server = Server::start().await;
+    server.add_user(
+        "carol",
+        Some("carol-local-password"),
+        AuthSource::Local,
+        "user",
+    );
+    server.add_user("dan", Some("dan-local-password"), AuthSource::Local, "user");
+    let admin = server.token("admin", ADMIN_LOCAL).await;
+    let carol = server.token("carol", "carol-local-password").await;
+    let reads = |token: String| {
+        let server = &server;
+        async move {
+            (
+                server.api("GET", "/api/auth/me", &token, None).await.0,
+                server.api("GET", "/api/status", &token, None).await.0,
+            )
+        }
+    };
+    assert_eq!(reads(carol.clone()).await, (200, 200));
+
+    // Disabled by an administrator: the sessions end.
+    let carol_id = server.user("carol").unwrap().id;
+    let (status, _) = server
+        .api("DELETE", &format!("/api/users/{carol_id}"), &admin, None)
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(reads(carol).await, (401, 401));
+
+    // A session left behind for a disabled or a removed account, as an
+    // earlier version could leave it, signs nobody in either.
+    let dan = server.token("dan", "dan-local-password").await;
+    let dan_id = server.user("dan").unwrap().id;
+    server
+        .state
+        .db
+        .conn()
+        .execute("UPDATE users SET enabled = 0 WHERE id = ?1", [&dan_id])
+        .unwrap();
+    assert_eq!(reads(dan.clone()).await, (401, 401));
+    server
+        .state
+        .db
+        .conn()
+        .execute("DELETE FROM users WHERE id = ?1", [&dan_id])
+        .unwrap();
+    assert_eq!(reads(dan).await, (401, 401));
+    assert_eq!(reads(admin).await, (200, 200));
 }
 
 #[tokio::test]

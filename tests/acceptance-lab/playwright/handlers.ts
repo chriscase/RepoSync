@@ -56,7 +56,7 @@ async function ldapDupOrMissingAttr(lab: Lab): Promise<void> {
     return email;
   };
   const choices = async (name: string): Promise<Array<{attribute?: string; values?: number; chosen?: string; reason?: string}>> => {
-    const rows = await lab.sqlRows(`SELECT details FROM audit_log WHERE action='ldap_attribute_choice' AND author='${name}' AND success=1 ORDER BY id;`);
+    const rows = await lab.sqlRows(`SELECT details FROM sign_in_audit WHERE action='ldap_attribute_choice' AND author='${name}' AND success=1 ORDER BY id;`);
     return rows.map(row => JSON.parse(String(row.details)));
   };
 
@@ -137,9 +137,9 @@ async function ldapFallthrough(lab: Lab): Promise<void> {
     }
     return rows[0];
   };
-  const lastAudit = async (): Promise<number> => Number((await lab.sqlRows("SELECT COALESCE(MAX(id),0) AS id FROM audit_log;"))[0]?.id ?? 0);
+  const lastAudit = async (): Promise<number> => Number((await lab.sqlRows("SELECT COALESCE(MAX(id),0) AS id FROM sign_in_audit;"))[0]?.id ?? 0);
   const auditSince = async (since: number): Promise<SignInAudit[]> => {
-    const rows = await lab.sqlRows(`SELECT action,author,details FROM audit_log WHERE id>${since} AND action IN ('login_refused_directory','login_local_fallback','login_source_changed') ORDER BY id;`);
+    const rows = await lab.sqlRows(`SELECT action,author,details FROM sign_in_audit WHERE id>${since} AND action IN ('login_refused_directory','login_local_fallback','login_source_changed') ORDER BY id;`);
     return rows.map(row => {
       const text = String(row.details ?? "");
       if (secrets.some(secret => secret && text.includes(secret))) throw new Error(`the ${row.action} audit entry holds a password`);

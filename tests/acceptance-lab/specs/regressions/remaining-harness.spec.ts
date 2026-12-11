@@ -252,7 +252,7 @@ for (const fault of ["none", "second-user", "flip", "foreign", "role", "case-row
           if (fault === "late-second-user" && name === "twomail" && reads > 4) rows.push({id: "id-late", username: "Twomail", email: "", role: "user"});
           return rows;
         }
-        expect(sql).toContain("action='ldap_attribute_choice'");
+        expect(sql).toContain("FROM sign_in_audit WHERE action='ldap_attribute_choice'");
         expect(sql).toContain(`author='${name}'`);
         return (audit.get(name) || []).map(entry => ({details: JSON.stringify(entry)}));
       },
@@ -380,7 +380,7 @@ for (const fault of ["none", "rerun", "fallthrough", "fallthrough-after", "admin
           return rows.filter(row => row.username.toLowerCase() === name).map(({id, username, auth_source}) => ({id, username, auth_source}));
         }
         const since = Number(/id>([0-9]+)/.exec(sql)?.[1]);
-        if (!sql.includes("FROM audit_log") || !Number.isFinite(since)) throw new Error(`unexpected query ${sql}`);
+        if (!sql.includes("FROM sign_in_audit") || !Number.isFinite(since)) throw new Error(`unexpected query ${sql}`);
         return audit.filter(entry => entry.id > since).map(({action, author, details}) => ({action, author, details}));
       },
       observation: (name: string, data: unknown) => {observed.push({name, data});},

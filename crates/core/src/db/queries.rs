@@ -1511,6 +1511,11 @@ impl Database {
             success,
             repo_id,
         } = input;
+        // Sign-in entries never take an id of the history every signed-in
+        // user reads, whichever writer they come from.
+        if is_sign_in_audit_action(action) {
+            return self.insert_sign_in_audit(action, author, details);
+        }
         let now = Utc::now().to_rfc3339();
         let conn = self.conn();
         conn.execute(
@@ -1521,6 +1526,85 @@ impl Database {
         let id = conn.last_insert_rowid();
         debug!(id, action, success, "inserted audit_log entry");
         Ok(id)
+    }
+
+    /// Record a sign-in entry ([`is_sign_in_audit_action`]) in `sign_in_audit`,
+    /// which has its own id sequence and only administrators read. The entry
+    /// is informational: it is never a synchronization failure.
+    pub fn insert_sign_in_audit(
+        &self,
+        action: &str,
+        author: Option<&str>,
+        details: Option<&str>,
+    ) -> Result<i64, DatabaseError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO sign_in_audit (action, author, details, created_at, success)
+             VALUES (?1, ?2, ?3, ?4, 1)",
+            params![action, author, details, now],
+        )?;
+        let id = conn.last_insert_rowid();
+        debug!(id, action, "inserted sign_in_audit entry");
+        Ok(id)
+    }
+
+    /// Sign-in entries, newest first, with the matching total, from one read
+    /// transaction. For administrators only.
+    pub fn list_sign_in_audit(
+        &self,
+        success: Option<bool>,
+        action: Option<&str>,
+        limit: u32,
+        offset: u64,
+    ) -> Result<(Vec<AuditLogEntry>, u64), DatabaseError> {
+        let offset = i64::try_from(offset)
+            .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, i64::MAX))?;
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let predicates = "(?1 IS NULL OR (success != 0) = ?1) AND (?2 IS NULL OR action = ?2)";
+        let total: i64 = tx.query_row(
+            &format!("SELECT COUNT(*) FROM sign_in_audit WHERE {predicates}"),
+            params![success, action],
+            |row| row.get(0),
+        )?;
+        let entries = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT id, action, author, details, created_at, success
+                 FROM sign_in_audit WHERE {predicates} ORDER BY id DESC LIMIT ?3 OFFSET ?4"
+            ))?;
+            let rows = stmt.query_map(params![success, action, limit, offset], |row| {
+                Ok(AuditLogEntry {
+                    id: row.get(0)?,
+                    action: row.get(1)?,
+                    direction: None,
+                    svn_rev: None,
+                    git_sha: None,
+                    author: row.get(2)?,
+                    details: row.get(3)?,
+                    created_at: row.get(4)?,
+                    success: row.get::<_, i32>(5)? != 0,
+                    repo_id: None,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        tx.commit()?;
+        Ok((entries, total as u64))
+    }
+
+    /// Delete sign-in entries beyond the most recent `keep`.
+    pub fn prune_sign_in_audit(&self, keep: u32) -> Result<u64, DatabaseError> {
+        let conn = self.conn();
+        let deleted = conn.execute(
+            "DELETE FROM sign_in_audit
+             WHERE id NOT IN (SELECT id FROM sign_in_audit ORDER BY id DESC LIMIT ?1)",
+            [keep],
+        )?;
+        if deleted > 0 {
+            debug!(deleted, keep, "pruned sign_in_audit entries");
+        }
+        Ok(deleted as u64)
     }
 
     /// Insert an audit entry from a model struct.
@@ -1537,9 +1621,7 @@ impl Database {
         Ok(id)
     }
 
-    /// Delete audit log entries beyond the most recent `keep` rows, counted
-    /// separately for sign-in entries ([`is_sign_in_audit_action`]) and all
-    /// others.
+    /// Delete audit log entries beyond the most recent `keep` rows.
     pub fn prune_audit_log(&self, keep: u32) -> Result<u64, DatabaseError> {
         let conn = self.conn();
         let conn = super::write_transaction(&conn)?;
@@ -1554,19 +1636,8 @@ impl Database {
         };
         let values = std::iter::once(rusqlite::types::Value::Integer(i64::from(keep)))
             .chain(archived.into_iter().map(rusqlite::types::Value::Text));
-        // Sign-in entries and all others are kept `keep` each: sign-in
-        // attempts, which anyone can make without an account, never push
-        // synchronization history out, and the history other users read
-        // does not change with them.
         let deleted = conn.execute(
-            &format!(
-                "DELETE FROM audit_log WHERE (
-                    (NOT ({SIGN_IN_AUDIT_ACTIONS_SQL}) AND id NOT IN (
-                        SELECT id FROM audit_log WHERE NOT ({SIGN_IN_AUDIT_ACTIONS_SQL}) ORDER BY id DESC LIMIT ?1))
-                    OR (({SIGN_IN_AUDIT_ACTIONS_SQL}) AND id NOT IN (
-                        SELECT id FROM audit_log WHERE ({SIGN_IN_AUDIT_ACTIONS_SQL}) ORDER BY id DESC LIMIT ?1))
-                 ){preservation}"
-            ),
+            &format!("DELETE FROM audit_log WHERE id NOT IN (SELECT id FROM audit_log ORDER BY id DESC LIMIT ?1){preservation}"),
             rusqlite::params_from_iter(values),
         )?;
         if deleted > 0 {
@@ -1616,33 +1687,12 @@ impl Database {
         limit: u32,
         offset: u64,
     ) -> Result<(Vec<AuditLogEntry>, u64), DatabaseError> {
-        self.list_audit_log_visible(repo_id, success, action, true, limit, offset)
-    }
-
-    /// [`Self::list_audit_log_filtered`], leaving out the sign-in entries
-    /// (see [`is_sign_in_audit_action`]) unless `include_sign_in` is set.
-    /// The total counts only the entries that may be listed.
-    pub fn list_audit_log_visible(
-        &self,
-        repo_id: Option<&str>,
-        success: Option<bool>,
-        action: Option<&str>,
-        include_sign_in: bool,
-        limit: u32,
-        offset: u64,
-    ) -> Result<(Vec<AuditLogEntry>, u64), DatabaseError> {
         let offset = i64::try_from(offset)
             .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, i64::MAX))?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let predicates = format!(
-            "(?1 IS NULL OR repo_id = ?1) AND (?2 IS NULL OR (success != 0) = ?2) AND (?3 IS NULL OR action = ?3){}",
-            if include_sign_in {
-                String::new()
-            } else {
-                format!(" AND NOT ({SIGN_IN_AUDIT_ACTIONS_SQL})")
-            }
-        );
+        let predicates =
+            "(?1 IS NULL OR repo_id = ?1) AND (?2 IS NULL OR (success != 0) = ?2) AND (?3 IS NULL OR action = ?3)";
         let total: i64 = tx.query_row(
             &format!("SELECT COUNT(*) FROM audit_log WHERE {predicates}"),
             params![repo_id, success, action],
@@ -1802,14 +1852,8 @@ impl Database {
             tx.query_row(&sql, params![scope.repo_id(), observed_at], |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })?;
-        // Sign-in entries are left out of the boundary: every signed-in user
-        // reads it, and a sign-in attempt must not move anything they see.
-        // They are never failures, so no failure is left out with them.
         let through_id: i64 = tx.query_row(
-            &format!(
-                "SELECT COALESCE(MAX(id), 0) FROM audit_log
-                 WHERE (?1 IS NULL OR repo_id = ?1) AND NOT ({SIGN_IN_AUDIT_ACTIONS_SQL})"
-            ),
+            "SELECT COALESCE(MAX(id), 0) FROM audit_log WHERE ?1 IS NULL OR repo_id = ?1",
             params![scope.repo_id()],
             |row| row.get(0),
         )?;
@@ -1867,10 +1911,7 @@ impl Database {
         }
         let maximum: i64 = tx
             .query_row(
-                &format!(
-                    "SELECT COALESCE(MAX(id), 0) FROM audit_log
-                     WHERE (?1 IS NULL OR repo_id = ?1) AND NOT ({SIGN_IN_AUDIT_ACTIONS_SQL})"
-                ),
+                "SELECT COALESCE(MAX(id), 0) FROM audit_log WHERE ?1 IS NULL OR repo_id = ?1",
                 params![scope.repo_id()],
                 |row| row.get(0),
             )
@@ -2940,77 +2981,6 @@ impl Database {
         Ok(entries)
     }
 
-    /// Update a user (display_name, email, role, enabled). Does NOT update password.
-    pub fn update_user(
-        &self,
-        id: &str,
-        display_name: &str,
-        email: &str,
-        role: &str,
-        enabled: bool,
-    ) -> Result<(), DatabaseError> {
-        let now = Utc::now().to_rfc3339();
-        let conn = self.conn();
-        let changed = conn.execute(
-            "UPDATE users SET display_name = ?1, email = ?2, role = ?3, enabled = ?4, updated_at = ?5
-             WHERE id = ?6",
-            params![display_name, email, role, enabled as i32, now, id],
-        )?;
-        if changed == 0 {
-            return Err(DatabaseError::NotFound {
-                entity: "user".into(),
-                id: id.into(),
-            });
-        }
-        debug!(id, "updated user");
-        Ok(())
-    }
-
-    /// Record which password signs an account in. Does not touch the hash.
-    pub fn set_user_auth_source(
-        &self,
-        id: &str,
-        source: models::AuthSource,
-    ) -> Result<(), DatabaseError> {
-        let now = Utc::now().to_rfc3339();
-        let conn = self.conn();
-        let changed = conn.execute(
-            "UPDATE users SET auth_source = ?1, updated_at = ?2 WHERE id = ?3",
-            params![source.as_str(), now, id],
-        )?;
-        if changed == 0 {
-            return Err(DatabaseError::NotFound {
-                entity: "user".into(),
-                id: id.into(),
-            });
-        }
-        debug!(id, source = source.as_str(), "set user sign-in source");
-        Ok(())
-    }
-
-    /// Make an account a local one with a new password hash, in one write.
-    pub fn make_user_local_with_password(
-        &self,
-        id: &str,
-        password_hash: &str,
-    ) -> Result<(), DatabaseError> {
-        let now = Utc::now().to_rfc3339();
-        let conn = self.conn();
-        let changed = conn.execute(
-            "UPDATE users SET auth_source = 'local', password_hash = ?1, updated_at = ?2
-             WHERE id = ?3",
-            params![password_hash, now, id],
-        )?;
-        if changed == 0 {
-            return Err(DatabaseError::NotFound {
-                entity: "user".into(),
-                id: id.into(),
-            });
-        }
-        debug!(id, "made user a local account with a new password");
-        Ok(())
-    }
-
     /// How many enabled administrators sign in with a local password.
     pub fn count_enabled_local_admins(&self) -> Result<i64, DatabaseError> {
         let conn = self.conn();
@@ -3093,7 +3063,8 @@ impl Database {
     /// sign-in is off. The check and the write are one statement, so two
     /// administrators demoting each other at once cannot both succeed.
     ///
-    /// An account that becomes a directory account loses its sessions.
+    /// An account that is disabled or becomes a directory account loses its
+    /// sessions.
     pub fn set_user_access(
         &self,
         id: &str,
@@ -3139,7 +3110,11 @@ impl Database {
             return Ok(AccessChange::LastLocalAdministrator);
         }
         let current = update.source.unwrap_or(previous);
-        if previous == models::AuthSource::Local && current == models::AuthSource::Ldap {
+        // A disabled account, and one whose local password no longer signs
+        // it in, keeps no session.
+        if update.enabled == Some(false)
+            || (previous == models::AuthSource::Local && current == models::AuthSource::Ldap)
+        {
             tx.execute("DELETE FROM sessions WHERE user_id = ?1", [id])?;
         }
         tx.commit()?;
@@ -3184,24 +3159,6 @@ impl Database {
             });
         }
         debug!(id, "updated user password");
-        Ok(())
-    }
-
-    /// Disable a user (soft-delete).
-    pub fn disable_user(&self, id: &str) -> Result<(), DatabaseError> {
-        let now = Utc::now().to_rfc3339();
-        let conn = self.conn();
-        let changed = conn.execute(
-            "UPDATE users SET enabled = 0, updated_at = ?1 WHERE id = ?2",
-            params![now, id],
-        )?;
-        if changed == 0 {
-            return Err(DatabaseError::NotFound {
-                entity: "user".into(),
-                id: id.into(),
-            });
-        }
-        debug!(id, "disabled user");
         Ok(())
     }
 
@@ -3352,6 +3309,32 @@ impl Database {
             Some(Err(e)) => Err(e.into()),
             None => Ok(None),
         }
+    }
+
+    /// [`Self::get_session`], only while its account exists and is enabled.
+    pub fn get_active_session(
+        &self,
+        token: &str,
+    ) -> Result<Option<models::Session>, DatabaseError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn();
+        let session = conn
+            .query_row(
+                "SELECT s.token, s.user_id, s.expires_at, s.created_at
+                 FROM sessions s JOIN users u ON u.id = s.user_id
+                 WHERE s.token = ?1 AND s.expires_at > ?2 AND u.enabled = 1",
+                params![token, now],
+                |row| {
+                    Ok(models::Session {
+                        token: row.get(0)?,
+                        user_id: row.get(1)?,
+                        expires_at: row.get(2)?,
+                        created_at: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(session)
     }
 
     /// Delete a session by token (logout).
@@ -4121,6 +4104,10 @@ impl Database {
             &format!("DELETE FROM audit_log WHERE created_at < datetime('now', ?1){preservation}"),
             rusqlite::params_from_iter(values.iter()),
         )?;
+        let sign_in_deleted: usize = conn.execute(
+            "DELETE FROM sign_in_audit WHERE created_at < datetime('now', ?1)",
+            [cutoff.as_str()],
+        )?;
         // Applied mappings are checkpoint proof for existing installations.
         // They cannot be treated as expiring diagnostics while legacy readers
         // still consult them. Only non-applied diagnostic rows expire here.
@@ -4129,9 +4116,10 @@ impl Database {
             rusqlite::params_from_iter(values.iter()),
         )?;
 
-        if audit_deleted > 0 || sync_deleted > 0 {
+        if audit_deleted > 0 || sign_in_deleted > 0 || sync_deleted > 0 {
             tracing::info!(
                 audit_deleted,
+                sign_in_deleted,
                 sync_deleted,
                 retention_days,
                 "periodic maintenance: pruned old records"
@@ -4277,14 +4265,11 @@ pub(crate) const LEAVES_A_LOCAL_ADMINISTRATOR_SQL: &str =
     "EXISTS (SELECT 1 FROM users other WHERE other.id <> users.id AND other.role = 'admin'
              AND other.enabled = 1 AND other.auth_source = 'local')";
 
-/// SQL predicate over `audit_log.action` matching [`is_sign_in_audit_action`].
-const SIGN_IN_AUDIT_ACTIONS_SQL: &str =
-    r"action LIKE 'login\_%' ESCAPE '\' OR action LIKE 'ldap\_%' ESCAPE '\'";
-
 /// Audit actions about who signed in and how (`login_*`, `ldap_*`): sign-in
 /// refusals, local sign-ins beside the directory, sign-in source changes and
 /// directory attribute choices. They name accounts and say which names the
-/// directory has, so only administrators may list them.
+/// directory has, so they are kept in `sign_in_audit`, which only
+/// administrators read, and never take an id of `audit_log`.
 pub fn is_sign_in_audit_action(action: &str) -> bool {
     action.starts_with("login_") || action.starts_with("ldap_")
 }
@@ -6676,7 +6661,7 @@ mod user_name_case_tests {
     }
 
     #[test]
-    fn sign_in_audit_entries_neither_move_the_error_boundary_nor_push_history_out() {
+    fn sign_in_entries_take_nothing_of_the_history_everyone_reads() {
         let db = Database::in_memory().unwrap();
         db.initialize().unwrap();
         db.insert_audit_log("sync_cycle", None, None, None, None, Some("boom"), false)
@@ -6691,19 +6676,39 @@ mod user_name_case_tests {
                 .through_id
         };
         assert_eq!(boundary(), sync.to_string());
+        // Written through either entry point, a sign-in entry goes to its
+        // own table.
         for action in [
             "login_refused_directory",
             "login_source_changed",
+            "login_source_kept",
             "login_local_fallback",
             "ldap_attribute_choice",
         ] {
+            db.insert_sign_in_audit(action, Some("bob"), Some("{}"))
+                .unwrap();
             db.insert_audit_log(action, None, None, None, Some("bob"), Some("{}"), true)
                 .unwrap();
         }
-        assert_eq!(boundary(), sync.to_string(), "sign-in entries are left out");
+        assert_eq!(boundary(), sync.to_string());
+        assert_eq!(db.count_audit_log().unwrap(), 2);
         assert_eq!(db.count_errors().unwrap(), 1);
+        let (sign_in, total) = db.list_sign_in_audit(None, None, 50, 0).unwrap();
+        assert_eq!(total, 10);
+        assert_eq!(sign_in[0].action, "ldap_attribute_choice");
+        assert!(sign_in.iter().all(|entry| entry.success));
+        let (_, refusals) = db
+            .list_sign_in_audit(None, Some("login_refused_directory"), 50, 0)
+            .unwrap();
+        assert_eq!(refusals, 2);
+        // The next synchronization entry takes the next id of its own
+        // sequence: the sign-in entries left no gap.
+        let next = db
+            .insert_audit_log("sync_cycle", None, None, None, None, Some("ok"), true)
+            .unwrap();
+        assert_eq!(next, sync + 1);
 
-        // Acknowledging through that boundary still dismisses the failure.
+        // Acknowledging through the boundary dismisses the failure.
         let observation = db.error_snapshot(&ErrorScope::All {}).unwrap().observation;
         assert_eq!(
             db.acknowledge_errors(&ErrorScope::All {}, &observation, "admin")
@@ -6712,28 +6717,13 @@ mod user_name_case_tests {
         );
         assert_eq!(db.count_errors().unwrap(), 0);
 
-        // Many sign-in entries push out older sign-in entries only.
-        for _ in 0..5 {
-            db.insert_audit_log(
-                "login_refused_directory",
-                None,
-                None,
-                None,
-                Some("bob"),
-                Some("{}"),
-                true,
-            )
-            .unwrap();
-        }
-        db.prune_audit_log(3).unwrap();
-        let (visible, total) = db
-            .list_audit_log_visible(None, None, None, false, 50, 0)
-            .unwrap();
-        assert_eq!(total, 3, "{visible:?}");
-        let (_, everything) = db
-            .list_audit_log_visible(None, None, None, true, 50, 0)
-            .unwrap();
-        assert_eq!(everything, 6);
+        // Each table is pruned to its own cap.
+        db.prune_sign_in_audit(3).unwrap();
+        assert_eq!(db.list_sign_in_audit(None, None, 50, 0).unwrap().1, 3);
+        assert_eq!(db.count_audit_log().unwrap(), 4);
+        db.prune_audit_log(2).unwrap();
+        assert_eq!(db.count_audit_log().unwrap(), 2);
+        assert_eq!(db.list_sign_in_audit(None, None, 50, 0).unwrap().1, 3);
     }
 
     fn session_count(db: &Database, user_id: &str) -> i64 {
@@ -6897,24 +6887,73 @@ mod user_name_case_tests {
         // The only administrator is a directory account.
         assert_eq!(db.count_enabled_local_admins().unwrap(), 0);
 
-        db.set_user_auth_source("l", models::AuthSource::Ldap)
-            .unwrap();
+        let set = |id: &str, source, hash: Option<&str>| {
+            db.set_user_access(
+                id,
+                &AccessUpdate {
+                    source: Some(source),
+                    password_hash: hash,
+                    ..AccessUpdate::default()
+                },
+            )
+        };
+        set("l", models::AuthSource::Ldap, None).unwrap();
         let carol = db.get_user("l").unwrap().unwrap();
         assert_eq!(carol.auth_source, models::AuthSource::Ldap);
         assert_eq!(carol.password_hash, "x", "the stored hash is left alone");
 
-        db.make_user_local_with_password("d", "new-hash").unwrap();
+        set("d", models::AuthSource::Local, Some("new-hash")).unwrap();
         let alice = db.get_user("d").unwrap().unwrap();
         assert_eq!(alice.auth_source, models::AuthSource::Local);
         assert_eq!(alice.password_hash, "new-hash");
         assert_eq!(db.count_enabled_local_admins().unwrap(), 1);
-        db.disable_user("d").unwrap();
-        assert_eq!(db.count_enabled_local_admins().unwrap(), 0);
+        // The last enabled local administrator is not disabled.
+        let disable = AccessUpdate {
+            enabled: Some(false),
+            ..AccessUpdate::default()
+        };
+        assert_eq!(
+            db.set_user_access("d", &disable).unwrap(),
+            AccessChange::LastLocalAdministrator
+        );
+        assert_eq!(db.count_enabled_local_admins().unwrap(), 1);
 
-        assert!(db
-            .set_user_auth_source("missing", models::AuthSource::Ldap)
-            .is_err());
-        assert!(db.make_user_local_with_password("missing", "h").is_err());
+        assert!(set("missing", models::AuthSource::Ldap, None).is_err());
+        assert!(set("missing", models::AuthSource::Local, Some("h")).is_err());
+    }
+
+    #[test]
+    fn a_disabled_or_missing_account_keeps_no_usable_session() {
+        let db = Database::in_memory().unwrap();
+        db.initialize().unwrap();
+        let t = "2026-01-01T00:00:00+00:00";
+        let mut admin = user("r", "root", t);
+        admin.role = "admin".into();
+        db.insert_user(&admin).unwrap();
+        db.insert_user(&user("b", "bob", t)).unwrap();
+        add_session(&db, "b");
+        add_session(&db, "r");
+        let token = "token-b-0";
+        assert!(db.get_active_session(token).unwrap().is_some());
+        db.set_user_access(
+            "b",
+            &AccessUpdate {
+                enabled: Some(false),
+                ..AccessUpdate::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(session_count(&db, "b"), 0, "disabling ends the sessions");
+        assert_eq!(session_count(&db, "r"), 1);
+
+        // A session left behind for a disabled or missing account is not
+        // an active one.
+        add_session(&db, "b");
+        assert!(db.get_session(token).unwrap().is_some());
+        assert!(db.get_active_session(token).unwrap().is_none());
+        add_session(&db, "gone");
+        assert!(db.get_active_session("token-gone-0").unwrap().is_none());
+        assert!(db.get_active_session("token-r-0").unwrap().is_some());
     }
 
     #[test]

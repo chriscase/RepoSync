@@ -66,9 +66,24 @@ export const AUDIT_ACTION_GROUPS: readonly AuditActionGroup[] = [
   ] },
 ];
 
+/**
+ * The action filter of the sign-in log (/api/audit/sign-in, administrators only). These
+ * entries are kept apart from the synchronization history, with their own ids, so a
+ * sign-in attempt changes nothing that other users can read.
+ */
+export const SIGN_IN_ACTION_GROUPS: readonly AuditActionGroup[] = [
+  { label: 'Sign-in', options: [
+    { value: 'login_refused_directory', label: 'Sign-ins Refused' },
+    { value: 'login_local_fallback', label: 'Local Sign-ins Beside the Directory' },
+    { value: 'login_source_changed', label: 'Sign-in Source Changed' },
+    { value: 'login_source_kept', label: 'Last Local Administrator Kept' },
+    { value: 'ldap_attribute_choice', label: 'Directory Attribute Choices' },
+  ] },
+];
+
 /** True when the action filter lists this action; an unlisted one gets its own option. */
-export function isListedAuditAction(action: string): boolean {
-  return AUDIT_ACTION_GROUPS.some(group => group.options.some(option => option.value === action));
+export function isListedAuditAction(action: string, groups: readonly AuditActionGroup[] = AUDIT_ACTION_GROUPS): boolean {
+  return groups.some(group => group.options.some(option => option.value === action));
 }
 
 /** Outcome of an audit entry as a word; the page pairs it with a mark. */

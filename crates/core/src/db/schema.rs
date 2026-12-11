@@ -398,7 +398,7 @@ static MIGRATIONS: &[(u32, &str, &str)] = &[
     ),
     (
         15,
-        "users.auth_source: the directory or the local password signs an account in",
+        "users.auth_source: the directory or the local password signs an account in; sign-in entries in their own table",
         // The column and its first values are written by
         // [`add_users_auth_source`], which looks first: SQLite has no ADD
         // COLUMN IF NOT EXISTS, and this migration is applied again when a
@@ -406,7 +406,34 @@ static MIGRATIONS: &[(u32, &str, &str)] = &[
         // upgrade path once more. The first values are written only when
         // the column is new, so an applying again never undoes a source an
         // administrator has chosen since.
-        "-- users.auth_source: see add_users_auth_source",
+        r#"-- users.auth_source: see add_users_auth_source
+
+        -- Sign-in entries (who signed in and how, which names the directory
+        -- has) are kept apart from the synchronization history, with their
+        -- own id sequence: an attempt to sign in, which anyone can make,
+        -- never takes an id, a count or a row of the history every signed-in
+        -- user reads. Only administrators read this table.
+        CREATE TABLE IF NOT EXISTS sign_in_audit (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            action      TEXT NOT NULL,
+            author      TEXT,
+            details     TEXT,
+            created_at  TEXT NOT NULL,
+            success     INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE INDEX IF NOT EXISTS idx_sign_in_audit_action ON sign_in_audit (action);
+        CREATE INDEX IF NOT EXISTS idx_sign_in_audit_created_at ON sign_in_audit (created_at);
+
+        -- Sign-in entries earlier versions wrote to audit_log move here, in
+        -- their order. The users.auth_source backfill has read its evidence
+        -- from them before this runs.
+        INSERT INTO sign_in_audit (action, author, details, created_at, success)
+            SELECT action, author, details, created_at, success FROM audit_log
+             WHERE action LIKE 'login\_%' ESCAPE '\' OR action LIKE 'ldap\_%' ESCAPE '\'
+             ORDER BY id;
+        DELETE FROM audit_log
+         WHERE action LIKE 'login\_%' ESCAPE '\' OR action LIKE 'ldap\_%' ESCAPE '\';
+        "#,
     ),
 ];
 
@@ -671,19 +698,35 @@ fn backfill_users_auth_source(conn: &Connection) -> Result<(), rusqlite::Error> 
             |row| row.get(0),
         )
     };
-    if !has_table("audit_log")? {
+    // The entries are in `audit_log`, where earlier versions wrote them;
+    // `sign_in_audit`, where they move, is read too should it exist already.
+    let mut sources = Vec::new();
+    for table in ["audit_log", "sign_in_audit"] {
+        if has_table(table)? {
+            sources.push(table);
+        }
+    }
+    if sources.is_empty() {
         return Ok(());
     }
+    let entries = sources
+        .iter()
+        .map(|table| {
+            format!(
+                "SELECT 1 FROM {table} a
+                  WHERE a.action = 'ldap_attribute_choice'
+                    AND a.success = 1
+                    AND a.author = u.username"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
     let evidence: Vec<String> = {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT u.id FROM users u
-              WHERE EXISTS (
-                SELECT 1 FROM audit_log a
-                 WHERE a.action = 'ldap_attribute_choice'
-                   AND a.success = 1
-                   AND a.author = u.username)
-              ORDER BY u.created_at, u.id",
-        )?;
+              WHERE EXISTS ({entries})
+              ORDER BY u.created_at, u.id"
+        ))?;
         let ids = stmt.query_map([], |row| row.get::<_, String>(0))?;
         ids.collect::<Result<_, _>>()?
     };
@@ -822,6 +865,26 @@ mod tests {
         run_migrations(&conn).unwrap();
         assert_eq!(get_schema_version(&conn).unwrap(), 15);
         assert!(has_column(&conn));
+        // The sign-in entries moved to their own table, in their order,
+        // after the backfill read them; everything else stayed.
+        let authors = |conn: &Connection, table: &str| -> Vec<Option<String>> {
+            conn.prepare(&format!("SELECT author FROM {table} ORDER BY id"))
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let moved = vec![
+            Some("twomail".to_string()),
+            Some("twomail".to_string()),
+            Some("nomail".to_string()),
+            Some("refused".to_string()),
+            Some("eve".to_string()),
+            None,
+        ];
+        assert_eq!(authors(&conn, "sign_in_audit"), moved);
+        assert_eq!(authors(&conn, "audit_log"), vec![Some("carol".to_string())]);
 
         assert_eq!(auth_source(&conn, "twomail"), "ldap");
         assert_eq!(auth_source(&conn, "nomail"), "ldap");
@@ -858,6 +921,7 @@ mod tests {
         run_migrations(&conn).unwrap();
         assert_eq!(get_schema_version(&conn).unwrap(), 15);
         assert_eq!(auth_source(&conn, "twomail"), "ldap");
+        assert_eq!(authors(&conn, "sign_in_audit"), moved);
 
         // Nor does applying v15 again to a database that already has the
         // column: an account that became a directory account since stays one.
@@ -883,6 +947,8 @@ mod tests {
         conn.pragma_update(None, "user_version", 14).unwrap();
         run_migrations(&conn).unwrap();
         assert_eq!(auth_source(&conn, "twomail"), "local");
+        assert_eq!(authors(&conn, "sign_in_audit"), moved, "moved once");
+        assert_eq!(authors(&conn, "audit_log"), vec![Some("carol".to_string())]);
     }
 
     fn insert_v14_account(conn: &Connection, name: &str, email: &str, role: &str) {
@@ -932,6 +998,33 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(sessions, vec!["dora-token".to_string()]);
+    }
+
+    #[test]
+    fn v15_backfill_reads_attribute_choice_entries_already_in_the_sign_in_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations_up_to(&conn, 14).unwrap();
+        insert_v14_account(&conn, "admin", "", "admin");
+        insert_v14_account(&conn, "erin", "", "user");
+        insert_v14_account(&conn, "dora", "", "user");
+        conn.execute_batch(
+            "CREATE TABLE sign_in_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL, author TEXT,
+                details TEXT, created_at TEXT NOT NULL, success INTEGER NOT NULL DEFAULT 1);
+             INSERT INTO sign_in_audit (action, author, details, created_at, success)
+               VALUES ('ldap_attribute_choice', 'erin', '{}', 't', 1);
+             INSERT INTO audit_log (action, author, details, created_at, success)
+               VALUES ('ldap_attribute_choice', 'dora', '{}', 't', 1);",
+        )
+        .unwrap();
+        run_migrations(&conn).unwrap();
+        assert_eq!(auth_source(&conn, "erin"), "ldap");
+        assert_eq!(auth_source(&conn, "dora"), "ldap");
+        assert_eq!(auth_source(&conn, "admin"), "local");
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sign_in_audit", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 2);
     }
 
     #[test]

@@ -449,15 +449,8 @@ fn record_source_change(
         "cause": "administrator",
     })
     .to_string();
-    if let Err(e) = db.insert_audit_log(
-        "login_source_changed",
-        None,
-        None,
-        None,
-        Some(username),
-        Some(&details),
-        true,
-    ) {
+    if let Err(e) = db.insert_sign_in_audit("login_source_changed", Some(username), Some(&details))
+    {
         tracing::warn!("could not record login_source_changed: {}", e);
     }
 }

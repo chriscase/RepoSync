@@ -31,8 +31,8 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) ->
 
 /// Validate a session token against both DB and in-memory session stores.
 async fn validate_ws_token(state: &Arc<AppState>, token: &str) -> bool {
-    // Check DB sessions first
-    if let Ok(Some(_)) = state.db.get_session(token) {
+    // Check DB sessions first: only an enabled account's session counts.
+    if let Ok(Some(_)) = state.db.get_active_session(token) {
         return true;
     }
     // Fallback to in-memory sessions

@@ -504,6 +504,9 @@ impl Scheduler {
         if let Err(e) = self.db.prune_audit_log(1000) {
             warn!("audit log pruning failed: {}", e);
         }
+        if let Err(e) = self.db.prune_sign_in_audit(1000) {
+            warn!("sign-in log pruning failed: {}", e);
+        }
     }
 
     /// Attempt to run a sync cycle for the global engine.

@@ -474,24 +474,17 @@ async fn refused(password: &str) -> AppError {
     }
 }
 
-/// Record a sign-in decision in the audit log. `details` never holds a
-/// password. The entry is informational (`success`), so a mistyped password
-/// does not show up as a synchronization error.
+/// Record a sign-in decision in the sign-in log (`sign_in_audit`), which
+/// only administrators read and which shares no id, count or row with the
+/// synchronization history everyone else reads. `details` never holds a
+/// password.
 fn record_login_audit(
     db: &reposync_core::db::Database,
     action: &str,
     username: &str,
     details: serde_json::Value,
 ) {
-    if let Err(e) = db.insert_audit_log(
-        action,
-        None,
-        None,
-        None,
-        Some(username),
-        Some(&details.to_string()),
-        true,
-    ) {
+    if let Err(e) = db.insert_sign_in_audit(action, Some(username), Some(&details.to_string())) {
         tracing::warn!("could not record {}: {}", action, e);
     }
 }
@@ -579,7 +572,7 @@ pub fn ldap_attribute_context(
 }
 
 /// Create or update the one local account of an authenticated LDAP user and
-/// record every attribute choice in the audit log.
+/// record every attribute choice in the sign-in log.
 ///
 /// `local_user` is the row [`ldap_attribute_context`] found. An existing row
 /// keeps its name, role and enabled flag. A new row is stored under the
@@ -653,14 +646,10 @@ pub fn provision_ldap_user(
             "reason": choice.reason.as_str(),
         })
         .to_string();
-        if let Err(e) = db.insert_audit_log(
+        if let Err(e) = db.insert_sign_in_audit(
             "ldap_attribute_choice",
-            None,
-            None,
-            None,
             Some(&user.username),
             Some(&details),
-            true,
         ) {
             tracing::warn!("could not record LDAP attribute choice: {}", e);
         }
@@ -700,7 +689,7 @@ async fn verify(
     // Check DB sessions first
     let db_result = {
         let db = &state.db;
-        if let Ok(Some(session)) = db.get_session(&body.token) {
+        if let Ok(Some(session)) = db.get_active_session(&body.token) {
             if let Ok(Some(user)) = db.get_user(&session.user_id) {
                 Some(serde_json::json!({
                     "valid": true,
@@ -757,7 +746,7 @@ async fn me(
     // Check DB session
     let db_result = {
         let db = &state.db;
-        if let Ok(Some(session)) = db.get_session(token) {
+        if let Ok(Some(session)) = db.get_active_session(token) {
             if let Ok(Some(user)) = db.get_user(&session.user_id) {
                 Some(serde_json::json!({
                     "id": user.id,
@@ -863,10 +852,10 @@ pub async fn validate_session(
         .and_then(|h| h.strip_prefix("Bearer "))
         .ok_or_else(|| AppError::Unauthorized("missing or invalid Authorization header".into()))?;
 
-    // Check DB sessions first
+    // Check DB sessions first: only an enabled account's session counts.
     {
         let db = &state.db;
-        if let Ok(Some(_session)) = db.get_session(token) {
+        if let Ok(Some(_session)) = db.get_active_session(token) {
             // Valid DB session — also prune expired sessions opportunistically
             let _ = db.prune_expired_sessions();
             return Ok(());
