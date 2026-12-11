@@ -1,9 +1,11 @@
 # #63 contract: canonical lineage, directional checkpoints, non-destructive migration
 
 **Status:** operational activation. Ordinary exclusive-owner startup is SQLite
-`user_version=15` with durable `repositories.scope_uuid` (v13) plus typed
+`user_version=16` with durable `repositories.scope_uuid` (v13) plus typed
 canonical lineage/checkpoint tables (v14). v15 only adds `users.auth_source`
-(web sign-in, #415) and leaves lineage and checkpoints unchanged. Candidate CopySession tables
+(web sign-in, #415) and v16 only adds per-pair Git tag sync
+(`repositories.sync_tags`, `repositories.svn_tags_path`, table `pair_tags`,
+#416); both leave lineage and checkpoints unchanged. Candidate CopySession tables
 `pair_lineages` / `pair_frontiers` / `pair_outcomes` remain fixture-only and
 must stay absent from ordinary `STARTUP`. `#54` nullable `commit_map.git_sha`
 is **not** activated here: operational `git_sha` stays `NOT NULL`.
@@ -20,8 +22,10 @@ second migration directory. Current migrations are embedded in
 | --- | --- | --- |
 | 12 | Pre-scope legacy file. Lone file-backed install with `last_git_sha_<id>` stays at 12 through `Database::initialize` (R01). | Exclusive `{data_dir}/reposync.lock` owner. Old executable may reopen only this snapshot. |
 | 13 | Durable `repositories.scope_uuid` plus scoped echo/receipt/checkpoint KV. Intermediate committed state if v14 has not yet applied. | Same exclusive owner. A v12 executable is not a safe concurrent writer. |
-| 14 | Current. v13 plus `canonical_lineage`, `canonical_checkpoints`, `canonical_mapping_outcomes`. Zero `pair_%` tables. | Current executable with exclusive owner. |
-| >14 | Unsupported. | Refused before any migration write (`UnsupportedSchema`). `user_version` is left unchanged. |
+| 14 | v13 plus `canonical_lineage`, `canonical_checkpoints`, `canonical_mapping_outcomes`. Zero `pair_%` tables. | Current executable with exclusive owner. |
+| 15 | v14 plus `users.auth_source` (#415). Lineage and checkpoints unchanged. | Current executable with exclusive owner. |
+| 16 | Current. v15 plus `repositories.sync_tags`, `repositories.svn_tags_path` and the operational `pair_tags` table (#416). No candidate `pair_%` tables. Lineage and checkpoints unchanged. | Current executable with exclusive owner. |
+| >16 | Unsupported. | Refused before any migration write (`UnsupportedSchema`). `user_version` is left unchanged. |
 
 Candidate CopySession v13/v14 (`candidate_migration.rs`) is a sealed-copy
 qualification registry. It is **not** the operational schema and must not be

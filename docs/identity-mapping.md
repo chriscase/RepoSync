@@ -298,7 +298,9 @@ let you demote, disable or make a directory account of the only local
 administrator who can actually sign in: rename or replace such an
 administrator first.
 
-A database at version 15 is refused by older executables.
+A database at version 15 is refused by older executables. Version 16 (per-pair
+Git tag sync, [upgrade note](coworker/git-tags.md#upgrading-to-schema-version-16))
+leaves the account type and the sign-in log unchanged.
 
 ## Lookup Priority
 

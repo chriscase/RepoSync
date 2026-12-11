@@ -657,6 +657,41 @@ The preview line `The old bridge never carried these commits` is not a refusal. 
 
 After a successful site apply no pair is expected to be held with `svn_identity_changed` or `ambiguous_checkpoint`. If one is, keep it paused, compare SVN and Git with its `historical_site_lineage_enrolled` audit entry, and report it.
 
+### A Git tag does not reach SVN
+
+Tag sync is off for every pair until an administrator turns it on for the
+pair (pair page, **Git tags to SVN**). With it on, the same section lists each
+held or waiting tag with its reason, and `reposync audit` shows one
+`tag_held` entry when a tag is first held. Tags never hold commit sync. A held
+tag is retried at every cycle and clears by itself once its cause is gone.
+
+- **`commit_not_synced_yet`** (waiting): the commit is on the pair's branch
+  but not in SVN yet. Nothing to do; if it stays, see "Commits not syncing".
+- **`tag_exists_in_svn`**: `<tags path>/NAME` exists in SVN and RepoSync did
+  not create it. RepoSync never writes over it. Keep it and use another Git
+  tag name, or remove it in SVN if it should not exist; the next cycle then
+  copies the Git tag.
+- **`svn_tag_changed_outside`**: the copy RepoSync made was committed to or
+  replaced in SVN since, so RepoSync will not move or delete it. Decide in SVN
+  what that tag should hold. Removing the path in SVN lets the next cycle copy
+  the Git tag again.
+- **`commit_not_on_pair_branch`**: the tagged commit is not on the pair's Git
+  branch. Such a tag never reaches SVN; tag a commit on the branch instead.
+- **`commit_has_no_svn_revision`**: the commit was synced without an SVN
+  revision of its own (every file it changed is filtered out, or it was
+  skipped). Tag the nearest commit that has one.
+- **`tag_name_nested`**: the name contains `/`. Nested names are not carried.
+- **`tag_name_not_svn_safe`**: only letters, digits, `.`, `_`, `+` and `-`
+  (first a letter or digit, at most 200 characters) are carried.
+- **`tag_not_a_commit`**: the tag names a tree or a blob.
+- **No tag at all is written** and the daemon log has `tag sync pass ended early`: the
+  pair's tags path is not valid (set it in **Git tags to SVN**), or an SVN
+  write failed (for example the service account may not write under the tags
+  path). A failed write is checked against SVN at the next cycle and never
+  repeated blindly.
+
+See [Git tags in SVN](coworker/git-tags.md).
+
 ### Webhook not received
 
 **Symptom**: Changes sync only on poll interval, not immediately
