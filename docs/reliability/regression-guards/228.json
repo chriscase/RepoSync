@@ -1,0 +1,20 @@
+{
+  "issue": 228,
+  "title": "A Git commit with a very large message reaches SVN (no E2BIG from svn commit -m)",
+  "guards": [
+    {
+      "id": "LARGE_MESSAGE_SVNSERVE_RETRY",
+      "crate": "core",
+      "binary": "real_engine_scenarios",
+      "test": "scenario_r01_svnserve_large_message_retry",
+      "proves": "a large UTF-8 message commits through a real svnserve, retries after a failure before publication, and keeps exact history"
+    },
+    {
+      "id": "LARGE_MESSAGE_FILE_IS_COMPLETE",
+      "crate": "core",
+      "binary": "lib",
+      "test": "commit_message::tests::large_utf8_message_is_complete_rewound_and_private",
+      "proves": "the message file handed to svn holds the complete UTF-8 message and is private"
+    }
+  ]
+}

@@ -1,26 +1,33 @@
 {
- "title": "RepoSync Codex handoff",
+ "title": "RepoSync Codex playbook: finish the Reliability epic with GPT-6.3 Astra",
  "repo": "chriscase/RepoSync",
  "base": "epic/reposync-reliability-61",
- "goal": "Finish what is still buildable on the Reliability epic (#61) before the team trial candidate: the known limits from the file-type stories, the open #268 and #73 items, and the acceptance lab's harness-only PARTIAL rows.",
- "updated": "2026-12-11",
+ "goal": "Everything still buildable on the Reliability epic (#61), handed to Codex in gated waves: the file-kind limits, #268 and #73, the lab's PARTIAL rows, the Dec 13 incident fixes (legacy hotfix, incomplete-read guard, diagnostics), the remaining import, repair, skip, cleanup and writer-lease stories, and a regression-guard catalog so none of it can quietly come back.",
+ "updated": "2026-12-15",
  "defaults": [
-  "Goal: the remaining open, buildable work on the Reliability epic #61. Partial Sync #52 is finished on its own branch and stays out, as do tags, releases, the live team instance, runners and the hook-gate lane (#213, #309), which Chris keeps.",
-  "Base branch: epic/reposync-reliability-61. main is 540 commits behind and the older candidate branch is being replaced, so every Codex PR targets the epic.",
-  "Folder: docs/codex/ in the repo (this generator), delivered by a reviewed PR, with a copy of the built page in the project files.",
-  "Wave 1 waits for Claude's LFS story (#403) to merge, because #403 rewrites sync_engine.rs, svn_content.rs, lfs.rs, conflict_apply.rs and the lab handlers that wave 1 touches.",
+  "Goal: everything still buildable on the Reliability epic #61, plus the Dec 13 incident fixes. Partial Sync #52, tags and releases, the live team instance, runners and the hook-gate lane (#213, #309) stay with Chris.",
+  "Base branch: epic/reposync-reliability-61 for every story except the legacy hotfix #426, which targets legacy/team-install-hotfix (the line the site runs). main is far behind the epic and is never a target.",
+  "Model: GPT-6.3 Astra in Codex, one Codex task per story, stories of one wave in parallel. Persistent (∞) mode is worth it for the long stories (#405, #412, #418, #429); the house rules carry hard scope and stop rules because OpenAI notes Astra can push past warnings or instructions.",
+  "Regression guards: every story adds docs/reliability/regression-guards/<issue>.json naming the tests that prove it; scripts/regression_guards.py --check fails if one is removed or ignored. One file per issue, so parallel stories never conflict. Wiring the check into CI is a workflow change, so Claude does it with the CI decision.",
   "No per-language locale files exist. The house rule names web-ui/src/layouts/textCatalogue.ts (both wordings) and the docs as the text to keep in step.",
-  "Migrations: prefer kv_state records; a needed migration takes the next number above the base at PR time (v17 after Claude's LDAP v15 and Git tags v16 merged) and renumbers if another lands first.",
+  "Migrations: prefer kv_state records; a needed migration takes the next number above the base at PR time (v17 after LDAP v15 and Git tags v16) and renumbers if another lands first. No story here plans one.",
   "Personal reconcile (#388) stays Codex's existing PR; Claude reviews it, and Personal file kinds (#408) wait for it.",
-  "Claude keeps shared foundations and contracts: LFS after pairing, LDAP, Git tags, the writer lease, folding candidate-only fixes, and the contracts for #411 and #412 before Codex builds them.",
-  "The WEB-RECONNECT lab row is treated as satisfied by polling with a visible unavailable state, not a WebSocket client. #406 changes the row's wording; say if you want a real reconnecting socket instead.",
-  "Decisions, not Codex stories yet: remote-SVN pair refresh (#414), the inert auto-merge setting, and refusing webhooks with no secret."
+  "Contracts for #411 and #412 are written by Codex as each PR's first commit and reviewed by Claude before the code, instead of Claude writing them first. That removes a gate; say if you want Claude to write them.",
+  "The writer lease (#418) moved from Claude to Codex with extra safety rules in its prompt. Folding candidate-only fixes (#417) stays with Claude because it touches workflows and release files.",
+  "Incident split: #427 builds the guard and retry, #428 adds the warning with the raw reply, the audit row and the named hold svn_revision_incomplete after 5 polls, #429 adds the end-to-end incident tests.",
+  "The WEB-RECONNECT lab row is satisfied by polling with a visible unavailable state, not a WebSocket client (#406 rewords the row).",
+  "Decisions, not Codex stories: remote-SVN pair refresh (#414), the inert auto-merge setting, and refusing webhooks with no secret."
  ],
  "lanes": [
   {
    "id": "claude",
    "name": "Claude track",
    "color": "#ff2e7e"
+  },
+  {
+   "id": "incident",
+   "name": "SVN reads and incident",
+   "color": "#0891b2"
   },
   {
    "id": "engine",
@@ -34,7 +41,7 @@
   },
   {
    "id": "refresh",
-   "name": "Pair refresh",
+   "name": "Refresh and repair",
    "color": "#7a4cc2"
   },
   {
@@ -56,6 +63,11 @@
    "id": "lab",
    "name": "Acceptance lab",
    "color": "#475467"
+  },
+  {
+   "id": "legacy",
+   "name": "Legacy line (site)",
+   "color": "#8b5e34"
   }
  ],
  "waves": [
@@ -68,23 +80,29 @@
   {
    "n": 1,
    "name": "Wave 1",
-   "gate": "Open: Claude's LFS-after-pairing PR #403 merged into the epic on Dec 11 (ebb1df1).",
-   "gate_state": "open",
-   "prompts": true
+   "gate": "Open once this playbook's PR #419 merges (it adds the regression-guard checker every prompt runs). #403, LDAP #420 and Git tags #422 are already in.",
+   "gate_state": "waiting",
+   "prompts": true,
+   "prs": [
+    419
+   ]
   },
   {
    "n": 2,
    "name": "Wave 2",
    "gate": "Waits for every wave 1 PR and Personal reconcile #388 to merge, and for Chris to confirm the next wave.",
    "gate_state": "waiting",
-   "prompts": true
+   "prompts": true,
+   "prs": [
+    388
+   ]
   },
   {
    "n": 3,
    "name": "Wave 3",
-   "gate": "Waits for every wave 2 PR and Claude's contracts for #411 and #412 to merge, and for Chris to confirm.",
+   "gate": "Waits for every wave 2 PR to merge and for Chris to confirm.",
    "gate_state": "waiting",
-   "prompts": false
+   "prompts": true
   },
   {
    "n": 4,
@@ -216,6 +234,44 @@
    "short": "Lab PARTIAL rows"
   },
   {
+   "id": "426",
+   "wave": 1,
+   "lane": "legacy",
+   "owner": "codex",
+   "issue": 426,
+   "base": "legacy/team-install-hotfix",
+   "branch": "codex/426-legacy-incomplete-read-echo",
+   "title": "Legacy hotfix: retry an incomplete SVN read; echo only by the tool's own trailer",
+   "prompt": "stories/w1-426-legacy-incomplete-read-and-echo.md",
+   "status": "ready",
+   "closes": true,
+   "owns": [
+    "crates/core/src/svn/parser.rs",
+    "crates/core/src/svn/client.rs",
+    "crates/core/src/sync_engine.rs"
+   ],
+   "note": "Different base: the legacy/team-install-hotfix line the site runs. No schema change; deploying it is Chris's call.",
+   "short": "Legacy hotfix"
+  },
+  {
+   "id": "427",
+   "wave": 1,
+   "lane": "incident",
+   "owner": "codex",
+   "issue": 427,
+   "branch": "codex/427-incomplete-svn-read-guard",
+   "title": "Never import an SVN revision that was read incompletely",
+   "prompt": "stories/w1-427-incomplete-svn-read-guard.md",
+   "status": "ready",
+   "closes": true,
+   "owns": [
+    "crates/core/src/svn/",
+    "docs/reliability/regression-guards/427.json"
+   ],
+   "note": "Call-site lines allowed in sync_engine.rs (#405) and import.rs (#404), plus one variant in errors.rs.",
+   "short": "Incomplete read guard"
+  },
+  {
    "id": "415",
    "wave": 1,
    "lane": "claude",
@@ -290,6 +346,28 @@
    "short": "Refresh file kinds"
   },
   {
+   "id": "428",
+   "wave": 2,
+   "lane": "incident",
+   "owner": "codex",
+   "issue": 428,
+   "after": [
+    "427"
+   ],
+   "branch": "codex/428-incomplete-read-diagnostics",
+   "title": "Warn with the raw SVN reply; hold a pair whose revision keeps reading incompletely",
+   "prompt": "stories/w2-428-incomplete-read-diagnostics.md",
+   "status": "waiting",
+   "closes": true,
+   "owns": [
+    "crates/core/src/sync_engine.rs",
+    "crates/core/src/sync_engine/incomplete_read.rs",
+    "crates/daemon/src/scheduler.rs",
+    "docs/troubleshooting.md"
+   ],
+   "short": "Incomplete read diagnostics"
+  },
+  {
    "id": "416",
    "wave": 2,
    "lane": "claude",
@@ -304,15 +382,15 @@
    ]
   },
   {
-   "id": "c-contracts",
+   "id": "c-ci",
    "wave": 2,
    "lane": "claude",
    "owner": "claude",
    "issue": null,
-   "title": "Contracts for #411 and #412",
+   "title": "CI for epic PRs, and the regression-guard check in CI",
    "status": "planned",
-   "note": "Committed under docs/reliability/contracts/ before wave 3.",
-   "short": "Contracts"
+   "note": "Workflow change, so Claude's: follows Chris's answer on how CI runs for Codex PRs into the epic.",
+   "short": "CI + guard check"
   },
   {
    "id": "410",
@@ -321,8 +399,15 @@
    "owner": "codex",
    "issue": 410,
    "title": "Full import when history changes which files are LFS",
-   "status": "mapped",
-   "short": "LFS history import"
+   "status": "waiting",
+   "short": "LFS history import",
+   "branch": "codex/410-lfs-history-full-import",
+   "prompt": "stories/w3-410-lfs-history-full-import.md",
+   "closes": true,
+   "owns": [
+    "crates/core/src/import.rs",
+    "crates/core/src/lfs.rs"
+   ]
   },
   {
    "id": "412",
@@ -331,25 +416,42 @@
    "owner": "codex",
    "issue": 412,
    "title": "Skip a held side-branch commit after main moved",
-   "status": "mapped",
-   "note": "Builds on Claude's contract.",
+   "status": "waiting",
+   "note": "Codex writes the contract as the PR's first commit; Claude reviews it before the code.",
    "short": "Side-branch skip",
-   "after": [
-    "c-contracts"
+   "after": [],
+   "branch": "codex/412-side-branch-skip",
+   "prompt": "stories/w3-412-side-branch-skip.md",
+   "closes": true,
+   "owns": [
+    "crates/core/src/skip_commit.rs",
+    "crates/core/src/pending_frontier.rs",
+    "crates/core/src/sync_engine.rs",
+    "docs/reliability/contracts/412-side-branch-skip.md",
+    "docs/troubleshooting.md",
+    "docs/coworker/held-and-unavailable.md"
    ]
   },
   {
    "id": "411",
    "wave": 3,
-   "lane": "settings",
+   "lane": "refresh",
    "owner": "codex",
    "issue": 411,
    "title": "Repair keyword files expanded by pre-#394 imports",
-   "status": "mapped",
-   "note": "Builds on Claude's contract.",
+   "status": "waiting",
+   "note": "Codex writes the contract as the PR's first commit; Claude reviews it before the code.",
    "short": "Keyword repair",
-   "after": [
-    "c-contracts"
+   "after": [],
+   "branch": "codex/411-keyword-repair",
+   "prompt": "stories/w3-411-keyword-repair.md",
+   "closes": true,
+   "owns": [
+    "crates/core/src/keyword_repair.rs",
+    "crates/core/src/legacy_site_tree.rs",
+    "crates/cli/src/keyword_repair.rs",
+    "crates/web/src/api/keyword_repair.rs",
+    "docs/reliability/contracts/411-keyword-repair.md"
    ]
   },
   {
@@ -359,18 +461,61 @@
    "owner": "codex",
    "issue": 413,
    "title": "Remove leftover pair state",
-   "status": "mapped",
-   "short": "Leftover state"
+   "status": "waiting",
+   "short": "Leftover state",
+   "branch": "codex/413-leftover-pair-state",
+   "prompt": "stories/w3-413-leftover-pair-state.md",
+   "closes": true,
+   "owns": [
+    "crates/core/src/managed_remove.rs",
+    "crates/daemon/src/main.rs",
+    "crates/core/src/models.rs",
+    "crates/core/src/db/queries.rs",
+    "KNOWN_ISSUES.md",
+    "docs/reliability/contracts/65-managed-remove.md"
+   ]
+  },
+  {
+   "id": "429",
+   "wave": 3,
+   "lane": "incident",
+   "owner": "codex",
+   "issue": 429,
+   "after": [
+    "428"
+   ],
+   "branch": "codex/429-regression-pack",
+   "title": "Incident regression tests and the full regression-guard catalog",
+   "prompt": "stories/w3-429-regression-pack.md",
+   "status": "waiting",
+   "closes": true,
+   "owns": [
+    "crates/core/tests/incident_2026_12_13.rs",
+    "scripts/regression_guards.py",
+    "docs/reliability/regression-guards/README.md"
+   ],
+   "note": "Tests and catalog only; no src changes. Runs last so it can guard everything that merged.",
+   "short": "Regression pack"
   },
   {
    "id": "418",
    "wave": 3,
-   "lane": "claude",
-   "owner": "claude",
+   "lane": "settings",
+   "owner": "codex",
    "issue": 418,
    "title": "Release a stale writer lease safely",
-   "status": "planned",
-   "short": "Writer lease"
+   "status": "waiting",
+   "short": "Writer lease",
+   "branch": "codex/418-writer-lease",
+   "prompt": "stories/w3-418-writer-lease.md",
+   "closes": true,
+   "owns": [
+    "crates/core/src/writer_fence.rs",
+    "crates/cli/src/writer_lease.rs",
+    "Dockerfile.reliability",
+    "docs/writer-lease.md"
+   ],
+   "note": "Safety-critical: the prompt makes Codex prefer refusing to guessing; Claude reviews line by line."
   },
   {
    "id": "417",
@@ -380,7 +525,7 @@
    "issue": 417,
    "title": "Fold candidate-only fixes into the epic",
    "status": "planned",
-   "note": "Then a full lab run and the Dec 5 parity probe on the result.",
+   "note": "Touches workflows and release files, which Codex prompts never touch.",
    "short": "Fold candidate",
    "after": [
     "416"
@@ -441,6 +586,14 @@
   [
    "#62, #71",
    "Umbrella records; their remaining items are covered by the stories above or by Chris's decisions."
+  ],
+  [
+   "#417",
+   "Folding candidate-only fixes touches workflows and release files; Claude keeps it."
+  ],
+  [
+   "Deploying #426",
+   "The legacy hotfix is built and reviewed here; putting it on the company server is Chris's decision."
   ]
  ]
 }
