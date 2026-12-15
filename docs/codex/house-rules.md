@@ -61,7 +61,7 @@ Hosted checks on your PR are the `CI` workflow ("Build & Test", on every push) a
 
 ### Regression guards: make the fix stay fixed
 
-Add `docs/reliability/regression-guards/{{ISSUE}}.json` listing the tests that prove this story (the format is at the top of `scripts/regression_guards.py`; `228.json` is an example). List at least one test per acceptance criterion that changes behaviour, each with a one-line `proves`. Each listed test must fail on `origin/{{BASE}}` before your change and pass after it; say in the PR which ones you saw fail first. `python3 scripts/regression_guards.py --check` must pass. Never edit or delete another issue's guard file; if your story changes a guarded behaviour on purpose, stop and say so in the PR.
+Add `docs/reliability/regression-guards/{{ISSUE}}.json` listing the tests that prove this story (the format is at the top of `scripts/regression_guards.py`; `228.json` is an example). List at least one test per acceptance criterion that changes behaviour, each with a one-line `proves`. Each listed test that proves changed behaviour must fail on `origin/{{BASE}}` before your change and pass after it; say in the PR which ones you saw fail first. A test that proves behaviour the story keeps unchanged ("no behaviour change") is listed too and passes on both. For a unit test in `src/`, give its full module path (`svn::parser::tests::name`). `python3 scripts/regression_guards.py --check` must pass. Never edit or delete another issue's guard file; if your story changes a guarded behaviour on purpose, stop and say so in the PR.
 
 ### Text, docs and "locale" files
 

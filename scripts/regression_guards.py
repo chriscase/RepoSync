@@ -43,8 +43,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CATALOG = Path("docs/reliability/regression-guards")
 ID_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,79}$")
-TEST_ATTR = re.compile(r"#\[(?:[a-z_]+::)?test\b|#\[tokio::test\b|#\[rstest\b")
-IGNORE_ATTR = re.compile(r"#\[ignore\b")
+TEST_ATTR = re.compile(r"#\[\s*(?:[a-z_]+::)?test\b|#\[\s*rstest\b")
+# A bare #[ignore] or an ignore inside #[cfg_attr(..., ignore)] both disable a test.
+IGNORE_ATTR = re.compile(r"#\[\s*ignore\b|#\[\s*cfg_attr\s*\([\s\S]*?\bignore\b")
+LINE_COMMENT = re.compile(r"//.*$")
+SAFE_NAME = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 def sources(root: Path, crate: str, binary: str) -> list[Path]:
@@ -61,33 +64,66 @@ def sources(root: Path, crate: str, binary: str) -> list[Path]:
     return files
 
 
-def find_test(files: list[Path], name: str) -> tuple[str, Path | None]:
-    """Return ("ok"|"missing"|"ignored"|"not_test", file)."""
+def code(line: str) -> str:
+    """The line without a trailing // comment (attributes never contain //)."""
+    return LINE_COMMENT.sub("", line).strip()
+
+
+def attributes_above(lines: list[str], i: int) -> str | None:
+    """The attribute block directly above line i, comments skipped.
+
+    Returns None when the lines above are not a well-formed attribute block
+    (the walk reached code before finding a line that starts with #[).
+    """
+    block: list[str] = []
+    j = i - 1
+    while j >= 0:
+        raw = lines[j].strip()
+        if raw.startswith("//"):
+            j -= 1
+            continue
+        line = code(lines[j])
+        if not line or line.endswith(("}", ";", "{")) and not line.startswith("#["):
+            break
+        block.append(line)
+        j -= 1
+    block.reverse()
+    if block and not block[0].startswith("#["):
+        return None
+    return "\n".join(block)
+
+
+def find_tests(files: list[Path], name: str) -> list[tuple[str, Path]]:
+    """Every definition of fn `name`: ("ok"|"ignored"|"not_test", file)."""
     pattern = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+%s\s*[(<]" % re.escape(name))
-    seen_not_test = None
+    found = []
     for path in files:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
         for i, line in enumerate(lines):
             if not pattern.match(line):
                 continue
-            attrs = []
-            j = i - 1
-            while j >= 0:
-                stripped = lines[j].strip()
-                if not stripped or stripped.endswith(("}", ";", "{")):
-                    break
-                attrs.append(stripped)
-                j -= 1
-            block = "\n".join(attrs)
-            if not TEST_ATTR.search(block):
-                seen_not_test = path
-                continue
-            if IGNORE_ATTR.search(block):
-                return "ignored", path
-            return "ok", path
-    if seen_not_test:
-        return "not_test", seen_not_test
-    return "missing", None
+            block = attributes_above(lines, i)
+            if block is None or not TEST_ATTR.search(block):
+                found.append(("not_test", path))
+            elif IGNORE_ATTR.search(block):
+                found.append(("ignored", path))
+            else:
+                found.append(("ok", path))
+    return found
+
+
+def narrow(found: list[tuple[str, Path]], test: str, root: Path) -> list[tuple[str, Path]]:
+    """Keep definitions whose file path contains the guard's module segments, in order."""
+    segs = [s for s in test.split("::")[:-1] if s != "tests"]
+    if not segs:
+        return found
+    kept = []
+    for state, path in found:
+        parts = [p for p in path.relative_to(root).with_suffix("").parts if p not in ("mod", "src", "tests")]
+        it = iter(parts)
+        if all(any(seg == p for p in it) for seg in segs):
+            kept.append((state, path))
+    return kept
 
 
 def check(root: Path) -> list[str]:
@@ -103,6 +139,9 @@ def check(root: Path) -> list[str]:
         except json.JSONDecodeError as e:
             errors.append(f"{rel}: not valid JSON ({e})")
             continue
+        if not isinstance(doc, dict):
+            errors.append(f"{rel}: must be a JSON object")
+            continue
         issue = doc.get("issue")
         if not isinstance(issue, int) or path.stem != str(issue):
             errors.append(f"{rel}: 'issue' must be an integer equal to the file name")
@@ -113,6 +152,9 @@ def check(root: Path) -> list[str]:
             errors.append(f"{rel}: 'guards' must be a non-empty list")
             continue
         for g in guards:
+            if not isinstance(g, dict):
+                errors.append(f"{rel}: every guard must be an object")
+                continue
             gid = g.get("id", "")
             where = f"{rel}: {gid or '(no id)'}"
             if not ID_RE.match(gid):
@@ -126,6 +168,9 @@ def check(root: Path) -> list[str]:
                     errors.append(f"{where}: '{key}' is required")
             if any(not isinstance(g.get(k), str) for k in ("crate", "binary", "test")):
                 continue
+            if not SAFE_NAME.match(g["crate"]) or not SAFE_NAME.match(g["binary"]):
+                errors.append(f"{where}: 'crate' and 'binary' must be plain names")
+                continue
             if not (root / "crates" / g["crate"]).is_dir():
                 errors.append(f"{where}: crates/{g['crate']} does not exist")
                 continue
@@ -133,13 +178,18 @@ def check(root: Path) -> list[str]:
             if not files:
                 errors.append(f"{where}: no test target crates/{g['crate']}/tests/{g['binary']}")
                 continue
-            state, found = find_test(files, g["test"].split("::")[-1])
-            if state == "missing":
+            found = narrow(find_tests(files, g["test"].split("::")[-1]), g["test"], root)
+            if not found:
                 errors.append(f"{where}: test {g['test']} not found in {g['crate']}/{g['binary']}")
-            elif state == "ignored":
-                errors.append(f"{where}: test {g['test']} is #[ignore]d in {found.relative_to(root)}")
-            elif state == "not_test":
-                errors.append(f"{where}: {g['test']} in {found.relative_to(root)} has no #[test] attribute")
+            elif len(found) > 1:
+                where_all = ", ".join(str(p.relative_to(root)) for _, p in found)
+                errors.append(f"{where}: {g['test']} is ambiguous ({where_all}); give its module path")
+            else:
+                state, path = found[0]
+                if state == "ignored":
+                    errors.append(f"{where}: test {g['test']} is ignored in {path.relative_to(root)}")
+                elif state == "not_test":
+                    errors.append(f"{where}: {g['test']} in {path.relative_to(root)} has no #[test] attribute")
     return errors
 
 
@@ -160,7 +210,14 @@ def self_test() -> int:
             "#[cfg(test)]\nmod tests {\n    #[test]\n    fn unit_ok() {}\n}\n")
         (tests / "guard.rs").write_text(
             "#[test]\nfn present() {}\n\n#[tokio::test(\n    flavor = \"multi_thread\"\n)]\nasync fn present_async() {}\n\n"
-            "#[test]\n#[ignore = \"slow\"]\nfn disabled() {}\n\nfn helper() {}\n")
+            "#[test]\n#[ignore = \"slow\"]\nfn disabled() {}\n\nfn helper() {}\n\n"
+            "#[test]\n#[cfg_attr(not(feature = \"x\"), ignore)]\nfn cfg_disabled() {}\n\n"
+            "#[test]\n#[cfg_attr(\n    windows,\n    ignore = \"flaky\"\n)]\nfn cfg_disabled_multiline() {}\n\n"
+            "// #[test]\nfn commented_out() {}\n\n"
+            "/// Was #[ignore] before the fix.\n#[test]\nfn doc_mentions_ignore() {}\n\n"
+            "#[test]\n#[ignore]\nfn before() {} // trailing note\n#[test]\nfn after_trailing() {}\n")
+        (root / "crates/core/src/a.rs").write_text("#[cfg(test)]\nmod tests {\n    #[test]\n    fn dup() {}\n}\n")
+        (root / "crates/core/src/b.rs").write_text("#[cfg(test)]\nmod tests {\n    #[test]\n    #[ignore]\n    fn dup() {}\n}\n")
         cat = root / CATALOG
         cat.mkdir(parents=True)
 
@@ -173,10 +230,18 @@ def self_test() -> int:
         cases = [
             ([g("present"), g("present_async", gid="CASE_TWO"), g("tests::unit_ok", "lib", "CASE_THREE")], None),
             ([g("absent")], "not found"),
-            ([g("disabled")], "#[ignore]d"),
+            ([g("disabled")], "is ignored"),
             ([g("helper")], "no #[test]"),
             ([g("present", binary="nope")], "no test target"),
             ([g("present", gid="lower")], "UPPER_SNAKE_CASE"),
+            ([g("cfg_disabled")], "is ignored"),
+            ([g("cfg_disabled_multiline")], "is ignored"),
+            ([g("commented_out")], "no #[test]"),
+            ([g("doc_mentions_ignore"), g("after_trailing", gid="CASE_TWO")], None),
+            ([g("dup", "lib")], "ambiguous"),
+            ([g("a::tests::dup", "lib")], None),
+            ([g("b::tests::dup", "lib")], "is ignored"),
+            ([g("present", binary="../x")], "plain names"),
             ([g("present"), g("present_async")], "also used"),
         ]
         for guards, expect in cases:

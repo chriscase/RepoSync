@@ -22,7 +22,7 @@ On 2026-12-13 a company site running the older legacy build replayed an old SVN 
   - **Pruned records:** with old sync records removed the way retention would, a poll never lowers the SVN cursor or re-imports a revision.
   - **Paused pair is visible:** a pair the circuit breaker pauses shows that state in its status and audit log.
 - Backfill `docs/reliability/regression-guards/<issue>.json` for the stories merged into the epic from #389 to the start of wave 1: at least #390, #391, #392, #393, #394, #396, #400, #401, #402, #403, #420 and #422 (read each PR's tests on GitHub and pick the tests that prove its acceptance criteria; one to five per issue).
-- `scripts/regression_guards.py`: add a `--run` option that runs the listed tests by crate and binary with `cargo test -p <package> --test <binary> -- --exact <name>` (unit tests with `--lib`), so the guard set can run on its own; keep the stdlib-only rule and extend `--self-test`.
+- `scripts/regression_guards.py`: add a `--run` option that runs the listed tests, so the guard set can run on its own. Map the catalog's `crate` folder to its package name by reading `crates/<crate>/Cargo.toml` (`core` is `reposync-core`); run `cargo test -p <package> --test <binary> -- --exact <name>`, or `--lib -- --exact <full::module::path>` for unit tests (require the full module path for `lib` guards and make `--check` enforce it); and fail unless the output shows each guard ran and passed (`cargo test` exits 0 when no test matched). Keep the stdlib-only rule and extend `--self-test`.
 
 ### Files
 
@@ -39,7 +39,7 @@ On 2026-12-13 a company site running the older legacy build replayed an old SVN 
 
 ### Regression guards
 
-`docs/reliability/regression-guards/429.json` lists the six incident tests.
+`docs/reliability/regression-guards/429.json` lists the six incident tests. The house rule that each guard must fail before the change does not apply to this story's backfill files or to incident tests that already pass on the base; say in the PR which incident tests failed before #427/#428 (by reverting them locally).
 
 ### Done checks
 

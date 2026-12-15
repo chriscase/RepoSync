@@ -22,7 +22,7 @@ Found while fixing restart (#402):
 
 ### Files
 
-- **You own:** `crates/core/src/writer_fence.rs`, new CLI file `crates/cli/src/writer_lease.rs` and its registration in `crates/cli/src/main.rs`, new test file `crates/core/tests/writer_lease_418.rs`, new `docs/writer-lease.md` ("Writer lease is stuck": what the refusal means, how to preview and release), `Dockerfile.reliability` only if a comment is needed.
+- **You own:** `crates/core/src/writer_fence.rs`, new CLI file `crates/cli/src/writer_lease.rs`, `crates/cli/src/main.rs` (its registration; #411 adds one registration line there too), new test file `crates/core/tests/writer_lease_418.rs`, new `docs/writer-lease.md` ("Writer lease is stuck": what the refusal means, how to preview and release), `Dockerfile.reliability` only if a comment is needed.
 - **Call-site change allowed:** one link line to `docs/writer-lease.md` in `docs/troubleshooting.md` (owned by #412 in this wave). Name it.
 - **Do not edit:** every other file under `crates/core/src/` (except one-line call sites you name), `crates/daemon/` (except a refusal message that points to the command; name it), `.github/`, `scripts/`, the schema.
 

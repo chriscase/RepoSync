@@ -12,15 +12,15 @@ There is no committed contract for this yet. As the **first commit** of your PR,
 
 An operator command and web action, **preview** and **apply**, for one Team pair:
 
-- **Preview** lists every file at the Git tip that carries `svn:keywords` in SVN (at the pair's SVN checkpoint) and whose Git bytes differ from SVN's stored bytes only by expanded keywords (`contract_keywords(git_bytes) == svn stored bytes`). It lists separately any keyword file whose Git bytes differ in some other way (those are not touched). No writes.
+- **Preview** lists every file at the Git tip that carries `svn:keywords` in SVN (at the pair's SVN checkpoint) and whose Git bytes differ from SVN's stored bytes (`git_bytes != stored`) only by expanded keywords (`contract_keywords(git_bytes) == stored`). Files already equal to the stored form are not listed. It lists separately any keyword file whose Git bytes differ in some other way (those are not touched). No writes.
 - **Apply** writes **one Git commit** on the pair's branch replacing those files' bytes with SVN's stored bytes, with a clear message and the tool's own receipt so it is never sent back to SVN, and pushes it. **No SVN write.** It is journaled (a `kv_state` record, no schema migration) so a crash between commit and push is finished or rolled back on restart, and running apply again is a no-op.
 - Refused while the pair is syncing, held for any other reason, has pending Git-to-SVN work, or is not a Team pair; each refusal is named.
 - After apply, a Git edit to one of those files syncs to SVN (it is no longer held), and the legacy site upgrade's check passes for that tip.
 
 ### Files
 
-- **You own:** new `crates/core/src/keyword_repair.rs`, `crates/core/src/legacy_site_tree.rs` (only to make `contract_keywords` and `keyword_names` `pub(crate)` if needed), new CLI subcommand in `crates/cli/src/` (new file `keyword_repair.rs` plus its registration in `crates/cli/src/main.rs`), new web route in a new `crates/web/src/api/keyword_repair.rs` plus its one-line registration, new test `crates/core/tests/keyword_repair_411.rs`, `docs/reliability/contracts/411-keyword-repair.md`, `docs/coworker/` (one short section), `docs/troubleshooting.md` (the `svn_would_store_other_bytes` entry points to the repair).
-- **Call-site change allowed:** one line each in `crates/core/src/lib.rs`, `crates/web/src/api/mod.rs` (route registration). Name them.
+- **You own:** new `crates/core/src/keyword_repair.rs`, `crates/core/src/legacy_site_tree.rs` (only to make `keyword_names` `pub(crate)`; `contract_keywords` already is), new CLI file `crates/cli/src/keyword_repair.rs`, new web route file `crates/web/src/api/keyword_repair.rs`, new test `crates/core/tests/keyword_repair_411.rs`, `docs/reliability/contracts/411-keyword-repair.md`, new `docs/coworker/keyword-repair.md`.
+- **Call-site change allowed:** the subcommand registration in `crates/cli/src/main.rs` (owned by #418 in this wave), one line each in `crates/core/src/lib.rs` and `crates/web/src/api/mod.rs` (route registration), and one link line to `docs/coworker/keyword-repair.md` from the `svn_would_store_other_bytes` entry in `docs/troubleshooting.md` (owned by #412 in this wave). Name them.
 - **Do not edit:** `crates/core/src/sync_engine.rs`, `crates/core/src/import.rs`, `crates/core/src/lfs.rs`, `crates/core/src/pending_frontier.rs`, `crates/core/src/skip_commit.rs`, `crates/core/src/managed_remove.rs`, `crates/core/src/writer_fence.rs`, `crates/daemon/`, `web-ui/` (a UI button is a later story; the API and CLI are enough).
 
 ### Acceptance criteria (real `svn`, `svnadmin`, Git)

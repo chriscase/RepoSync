@@ -451,7 +451,8 @@
     "crates/core/src/legacy_site_tree.rs",
     "crates/cli/src/keyword_repair.rs",
     "crates/web/src/api/keyword_repair.rs",
-    "docs/reliability/contracts/411-keyword-repair.md"
+    "docs/reliability/contracts/411-keyword-repair.md",
+    "docs/coworker/keyword-repair.md"
    ]
   },
   {
@@ -513,7 +514,8 @@
     "crates/core/src/writer_fence.rs",
     "crates/cli/src/writer_lease.rs",
     "Dockerfile.reliability",
-    "docs/writer-lease.md"
+    "docs/writer-lease.md",
+    "crates/cli/src/main.rs"
    ],
    "note": "Safety-critical: the prompt makes Codex prefer refusing to guessing; Claude reviews line by line."
   },
