@@ -27,8 +27,10 @@ File format:
 
 `crate` is the folder under crates/. `binary` is the integration-test target
 (the file or folder name under crates/<crate>/tests/), or "lib" for a unit test
-inside crates/<crate>/src/. `test` is the function name; a unit test may give
-its module path (`svn::parser::tests::name`): only the last segment is matched.
+inside crates/<crate>/src/. `test` is the function name, optionally with its module path
+relative to the target (`svn::parser::tests::name` for crates/core/src/svn/parser.rs,
+inline `mod tests` included). With a path, the module chain must match exactly; a
+bare name must be unique in the target.
 Standard library only.
 """
 from __future__ import annotations
@@ -45,8 +47,10 @@ CATALOG = Path("docs/reliability/regression-guards")
 ID_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,79}$")
 TEST_ATTR = re.compile(r"#\[\s*(?:[a-z_]+::)?test\b|#\[\s*rstest\b")
 # A bare #[ignore] or an ignore inside #[cfg_attr(..., ignore)] both disable a test.
-IGNORE_ATTR = re.compile(r"#\[\s*ignore\b|#\[\s*cfg_attr\s*\([\s\S]*?\bignore\b")
-LINE_COMMENT = re.compile(r"//.*$")
+IGNORE_ATTR = re.compile(r"#\[\s*ignore\b|#\[\s*cfg_attr\s*\([^\]]*?\bignore\b")
+LINE_COMMENT = re.compile(r"/\*.*?\*/|//.*$")
+STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
+MOD_OPEN = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{")
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
@@ -93,8 +97,34 @@ def attributes_above(lines: list[str], i: int) -> str | None:
     return "\n".join(block)
 
 
-def find_tests(files: list[Path], name: str) -> list[tuple[str, Path]]:
-    """Every definition of fn `name`: ("ok"|"ignored"|"not_test", file)."""
+def module_chain(lines: list[str], i: int) -> list[str]:
+    """Inline `mod x {` blocks that enclose line i (brace counting, strings and comments ignored)."""
+    stack: list[tuple[str, int]] = []
+    depth = 0
+    for line in lines[:i]:
+        text = code(STRING.sub('""', line))
+        m = MOD_OPEN.match(text)
+        if m:
+            stack.append((m.group(1), depth + 1))
+        depth += text.count("{") - text.count("}")
+        while stack and depth < stack[-1][1]:
+            stack.pop()
+    return [name for name, _ in stack]
+
+
+def file_chain(path: Path, base: Path) -> list[str]:
+    """Module path of a file relative to its target root (src/ or tests/<binary>/)."""
+    if path.is_relative_to(base):
+        parts = list(path.relative_to(base).with_suffix("").parts)
+    else:  # tests/<binary>.rs itself
+        parts = []
+    if parts and parts[-1] in ("mod", "lib", "main"):
+        parts = parts[:-1]
+    return parts
+
+
+def find_tests(files: list[Path], name: str, base: Path) -> list[tuple[str, Path, list[str]]]:
+    """Every definition of fn `name`: (state, file, module chain); state is ok, ignored or not_test."""
     pattern = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+%s\s*[(<]" % re.escape(name))
     found = []
     for path in files:
@@ -102,28 +132,23 @@ def find_tests(files: list[Path], name: str) -> list[tuple[str, Path]]:
         for i, line in enumerate(lines):
             if not pattern.match(line):
                 continue
+            chain = file_chain(path, base) + module_chain(lines, i)
             block = attributes_above(lines, i)
             if block is None or not TEST_ATTR.search(block):
-                found.append(("not_test", path))
+                found.append(("not_test", path, chain))
             elif IGNORE_ATTR.search(block):
-                found.append(("ignored", path))
+                found.append(("ignored", path, chain))
             else:
-                found.append(("ok", path))
+                found.append(("ok", path, chain))
     return found
 
 
-def narrow(found: list[tuple[str, Path]], test: str, root: Path) -> list[tuple[str, Path]]:
-    """Keep definitions whose file path contains the guard's module segments, in order."""
-    segs = [s for s in test.split("::")[:-1] if s != "tests"]
+def narrow(found, test: str):
+    """With a module path, keep the definition whose module chain matches it exactly."""
+    segs = test.split("::")[:-1]
     if not segs:
         return found
-    kept = []
-    for state, path in found:
-        parts = [p for p in path.relative_to(root).with_suffix("").parts if p not in ("mod", "src", "tests")]
-        it = iter(parts)
-        if all(any(seg == p for p in it) for seg in segs):
-            kept.append((state, path))
-    return kept
+    return [f for f in found if f[2] == segs]
 
 
 def check(root: Path) -> list[str]:
@@ -178,14 +203,15 @@ def check(root: Path) -> list[str]:
             if not files:
                 errors.append(f"{where}: no test target crates/{g['crate']}/tests/{g['binary']}")
                 continue
-            found = narrow(find_tests(files, g["test"].split("::")[-1]), g["test"], root)
+            base = root / "crates" / g["crate"] / ("src" if g["binary"] == "lib" else f"tests/{g['binary']}")
+            found = narrow(find_tests(files, g["test"].split("::")[-1], base), g["test"])
             if not found:
                 errors.append(f"{where}: test {g['test']} not found in {g['crate']}/{g['binary']}")
             elif len(found) > 1:
-                where_all = ", ".join(str(p.relative_to(root)) for _, p in found)
-                errors.append(f"{where}: {g['test']} is ambiguous ({where_all}); give its module path")
+                where_all = ", ".join("::".join(c + [g["test"].split("::")[-1]]) + f" ({p.relative_to(root)})" for _, p, c in found)
+                errors.append(f"{where}: {g['test']} is ambiguous: {where_all}; give its module path")
             else:
-                state, path = found[0]
+                state, path, _ = found[0]
                 if state == "ignored":
                     errors.append(f"{where}: test {g['test']} is ignored in {path.relative_to(root)}")
                 elif state == "not_test":
@@ -216,7 +242,12 @@ def self_test() -> int:
             "// #[test]\nfn commented_out() {}\n\n"
             "/// Was #[ignore] before the fix.\n#[test]\nfn doc_mentions_ignore() {}\n\n"
             "#[test]\n#[ignore]\nfn before() {} // trailing note\n#[test]\nfn after_trailing() {}\n")
-        (root / "crates/core/src/a.rs").write_text("#[cfg(test)]\nmod tests {\n    #[test]\n    fn dup() {}\n}\n")
+        (root / "crates/core/src/a.rs").write_text(
+            "#[cfg(test)]\nmod tests {\n    #[test]\n    fn dup() {}\n    mod inner {\n        #[test]\n        fn deep() { let s = \"}\"; }\n    }\n}\n"
+            "mod other {\n    #[test]\n    #[ignore]\n    fn deep() {}\n}\n")
+        with (tests / "guard.rs").open("a") as f:
+            f.write("\n#[test]\nfn before_block() {} /* note */\nfn blockleak() {}\n\n"
+                    "#[test]\n#[should_panic(expected = \"we ignore it\")]\nfn panics() { panic!(\"we ignore it\") }\n")
         (root / "crates/core/src/b.rs").write_text("#[cfg(test)]\nmod tests {\n    #[test]\n    #[ignore]\n    fn dup() {}\n}\n")
         cat = root / CATALOG
         cat.mkdir(parents=True)
@@ -240,6 +271,12 @@ def self_test() -> int:
             ([g("doc_mentions_ignore"), g("after_trailing", gid="CASE_TWO")], None),
             ([g("dup", "lib")], "ambiguous"),
             ([g("a::tests::dup", "lib")], None),
+            ([g("a::tests::inner::deep", "lib")], None),
+            ([g("a::other::deep", "lib")], "is ignored"),
+            ([g("a::deep", "lib")], "not found"),
+            ([g("tests::unit_ok", "lib")], None),
+            ([g("blockleak")], "no #[test]"),
+            ([g("panics")], None),
             ([g("b::tests::dup", "lib")], "is ignored"),
             ([g("present", binary="../x")], "plain names"),
             ([g("present"), g("present_async")], "also used"),

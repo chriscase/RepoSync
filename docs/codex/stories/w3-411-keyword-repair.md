@@ -20,7 +20,7 @@ An operator command and web action, **preview** and **apply**, for one Team pair
 ### Files
 
 - **You own:** new `crates/core/src/keyword_repair.rs`, `crates/core/src/legacy_site_tree.rs` (only to make `keyword_names` `pub(crate)`; `contract_keywords` already is), new CLI file `crates/cli/src/keyword_repair.rs`, new web route file `crates/web/src/api/keyword_repair.rs`, new test `crates/core/tests/keyword_repair_411.rs`, `docs/reliability/contracts/411-keyword-repair.md`, new `docs/coworker/keyword-repair.md`.
-- **Call-site change allowed:** the subcommand registration in `crates/cli/src/main.rs` (owned by #418 in this wave), one line each in `crates/core/src/lib.rs` and `crates/web/src/api/mod.rs` (route registration), and one link line to `docs/coworker/keyword-repair.md` from the `svn_would_store_other_bytes` entry in `docs/troubleshooting.md` (owned by #412 in this wave). Name them.
+- **Call-site change allowed:** the subcommand registration in `crates/cli/src/main.rs` (owned by #418 in this wave: a `mod` line, an enum variant and a match arm), one line each in `crates/core/src/lib.rs` and `crates/web/src/api/mod.rs` (route registration), and one link line to `docs/coworker/keyword-repair.md` from the `svn_would_store_other_bytes` entry in `docs/troubleshooting.md` (owned by #412 in this wave). Name them.
 - **Do not edit:** `crates/core/src/sync_engine.rs`, `crates/core/src/import.rs`, `crates/core/src/lfs.rs`, `crates/core/src/pending_frontier.rs`, `crates/core/src/skip_commit.rs`, `crates/core/src/managed_remove.rs`, `crates/core/src/writer_fence.rs`, `crates/daemon/`, `web-ui/` (a UI button is a later story; the API and CLI are enough).
 
 ### Acceptance criteria (real `svn`, `svnadmin`, Git)

@@ -268,7 +268,7 @@
     "crates/core/src/svn/",
     "docs/reliability/regression-guards/427.json"
    ],
-   "note": "Call-site lines allowed in sync_engine.rs (#405) and import.rs (#404), plus one variant in errors.rs.",
+   "note": "Call-site lines allowed in sync_engine.rs (#405), import.rs (#404) and snapshot.rs, plus one variant in errors.rs.",
    "short": "Incomplete read guard"
   },
   {
