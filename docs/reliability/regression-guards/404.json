@@ -1,0 +1,41 @@
+{
+  "issue": 404,
+  "title": "Match Git author bytes without replacing SVN attribution",
+  "guards": [
+    {
+      "id": "AUTHOR_404_IMPORT",
+      "crate": "core",
+      "binary": "author_edges_404",
+      "test": "full_import_records_the_published_git_author",
+      "proves": "Managed full import maps the literal bare Git author for leading/trailing spaces and paired quotes."
+    },
+    {
+      "id": "AUTHOR_404_TEAM",
+      "crate": "core",
+      "binary": "author_edges_404",
+      "test": "team_cycle_records_the_published_git_author",
+      "proves": "Each Team push keeps the SVN principal on its receipt and must record the published Git identity separately on commit_map."
+    },
+    {
+      "id": "AUTHOR_404_PLAIN",
+      "crate": "core",
+      "binary": "author_edges_404",
+      "test": "plain_author_preserves_internal_spaces",
+      "proves": "An ordinary mapped author keeps its internal spacing and email."
+    },
+    {
+      "id": "AUTHOR_404_IMPORT_REFUSAL",
+      "crate": "core",
+      "binary": "author_edges_404",
+      "test": "all_edge_name_rejected_without_a_mapping",
+      "proves": "When Git refuses an all-edge name the import publishes neither a branch nor a commit mapping."
+    },
+    {
+      "id": "AUTHOR_404_TEAM_REFUSAL",
+      "crate": "core",
+      "binary": "author_edges_404",
+      "test": "team_rejects_all_edge_name_before_publication",
+      "proves": "When Git refuses an all-edge name Team leaves the imported ref and map intact without a new receipt."
+    }
+  ]
+}
