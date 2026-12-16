@@ -1,0 +1,76 @@
+{
+  "issue": 427,
+  "title": "Never import an SVN revision read incompletely",
+  "guards": [
+    {
+      "id": "SVN_LOG_MISSING_MSG",
+      "crate": "core",
+      "binary": "lib",
+      "test": "svn::parser::tests::missing_message_is_incomplete",
+      "proves": "A missing message is a retryable omission, not an empty commit message."
+    },
+    {
+      "id": "SVN_LOG_MISSING_PATHS",
+      "crate": "core",
+      "binary": "lib",
+      "test": "svn::parser::tests::malformed_or_missing_paths_is_incomplete",
+      "proves": "Missing paths and torn XML are incomplete; an intentionally empty message is accepted."
+    },
+    {
+      "id": "SVN_LOG_EXCERPT",
+      "crate": "core",
+      "binary": "lib",
+      "test": "svn::parser::tests::interrupted_entry_keeps_only_closed_prefix_and_redacts_excerpt",
+      "proves": "Only closed entries precede a torn entry, with bounded UTF-8 diagnostics stripped of URL userinfo."
+    },
+    {
+      "id": "SVN_LOG_RESTART",
+      "crate": "core",
+      "binary": "svn_incomplete_read_427",
+      "test": "server_restart_retries_once",
+      "proves": "Server outage remains nonpermanent and recovery publishes both paths exactly once."
+    },
+    {
+      "id": "SVN_LOG_HIDDEN",
+      "crate": "core",
+      "binary": "svn_incomplete_read_427",
+      "test": "hidden_path_blocks_entire_revision",
+      "proves": "A real partial visibility read cannot move the pair or publish the visible subset."
+    },
+    {
+      "id": "SVN_LOG_IMPORT",
+      "crate": "core",
+      "binary": "svn_incomplete_read_427",
+      "test": "import_and_snapshot_refuse_missing_message",
+      "proves": "Full import writes no Git history and snapshot does not silently discard the incomplete ancestry."
+    },
+    {
+      "id": "SVN_LOG_TORN",
+      "crate": "core",
+      "binary": "svn_incomplete_read_427",
+      "test": "interrupted_log_retries_on_the_next_poll",
+      "proves": "Interrupted and missing-message log reads block publication until the next complete poll."
+    },
+    {
+      "id": "SVN_LOG_PREFIX",
+      "crate": "core",
+      "binary": "svn_incomplete_read_427",
+      "test": "prefix_stops_before_gap_and_tail",
+      "proves": "Team sync publishes the complete prefix without acknowledging a hole or its tail."
+    },
+    {
+      "id": "SVN_LOG_RETRY",
+      "crate": "core",
+      "binary": "svn_incomplete_read_427",
+      "test": "one_fresh_read_repairs_an_entry_then_reads_the_tail",
+      "proves": "A complete fresh single-revision reply replaces an incomplete entry and the suffix is read in order."
+    },
+    {
+      "id": "SVN_LOG_MIXED_PENDING",
+      "crate": "core",
+      "binary": "svn_incomplete_read_427",
+      "test": "concurrent_git_change_waits_for_complete_svn_history",
+      "proves": "A pending Git edit cannot publish against a partial SVN conflict horizon."
+    }
+  ]
+}
