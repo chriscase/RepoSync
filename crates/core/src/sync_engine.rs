@@ -437,7 +437,7 @@ impl SyncEngine {
         let mut count = 0;
 
         for change in svn_changes {
-            if self.is_echo_commit(&change.message) {
+            if Self::is_svn_echo(&change.message) {
                 debug!(rev = change.revision, "skipping echo SVN revision");
                 continue;
             }
@@ -1034,7 +1034,7 @@ impl SyncEngine {
         let mut svn_wc_initialized = false;
 
         for change in git_changes {
-            if self.is_echo_commit(&change.message) {
+            if self.is_echo_commit(&change.message, &change.sha)? {
                 debug!(sha = %change.sha, "skipping echo Git commit");
                 continue;
             }
@@ -1631,6 +1631,7 @@ impl SyncEngine {
         // On a fresh DB connecting to a repo with existing commits, auto-detect
         // the highest SVN revision already synced by scanning git log for
         // sync markers like "[reposync] synced from SVN rNNN".
+        let mut detected_watermark = None;
         if last_rev == 0 {
             let detected = self.detect_last_svn_rev_from_git();
             if detected > 0 {
@@ -1638,13 +1639,7 @@ impl SyncEngine {
                     detected_rev = detected,
                     "Auto-detected last synced revision from existing git history"
                 );
-                let _ = self
-                    .db
-                    .set_state(&self.svn_rev_key(), &detected.to_string());
-                // Also persist to the repo table if available
-                if let Some(rid) = self.effective_repo_id() {
-                    let _ = self.db.update_repo_watermark(rid, detected, "");
-                }
+                detected_watermark = Some(detected);
                 last_rev = detected;
             }
         }
@@ -1678,15 +1673,41 @@ impl SyncEngine {
         let svn_info = svn.info().await.map_err(SyncError::SvnError)?;
         let head_rev = svn_info.latest_rev;
 
+        // Persist auto-detection only after a successful read. A partial
+        // response must leave even a fresh pair's stored cursor untouched.
+        let save_detected = || {
+            if let Some(detected) = detected_watermark {
+                let _ = self
+                    .db
+                    .set_state(&self.svn_rev_key(), &detected.to_string());
+                if let Some(rid) = self.effective_repo_id() {
+                    let _ = self.db.update_repo_watermark(rid, detected, "");
+                }
+            }
+        };
         if head_rev <= last_rev {
+            save_detected();
             debug!("SVN is up to date");
             return Ok(Vec::new());
         }
 
+        let pair = self.effective_repo_id().unwrap_or(&self.config.github.repo);
+        let name = self
+            .effective_repo_id()
+            .map(|id| self.db.get_repository(id))
+            .transpose()?
+            .flatten()
+            .map(|r| r.name);
         let entries = svn
-            .log(last_rev + 1, head_rev)
-            .await
-            .map_err(SyncError::SvnError)?;
+            .checked_sync_log(
+                last_rev + 1,
+                head_rev,
+                pair,
+                name.as_deref().unwrap_or(pair),
+            )
+            .await?;
+
+        save_detected();
 
         // Determine the trunk prefix to filter/strip when using standard layout.
         let trunk_prefix = if self.config.svn.layout == SvnLayout::Standard {
@@ -1702,7 +1723,7 @@ impl SyncEngine {
 
         let change_sets: Vec<SvnChangeSet> = entries
             .into_iter()
-            .filter(|e| !self.is_echo_commit(&e.message))
+            .filter(|e| !Self::is_svn_echo(&e.message))
             .map(|e| SvnChangeSet {
                 revision: e.revision,
                 author: e.author,
@@ -1805,7 +1826,7 @@ impl SyncEngine {
 
         let mut change_sets: Vec<GitChangeSet> = Vec::new();
         for c in commits {
-            if self.is_echo_commit(&c.message) {
+            if self.is_echo_commit(&c.message, &c.sha)? {
                 continue;
             }
             // Populate changed_files from the commit's diff.
@@ -2005,8 +2026,39 @@ impl SyncEngine {
     // Echo detection
     // -----------------------------------------------------------------------
 
-    fn is_echo_commit(&self, message: &str) -> bool {
-        message.contains(SYNC_MARKER)
+    fn trailer(message: &str) -> Option<&str> {
+        message.lines().rev().find(|s| !s.trim().is_empty())
+    }
+
+    fn is_svn_echo(message: &str) -> bool {
+        Self::trailer(message)
+            .and_then(|line| line.strip_prefix("[reposync] synced from Git "))
+            .is_some_and(|sha| {
+                (7..=40).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+    }
+
+    fn is_echo_commit(&self, message: &str, sha: &str) -> Result<bool, SyncError> {
+        let Some(rev) = Self::trailer(message)
+            .and_then(|line| line.strip_prefix("[reposync] synced from SVN r"))
+            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<i64>().ok())
+        else {
+            return Ok(false);
+        };
+        // NULL is the legacy single-pair namespace; never accept an unrelated
+        // pair's receipt, an abbreviated hash, or a failed attempt as evidence.
+        self.db
+            .conn()
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sync_records
+              WHERE repo_id IS ?1 AND svn_rev = ?2 AND git_sha = ?3
+              AND direction = 'svn_to_git' AND status = 'applied')",
+                rusqlite::params![self.effective_repo_id(), rev, sha],
+                |row| row.get(0),
+            )
+            .map_err(crate::errors::DatabaseError::from)
+            .map_err(SyncError::from)
     }
 
     fn try_auto_merge(&self, conflict: &Conflict) -> bool {
@@ -2222,6 +2274,27 @@ pub(crate) fn validate_file_paths_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_directional_svn_trailer_only() {
+        let trailer = "[reposync] synced from Git ";
+        for len in [7, 8, 40] {
+            assert!(SyncEngine::is_svn_echo(&format!(
+                "work\n\n{trailer}{}\r\n\n",
+                "A".repeat(len)
+            )));
+        }
+        for bad in [
+            "123456",
+            "123456g",
+            "1234567 ",
+            "1234567\nwork",
+            &"a".repeat(41),
+        ] {
+            assert!(!SyncEngine::is_svn_echo(&format!("{trailer}{bad}")));
+        }
+        assert!(!SyncEngine::is_svn_echo("[reposync] synced from SVN r1"));
+    }
 
     #[test]
     fn test_is_echo_commit() {

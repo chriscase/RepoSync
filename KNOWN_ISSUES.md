@@ -48,9 +48,12 @@
 
 ### 20. Echo loop — sandbox accumulated 3000+ duplicate SVN revisions
 - Caused by watermark being 0 after import (Bug 1, now fixed)
-- Echo detection (is_echo_commit) works but wasn't preventing reprocessing
+- At the time, marker detection wasn't preventing reprocessing
   because scheduler didn't know where import ended
 - Need to verify fix with clean test after watermark fix deployed
+
+### Team echo history and incomplete logs (#426)
+- Old Git copies with pruned receipts are not identifiable by their trailer alone; review before any historical replay. Persistent partial visibility or a missing log property can block the pair until corrected. See [troubleshooting](docs/troubleshooting.md#team-poll-reports-an-incomplete-svn-log).
 
 ## Hardening Needed
 
