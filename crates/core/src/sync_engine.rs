@@ -424,6 +424,54 @@ fn remaining_until(deadline: Instant) -> Duration {
 /// working copy on every platform.
 const MAX_LINK_TARGET_BYTES: usize = 1024;
 
+/// Classify the effective entry, not its target or a path on disk.
+fn git_link_for_svn(path: &str, mode: Option<i32>) -> Result<bool, &'static str> {
+    let link = mode == Some(0o120000);
+    if link && crate::import_links::is_git_control_name(path) {
+        return Err("git_control_name_link");
+    }
+    Ok(link)
+}
+
+/// Count CRLF as one ending. An unterminated final line is not another style.
+fn mixed_line_endings(bytes: &[u8]) -> bool {
+    let mut first = None;
+    let mut bytes = bytes.iter().copied().peekable();
+    while let Some(byte) = bytes.next() {
+        let ending = match byte {
+            b'\r' if bytes.next_if_eq(&b'\n').is_some() => 2,
+            b'\r' => 1,
+            b'\n' => 0,
+            _ => continue,
+        };
+        if *first.get_or_insert(ending) != ending {
+            return true;
+        }
+    }
+    false
+}
+
+/// Query the checked-out file, not a moving HEAD. Use literal WC operands
+/// and proplist so an absent property is distinct from a command failure.
+async fn native_eol(svn: &SvnClient, wc: &std::path::Path, path: &str) -> Result<bool, SyncError> {
+    let xml = svn
+        .run_svn_in_dir_public(wc, &["proplist", "--xml", "--verbose", "--", path])
+        .await
+        .map_err(SyncError::SvnError)?;
+    let doc = roxmltree::Document::parse(&xml)
+        .map_err(|e| SyncError::SvnError(crate::errors::SvnError::XmlParseError(e.to_string())))?;
+    if !doc.root_element().has_tag_name("properties") {
+        return Err(SyncError::SvnError(crate::errors::SvnError::XmlParseError(
+            "expected SVN properties".into(),
+        )));
+    }
+    Ok(doc.descendants().any(|n| {
+        n.has_tag_name("property")
+            && n.attribute("name") == Some("svn:eol-style")
+            && n.text() == Some("native")
+    }))
+}
+
 /// Put the bridge checkout back on `sha`.
 ///
 /// Git's own reset is used because it replaces a folder by a file or a link, and
@@ -5413,6 +5461,8 @@ impl SyncEngine {
             let mut executable_by_path: Vec<(String, bool, bool)> = Vec::new();
             let mut link_paths: std::collections::BTreeSet<String> =
                 std::collections::BTreeSet::new();
+            // A submodule deletion cannot authorize removal of an SVN file.
+            let mut submodule_folders = std::collections::BTreeSet::new();
             // Paths Git holds as a folder after this commit.
             let mut folder_paths: std::collections::BTreeSet<String> =
                 std::collections::BTreeSet::new();
@@ -5426,6 +5476,9 @@ impl SyncEngine {
                     // a file and a folder: this path itself is added or deleted.
                     if current == Some(0o040000) {
                         folder_paths.insert(path.clone());
+                        if previous == Some(0o160000) {
+                            submodule_folders.insert(path.as_str());
+                        }
                     }
                     // A submodule this commit removes, or turns into a folder,
                     // never reached SVN. Nothing is written for this path
@@ -5458,7 +5511,11 @@ impl SyncEngine {
                                 .flatten()
                                 .is_none_or(|blob| blob != *decided)
                         });
-                    if current == Some(0o120000) && !decided {
+                    if git_link_for_svn(path, current.filter(|_| !decided)).map_err(|reason| {
+                        self.record_history_block(reason, &format!(
+                            "Git commit {} would carry a link at '{path}', a name Git reserves for its rules. Nothing was written to SVN", change.sha
+                        ), Some(&change.sha), None, None, None)
+                    })? {
                         if let Some(target) = content {
                             if target.is_empty()
                                 || target.len() > MAX_LINK_TARGET_BYTES
@@ -5599,6 +5656,37 @@ impl SyncEngine {
 
             let confined = crate::svn::working_copy::ConfinedWorkingCopy::open(svn_wc_dir.path())
                 .map_err(wc_io)?;
+            // Only inspect ancestors on ENOTDIR. A link or an unrelated
+            // I/O failure must never be interpreted as an absent child.
+            let inspect = |path: &str, action: &str| -> Result<Option<NodeKind>, SyncError> {
+                let err = match confined.node_kind(path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => e,
+                    result => return result.map_err(wc_io),
+                };
+                for (at, _) in path.match_indices('/') {
+                    let prefix = &path[..at];
+                    match confined.node_kind(prefix).map_err(wc_io)? {
+                        Some(NodeKind::Directory) => continue,
+                        Some(NodeKind::File) if action != "D" => {
+                            return Err(self.record_history_block(
+                                "svn_file_where_git_has_folder",
+                                &format!("Git commit {} needs a folder at '{prefix}', but SVN still holds a file there. Nothing was written to SVN", change.sha),
+                                Some(&change.sha), None, None, None));
+                        }
+                        // Restoring a skipped folder to the retained file:
+                        // its children were never present in SVN.
+                        Some(NodeKind::File)
+                            if file_contents.iter().any(|(op, name, bytes)| {
+                                op != "D" && name == prefix && bytes.is_some()
+                            }) =>
+                        {
+                            return Ok(None)
+                        }
+                        _ => break,
+                    }
+                }
+                Err(wc_io(err))
+            };
             // 3a. Deletions first. A path that changes between a file and a
             // folder in one commit is free before what replaces it is written.
             // Nothing is looked up or removed through a link.
@@ -5606,7 +5694,12 @@ impl SyncEngine {
                 if action != "D" {
                     continue;
                 }
-                match confined.node_kind(file_path).map_err(wc_io)? {
+                if submodule_folders.contains(file_path.as_str()) {
+                    // Nothing from the pointer reached SVN. Leave any retained
+                    // file in place for the child-path check below.
+                    continue;
+                }
+                match inspect(file_path, action)? {
                     Some(NodeKind::File | NodeKind::Link) => deleted_files.push(file_path.as_str()),
                     Some(NodeKind::Directory) if !folder_paths.contains(file_path) => {
                         return Err(self.record_history_block(
@@ -5649,7 +5742,16 @@ impl SyncEngine {
                 let (false, Some(content)) = (action == "D", content) else {
                     continue;
                 };
-                let existing = confined.node_kind(file_path).map_err(wc_io)?;
+                let existing = inspect(file_path, action)?;
+                if existing == Some(NodeKind::File)
+                    && !link_paths.contains(file_path)
+                    && mixed_line_endings(content)
+                    && native_eol(&svn, svn_wc_dir.path(), file_path).await?
+                {
+                    return Err(self.record_history_block("svn_eol_style_mixed_endings",
+                        &format!("Git commit {} mixes line endings in '{file_path}', which has svn:eol-style native. Use LF throughout. Nothing was written to SVN", change.sha),
+                        Some(&change.sha), None, None, None));
+                }
                 debug!(
                     sha = %change.sha,
                     action = %action,
@@ -8218,6 +8320,21 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    #[test]
+    fn control_link_preflight_uses_only_name_and_mode() {
+        for name in [".gitignore", ".gitattributes", ".gitmodules"] {
+            for path in [name.to_string(), format!("a/b/{name}")] {
+                assert_eq!(
+                    git_link_for_svn(&path, Some(0o120000)),
+                    Err("git_control_name_link")
+                );
+                assert_eq!(git_link_for_svn(&path, Some(0o100644)), Ok(false));
+                assert_eq!(git_link_for_svn(&path, None), Ok(false));
+            }
+        }
+        assert_eq!(git_link_for_svn("a/ordinary", Some(0o120000)), Ok(true));
+    }
 
     fn init_git_probe_repo() -> tempfile::TempDir {
         let tmp = tempfile::tempdir().unwrap();
