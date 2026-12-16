@@ -469,6 +469,57 @@ pub fn svn_branch_address_problem(svn_url: &str, svn_branch: &str) -> Option<Str
     Some(crate::errors::redact_vcs_error_detail(&detail))
 }
 
+/// Pair APIs historically send a JSON array encoded as a string. Accept a
+/// native array too. Preserve omission (outer None), null (clear), and the
+/// original bytes of strings (save receipts and unchanged legacy values).
+/// Keep invalid shapes for the same field-specific 400 after authorization,
+/// rather than letting the JSON extractor return a 422 with input details.
+pub fn deserialize_path_rule<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Ok(Some(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(raw) => Some(raw),
+        other => Some(other.to_string()),
+    }))
+}
+
+fn path_rule_problem(setting: &str, raw: &str) -> Option<String> {
+    serde_json::from_str::<Vec<String>>(raw)
+        .err()
+        .map(|_| format!("{setting} must be a JSON array of strings"))
+}
+
+/// Check only new values. Drop echoed legacy fields from the edit so a
+/// concurrent repair is not undone when the current row is read for writing.
+pub fn validate_path_rule_edits(
+    stored: Option<&Repository>,
+    allowed: &mut Option<Option<String>>,
+    blocked: &mut Option<Option<String>>,
+) -> Result<(), String> {
+    for (setting, edit, previous) in [
+        (
+            "allowed_paths",
+            allowed,
+            stored.and_then(|r| r.allowed_paths.as_deref()),
+        ),
+        (
+            "blocked_patterns",
+            blocked,
+            stored.and_then(|r| r.blocked_patterns.as_deref()),
+        ),
+    ] {
+        if let Some(Some(raw)) = edit {
+            if Some(raw.as_str()) == previous {
+                *edit = None;
+            } else if let Some(problem) = path_rule_problem(setting, raw) {
+                return Err(problem);
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Repository {
     /// The LFS threshold in bytes; 0 when LFS is disabled. A stored value
     /// from before the bound saturates instead of overflowing.
@@ -494,8 +545,8 @@ impl Repository {
             ("allowed_paths", self.allowed_paths.as_deref()),
             ("blocked_patterns", self.blocked_patterns.as_deref()),
         ] {
-            if raw.is_some_and(|raw| serde_json::from_str::<Vec<String>>(raw).is_err()) {
-                return Some(format!("{setting} must be a JSON array of strings"));
+            if let Some(problem) = raw.and_then(|value| path_rule_problem(setting, value)) {
+                return Some(problem);
             }
         }
         None

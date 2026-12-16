@@ -420,7 +420,7 @@ async fn admin_and_bootstrap_matrix_preserves_existing_admission() {
                 "POST",
                 "/api/setup/apply",
                 json!({
-                    "svn_url":"", "svn_username":"", "git_api_url":"", "git_repo":""
+                    "svn_url":"file:///fixture", "svn_username":"", "git_api_url":"", "git_repo":""
                 })
             )
             .await
@@ -531,7 +531,7 @@ async fn server_configured_teams_url_is_reported_and_tested() {
 async fn first_run_window_closes_once_a_password_is_saved() {
     let (addr, state, server, _tmp) = fixture(false).await;
     let apply = |password: Option<&str>| {
-        let mut body = json!({"svn_url":"", "svn_username":"", "git_api_url":"", "git_repo":""});
+        let mut body = json!({"svn_url":"file:///fixture", "svn_username":"", "git_api_url":"", "git_repo":""});
         if let Some(p) = password {
             body["web_admin_password"] = json!(p);
         }

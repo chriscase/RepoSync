@@ -228,6 +228,8 @@ pub struct Scheduler {
     repo_cycle_entries: Arc<AtomicU64>,
     #[cfg(test)]
     sync_task_spawns: Arc<AtomicU64>,
+    #[cfg(test)]
+    pair_vcs_preparations: AtomicU64,
 }
 
 /// The daemon memory limit in bytes. A value too large to convert means no
@@ -279,6 +281,39 @@ fn pair_engine_config(
     app_config.for_pair(repo)
 }
 
+/// Record a transition, not a poll. The marker belongs to this registration
+/// (not a reusable display id); commit it together with the audit event so
+/// a failed insert is retried and a daemon restart cannot duplicate the row.
+fn record_settings_transition(
+    db: &Database,
+    id: &str,
+    problem: Option<&str>,
+) -> Result<(), reposync_core::errors::DatabaseError> {
+    db.transaction(|tx| {
+        let scope = reposync_core::db::repo_scope_identity::repository_scope_uuid(tx, id)?;
+        let key = format!("scheduler:settings-refusal:v1:{scope}");
+        let Some(details) = problem else {
+            tx.execute("DELETE FROM kv_state WHERE key=?1", [&key])?;
+            return Ok(());
+        };
+        let now = Utc::now().to_rfc3339();
+        let changed = tx.execute(
+            "INSERT INTO kv_state (key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at
+             WHERE value<>excluded.value",
+            rusqlite::params![key, details, now],
+        )?;
+        if changed != 0 {
+            tx.execute(
+                "INSERT INTO audit_log (action, author, details, created_at, success, repo_id)
+                 VALUES ('sync_refused', 'scheduler', ?1, ?2, 0, ?3)",
+                rusqlite::params![details, now, id],
+            )?;
+        }
+        Ok(())
+    })
+}
+
 impl Scheduler {
     pub fn new(
         sync_engine: Arc<SyncEngine>,
@@ -310,6 +345,8 @@ impl Scheduler {
             repo_cycle_entries: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             sync_task_spawns: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            pair_vcs_preparations: AtomicU64::new(0),
         }
     }
 
@@ -1043,17 +1080,26 @@ impl Scheduler {
                 continue;
             }
 
-            // A row saved before branch names were checked can still hold a
-            // name Git would misread, such as one starting with '-'. Refuse
-            // it before any Git command receives it.
-            if let Some(problem) = reposync_core::git::git_branch_name_problem(&repo.git_branch) {
-                warn!(
-                    repo_name = %repo_name,
-                    repo_id = %repo_id,
-                    setting = "git_branch",
-                    problem,
-                    "Git branch name is not usable; skipping sync until the pair is corrected"
-                );
+            // Older registrations can predate validation. Refuse the same
+            // problem shown on the pair page before any credentials or VCS
+            // preparation, even when the audit store is unavailable.
+            let problem = repo.sync_configuration_problem();
+            if let Err(error) = record_settings_transition(&self.db, &repo_id, problem.as_deref()) {
+                error!(repo_id = %repo_id, %error, "could not record sync settings transition");
+            }
+            if let Some(problem) = problem {
+                let setting = problem.split_whitespace().next().unwrap_or("settings");
+                if setting == "git_branch" {
+                    warn!(
+                        repo_id = %repo_id, setting, %problem,
+                        "Git branch name is not usable; skipping sync until the pair is corrected"
+                    );
+                } else {
+                    warn!(
+                        repo_id = %repo_id, setting, %problem,
+                        "refusing repository sync until the pair is corrected"
+                    );
+                }
                 continue;
             }
 
@@ -1089,6 +1135,10 @@ impl Scheduler {
                     continue;
                 }
             };
+
+            // No Git or SVN operation for this pair precedes this point.
+            #[cfg(test)]
+            self.pair_vcs_preparations.fetch_add(1, Ordering::Relaxed);
 
             // Read credentials from kv_state.
             // Chain: repo_id → parent → grandparent → … → global
@@ -1469,6 +1519,10 @@ static PARSED_ALLOWED_PATHS: std::sync::OnceLock<std::sync::Mutex<Vec<(String, V
 mod r23_restored_database;
 
 #[cfg(test)]
+#[path = "scheduler/pair_settings_tests.rs"]
+mod pair_settings_tests;
+
+#[cfg(test)]
 mod cancellation_tests {
     use super::*;
     use reposync_core::config::IdentityConfig;
@@ -1782,8 +1836,11 @@ mod cancellation_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rs113_actual_scheduler_selects_literal_branch_not_decoded_decoy() {
+        check_literal_branch_sync("rs113-scheduler", false).await;
+    }
+
+    pub(super) async fn check_literal_branch_sync(id: &str, exercise_refusal: bool) {
         let tmp = tempfile::tempdir().unwrap();
-        let id = "rs113-scheduler";
         let (mut scheduler, git_path) = scheduler_fixture(&tmp, id, "2000-01-01T00:00:00Z");
         scheduler.app_config.identity.email_domain = Some("example.invalid".into());
         let repository = tmp.path().join("svn");
@@ -1917,9 +1974,16 @@ mod cancellation_tests {
             .commit(&wc, "intended branch only", "fixture")
             .await
             .unwrap();
+        if exercise_refusal {
+            super::pair_settings_tests::check_refusal_then_repair(&scheduler, &repo).await;
+            assert_eq!(git_at(&git_path, &["rev-parse", "HEAD"]), oid);
+            assert_eq!(git_at(&bare_path, &["rev-parse", "refs/heads/main"]), oid);
+            assert_eq!(svn.info().await.unwrap().latest_rev, revision);
+        }
         scheduler.maybe_run_repo_cycles().await;
         let mut handles = scheduler.sync_handles.lock().await;
         assert_eq!(handles.len(), 1, "actual scheduler must admit this worker");
+        assert_eq!(scheduler.pair_vcs_preparations.load(Ordering::Relaxed), 1);
         (&mut handles[0]).await.unwrap();
         handles.clear();
         let observed_repo = scheduler.db.get_repository(id).unwrap().unwrap();

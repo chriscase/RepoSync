@@ -1,0 +1,55 @@
+{
+  "issue": 268,
+  "title": "Validate pair settings before saving and record each scheduler refusal transition",
+  "guards": [
+    {
+      "id": "SETUP_EMPTY_SVN_NO_WRITE",
+      "crate": "web",
+      "binary": "setup_apply_mapping_268",
+      "test": "empty_svn_apply_changes_nothing",
+      "proves": "Setup refuses an empty SVN URL before changing pairs, configuration, mappings or key/value state"
+    },
+    {
+      "id": "PAIR_CREATE_RULES",
+      "crate": "web",
+      "binary": "setup_apply_mapping_268",
+      "test": "create_rejects_malformed_rules",
+      "proves": "Create refuses malformed allowed paths and blocked patterns without a write"
+    },
+    {
+      "id": "PAIR_EDIT_RULES",
+      "crate": "web",
+      "binary": "setup_apply_mapping_268",
+      "test": "edit_rejects_malformed_rules",
+      "proves": "Edit refuses malformed allowed paths and blocked patterns without a write"
+    },
+    {
+      "id": "PAIR_SETUP_RULES",
+      "crate": "web",
+      "binary": "setup_apply_mapping_268",
+      "test": "setup_rejects_malformed_rules",
+      "proves": "Setup refuses malformed allowed paths and blocked patterns before mapping or database writes"
+    },
+    {
+      "id": "PAIR_RULES_ROUND_TRIP",
+      "crate": "web",
+      "binary": "setup_apply_mapping_268",
+      "test": "path_rules_round_trip_clear_and_preserve_legacy_values",
+      "proves": "Rule arrays persist, null clears, and unchanged old rules do not prevent editing other settings"
+    },
+    {
+      "id": "SCHEDULER_REFUSAL_THEN_REPAIR",
+      "crate": "daemon",
+      "binary": "lib",
+      "test": "scheduler::pair_settings_tests::audit_distinct_problems_then_sync_after_repair",
+      "proves": "Settings block VCS preparation with one safe audit per problem before an actual repaired SVN-to-Git sync"
+    },
+    {
+      "id": "SCHEDULER_REFUSAL_REARM",
+      "crate": "daemon",
+      "binary": "lib",
+      "test": "scheduler::pair_settings_tests::correction_rearms_identical_refusal",
+      "proves": "After a corrected cycle the same problem causes a new refusal, independent of writer-busy records"
+    }
+  ]
+}

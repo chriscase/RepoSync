@@ -123,6 +123,18 @@ struct CreateRepoRequest {
     auto_merge: bool,
     #[serde(default = "default_true")]
     enabled: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "reposync_core::models::deserialize_path_rule"
+    )]
+    allowed_paths: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "reposync_core::models::deserialize_path_rule"
+    )]
+    blocked_patterns: Option<Option<String>>,
 }
 
 fn default_github() -> String {
@@ -456,7 +468,7 @@ async fn list_repos(
 async fn create_repo(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
-    Json(body): Json<CreateRepoRequest>,
+    Json(mut body): Json<CreateRepoRequest>,
 ) -> Result<Json<RepoDetail>, AppError> {
     let (user_id, role) = validate_session_with_role(
         &state,
@@ -479,6 +491,12 @@ async fn create_repo(
     require_usable_svn_address(&body.svn_url, &body.svn_branch)?;
     require_usable_git_api_url(&body.git_api_url)?;
     require_usable_git_repo_name(&body.git_repo)?;
+    reposync_core::models::validate_path_rule_edits(
+        None,
+        &mut body.allowed_paths,
+        &mut body.blocked_patterns,
+    )
+    .map_err(AppError::BadRequest)?;
 
     let payload = serde_json::to_vec(&body).map_err(|e| AppError::Internal(e.to_string()))?;
     let request_id = body.save_request_id.clone();
@@ -511,8 +529,8 @@ async fn create_repo(
         sync_status: "idle".to_string(),
         total_syncs: 0,
         total_errors: 0,
-        allowed_paths: None,
-        blocked_patterns: None,
+        allowed_paths: body.allowed_paths.flatten(),
+        blocked_patterns: body.blocked_patterns.flatten(),
         consecutive_errors: 0,
         teams_webhook_url: None,
     };
@@ -621,7 +639,7 @@ async fn update_repo(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
-    Json(body): Json<RepositorySettingsUpdate>,
+    Json(mut body): Json<RepositorySettingsUpdate>,
 ) -> Result<Json<RepoDetail>, AppError> {
     let (user_id, role) = validate_session_with_role(
         &state,
@@ -669,10 +687,18 @@ async fn update_repo(
         || body.svn_branch().is_some()
         || body.git_api_url().is_some()
         || body.git_repo().is_some()
+        || body.allowed_paths.is_some()
+        || body.blocked_patterns.is_some()
     {
         let stored = db
             .get_repository(&id)
             .map_err(|e| AppError::Internal(e.to_string()))?;
+        reposync_core::models::validate_path_rule_edits(
+            stored.as_ref(),
+            &mut body.allowed_paths,
+            &mut body.blocked_patterns,
+        )
+        .map_err(AppError::BadRequest)?;
         if let Some(branch) = body.git_branch() {
             if stored.as_ref().map(|r| r.git_branch.as_str()) != Some(branch) {
                 require_valid_git_branch(branch)?;
