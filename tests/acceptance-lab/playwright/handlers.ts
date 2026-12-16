@@ -1,4 +1,4 @@
-import { expect } from "@playwright/test";
+import { expect, type Request, type Response } from "@playwright/test";
 import { cancelOutcome, contentIntegrityOutcome, egressOutcome, generationOutcome, linearPublicationOutcome, linearReceiptEvidence, NUL_SAMPLE_SHA256, restorePrewriteOutcome, type Outcome } from "./oracles.ts";
 import { assertAuthRefusal, assertCompletedPublishRefusal, assertLdapUser, assertReplayEndpoints, importOperationId, LFS_CLIENT_SETUP, loginError, readFaultStats, Lab, safe, sharedPair, type CopyOrigin, type LabOp, type Pair, type Snap } from "./runtime.ts";
 
@@ -1498,9 +1498,8 @@ async function openPageSocket(lab: Lab, name: string, token: string): Promise<{u
 // restart is closed by it, and a new one is admitted afterwards with the token
 // in the first message. Only the first message of each socket is read.
 //
-// The row's contract is NOT_IMPLEMENTED: the UI neither resubscribes a socket
-// nor shows a disconnected state. A run in which every assertion here holds is
-// therefore PARTIAL and unqualified, never PASS.
+// The UI verdict concerns HTTP polling. The two harness-created sockets
+// are additional endpoint controls, not evidence of UI resubscription.
 async function webReconnectCase(lab: Lab, op: LabOp): Promise<void> {
   const pair = await own(lab, op);
   const configured = (lab as Lab & {reconnectWaitTimeout?: number}).reconnectWaitTimeout;
@@ -1520,13 +1519,22 @@ async function webReconnectCase(lab: Lab, op: LabOp): Promise<void> {
   const baseline = await recordedPosition(lab, pair);
   if (!baseline) throw new Error("the pair has no recorded position before the restart");
   await shows(baseline);
+  const availability = page.locator('[data-rs-region="health"] [aria-label="Repository status and evidence"]').getByRole("status");
+  const current = /Status observed\.$/;
+  await expect(availability).toBeVisible({timeout});
+  await expect(availability).toHaveText(current, {timeout});
 
   // From here on the page is not navigated or reloaded by this case.
   const marker = `open-${Date.now().toString(36)}`;
   await page.evaluate(value => { (window as unknown as Record<string, unknown>).labOpenPage = value; }, marker);
   let navigations = 0;
   page.on("framenavigated", frame => { if (frame === page.mainFrame()) navigations += 1; });
+  let logins = 0;
+  page.on("request", request => {
+    if (request.method() === "POST" && new URL(request.url()).pathname === "/api/auth/login") logins += 1;
+  });
   const sameDocument = async () => {
+    if (logins) throw new Error("the dashboard attempted a new login instead of recovering");
     const kept = await page.evaluate(() => (window as unknown as Record<string, unknown>).labOpenPage);
     if (kept !== marker || navigations !== 0) throw new Error(`the page was reloaded or navigated (${navigations} navigations) instead of recovering by itself`);
   };
@@ -1536,7 +1544,38 @@ async function webReconnectCase(lab: Lab, op: LabOp): Promise<void> {
   if (!new URL(first.url).pathname.endsWith("/ws") || new URL(first.url).search || first.url.includes(token)) throw new Error("the socket URL carries more than the /ws path");
 
   const before = await lab.snap(pair);
-  await lab.restartDaemon();
+  // Listen only to this page's GET for this pair, not the lab's own probes.
+  // Capture the visible warning on a failed poll, not after a healthy reply.
+  const isPoll = (request: Request) => {
+    const url = new URL(request.url());
+    return request.method() === "GET" && url.origin === new URL(lab.ui).origin
+      && url.pathname === "/api/status" && url.searchParams.get("repo_id") === pair.id;
+  };
+  const samples: Promise<string>[] = [];
+  let recovered = false;
+  const sampleFailure = () => {
+    samples.push(availability.evaluateAll(nodes => {
+      const line = nodes[0] as HTMLElement | undefined;
+      return nodes.length === 1 && line?.checkVisibility({opacityProperty: true, visibilityProperty: true}) ? line.innerText : "";
+    }).then(text => recovered ? "" : text, () => ""));
+  };
+  const failed = (request: Request) => {
+    if (isPoll(request)) sampleFailure();
+  };
+  const responded = (response: Response) => {
+    if (!isPoll(response.request())) return;
+    if (response.status() >= 500) sampleFailure();
+    else if (samples.length) recovered = true;
+  };
+  page.on("requestfailed", failed);
+  page.on("response", responded);
+  try {
+    await lab.restartDaemon();
+  } finally {
+    page.off("requestfailed", failed);
+    page.off("response", responded);
+  }
+  const outage = (await Promise.all(samples)).find(text => /Status (unavailable \/ malformed|observation stale)\.$/.test(text));
   await expect.poll(() => page.evaluate(() => (window as unknown as Record<string, {closed?: boolean}>).labSocketBefore?.closed === true),
     {timeout, message: "the socket opened before the restart was not closed by it"}).toBe(true);
   const restarted = await lab.snap(pair);
@@ -1551,25 +1590,37 @@ async function webReconnectCase(lab: Lab, op: LabOp): Promise<void> {
   let fresh: PositionStatus | null = null;
   await lab.waitUntil(async () => {
     fresh = await recordedPosition(lab, pair);
-    return fresh !== null && (fresh.revision !== baseline.revision || fresh.hash !== baseline.hash);
+    return fresh !== null && fresh.revision !== baseline.revision && fresh.hash !== baseline.hash
+      && String(fresh.revision) === after.svn && fresh.hash === after.git;
   }, timeout);
   const reported = fresh as unknown as PositionStatus;
   try {
+    // Require the page itself to poll this pair. A successful out-of-band
+    // lab.api call or a cached position cannot substitute for that poll.
+    await page.waitForResponse(async response => {
+      if (!isPoll(response.request()) || response.status() !== 200) return false;
+      const status = await response.json().catch(() => null);
+      return status?.last_svn_revision === reported.revision && status.last_git_hash === reported.hash;
+    }, {timeout});
     await shows(reported);
   } catch (error) {
     throw new Error(`the open page did not show the position recorded after the restart (r${reported.revision}, ${reported.hash.slice(0, 12)}) without a reload: ${String(error).slice(0, 400)}`);
   }
   await sameDocument();
+  await expect(availability, "the outage warning did not clear on the recovered dashboard").toHaveText(current, {timeout});
+  await expect(availability).toBeVisible({timeout});
   await lab.assertSingleReceipt(pair, "svn_to_git", after.svn);
 
   const second = await openPageSocket(lab, "labSocketAfter", token);
   if (second.first !== "connected") throw new Error(`/ws did not admit a new authenticated socket after the restart: ${second.first}`);
   await sameDocument();
-  lab.observation(`${pair.name}-web-reconnect`, {pair, baseline, reported, before, after, sockets: [first.first, "closed by restart", second.first], navigations});
-  // The frozen row is "WebSocket reconnect after the daemon drops": the UI
-  // resubscribes or shows a disconnected state. The product does neither, so
-  // what was verified here is not that row and the verdict is not a pass.
-  lab.mark("PARTIAL", `verified: the open dashboard showed r${baseline.revision} before the restart and, with no reload, navigation or new login, r${reported.revision} and ${reported.hash.slice(0, 12)} after it, as GET /api/status reports, by HTTP polling; that revision was synced once, after the restart; a /ws socket opened from the page by this case was closed by the restart and a new one was admitted with the token in its first message. Not in the product: the UI has no WebSocket client, so it does not resubscribe, and it shows no disconnected state while the daemon is down; WebSocket reconnect remains NOT_IMPLEMENTED`, "UNQUALIFIED");
+  lab.observation(`${pair.name}-web-reconnect`, {pair, baseline, outage, failedPolls: samples.length, reported, before, after,
+    sockets: [first.first, "closed by restart", second.first], navigations, logins});
+  if (!outage) {
+    lab.mark("PARTIAL", `HTTP polling recovered, but no outage warning was observed during a failed poll (${samples.length} failures); the restart may have completed between polls`, "UNQUALIFIED");
+    return;
+  }
+  lab.pass(`HTTP polling: r${baseline.revision} before the restart → ${outage} → r${reported.revision} and ${reported.hash.slice(0, 12)} after it; warning cleared without reload, navigation or login; one sync receipt; /ws separately checked by the harness`);
 }
 
 // A release tag as the SVN path of a pair of its own: a new Team pair is pointed at

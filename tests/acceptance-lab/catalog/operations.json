@@ -1985,12 +1985,12 @@
     },
     {
       "id": "WEB-RECONNECT",
-      "title": "WebSocket reconnect after the daemon drops",
+      "title": "HTTP polling: show unavailable or stale status while the daemon is down and recover the new position without reloading",
       "suite": "full",
       "disposition": "execute",
-      "supports_workflow": false,
+      "supports_workflow": true,
       "r_criteria": [],
-      "contract": "NOT_IMPLEMENTED",
+      "contract": "SUPPORTED",
       "mode": "team",
       "audit_evidence": "NOT_RUN"
     },

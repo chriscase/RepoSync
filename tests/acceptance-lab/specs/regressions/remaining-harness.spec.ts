@@ -1003,7 +1003,7 @@ const mergeBefore: Snap = {svn: "1", git: base, maps: "1", records: "1", waterma
 
 // The daemon's progress, one step per snapshot read: nothing, then the side
 // commit as r2, then the main commit as r3 with both checkpoints on the merge.
-function mergeLab(steps: number, duplicate = false, mergeRevision = "") {
+function mergeLab(steps: number, duplicate = false, mergeRevision = "", lagging?: "gitColumn" | "gitWatermark") {
   let reads = 0;
   const step = () => Math.min(reads, steps);
   const fake: any = {
@@ -1013,7 +1013,9 @@ function mergeLab(steps: number, duplicate = false, mergeRevision = "") {
       const at = step();
       if (at < 2) return {...mergeBefore, git: merge};
       if (at === 2) return {...mergeBefore, git: merge, svn: "2", records: "2"};
-      return {svn: "3", git: merge, maps: "1", records: "3", watermark: "1", gitWatermark: merge, gitColumn: merge};
+      const settled = {svn: "3", git: merge, maps: "1", records: "3", watermark: "1", gitWatermark: merge, gitColumn: merge};
+      if (lagging && at === 3) settled[lagging] = base;
+      return settled;
     },
     appliedGitToSvn: async () => [
       ...(step() >= 2 ? [{git_sha: side, svn_rev: "2"}] : []),
@@ -1036,6 +1038,14 @@ test("merge DAG settle waits past the first SVN revision for both parents and th
   // The first revision alone (the old wait) was reached two reads earlier.
   expect(fake.reads()).toBeGreaterThanOrEqual(3);
 });
+
+for (const lagging of ["gitColumn", "gitWatermark"] as const) {
+  test(`merge DAG settle waits for ${lagging} even with both parent receipts and bytes`, async () => {
+    const fake = mergeLab(4, false, "", lagging);
+    expect(await requireMergeDagPublished(fake, mergePair, mergeBefore, merge)).toEqual({side: "2", main: "3"});
+    expect(fake.reads()).toBeGreaterThanOrEqual(4);
+  });
+}
 
 test("merge DAG settle is not satisfied by the first SVN revision alone", async () => {
   test.setTimeout(20_000);
