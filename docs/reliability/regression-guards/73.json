@@ -1,0 +1,41 @@
+{
+  "issue": 73,
+  "title": "Verify both sides of a held Team decision before reporting success",
+  "guards": [
+    {
+      "id": "CONFLICT_SVN_ABSENT_RESTORE",
+      "crate": "core",
+      "binary": "rs73_overlap_conflict",
+      "test": "decision_apply::rs73_proven_svn_absence_allows_exact_restoration",
+      "proves": "A real SVN deletion permits restoration of the decided text and the bystander file, verified after restart."
+    },
+    {
+      "id": "CONFLICT_SVN_CHILD_PRESENT",
+      "crate": "core",
+      "binary": "rs73_overlap_conflict",
+      "test": "decision_apply::rs73_present_svn_child_refuses_a_delete_decision",
+      "proves": "An opaque child present at the conflict revision is not absent, even when its parent is gone at HEAD."
+    },
+    {
+      "id": "CONFLICT_HELD_RESUME_ONCE",
+      "crate": "core",
+      "binary": "rs73_overlap_conflict",
+      "test": "decision_apply::rs73_held_pair_resumes_with_later_work_once",
+      "proves": "A durable hold stops later work until the decision; the next cycle applies both and maps the later revision once."
+    },
+    {
+      "id": "CONFLICT_PROPERTY_READ_RETRY",
+      "crate": "core",
+      "binary": "rs73_overlap_conflict",
+      "test": "decision_apply::rs73_property_read_error_leaves_the_request_retryable",
+      "proves": "A failed SVN proplist leaves both histories, cursors, mappings and the exact request intact for retry."
+    },
+    {
+      "id": "CONFLICT_MISSED_WRITE_FAILED",
+      "crate": "core",
+      "binary": "rs73_overlap_conflict",
+      "test": "decision_apply::rs73_a_missed_git_write_fails_readback_without_republication",
+      "proves": "A silently missed Git write is detected on read-back and stays failed on retry without republishing."
+    }
+  ]
+}

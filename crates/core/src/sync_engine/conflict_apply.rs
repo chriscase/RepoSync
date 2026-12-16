@@ -83,6 +83,41 @@ fn write_decided_content(
     Ok(())
 }
 
+// Fixture-only faults, scoped to one call on one engine (including block_in_place).
+// Dropping the future also drops the fault. No environment flags or durable records.
+#[cfg(all(debug_assertions, feature = "test-support"))]
+mod fixture {
+    use super::super::SyncStats;
+    use super::{SyncEngine, SyncError};
+
+    tokio::task_local! {
+        pub(super) static PROPERTY_READ: String;
+        pub(super) static MISSED_GIT_WRITE: String;
+    }
+
+    impl SyncEngine {
+        #[doc(hidden)]
+        pub async fn cycle_with_conflict_property_error(
+            &self,
+            path: &str,
+        ) -> Result<SyncStats, SyncError> {
+            PROPERTY_READ
+                .scope(path.into(), self.run_sync_cycle())
+                .await
+        }
+
+        #[doc(hidden)]
+        pub async fn cycle_with_missed_conflict_write(
+            &self,
+            path: &str,
+        ) -> Result<SyncStats, SyncError> {
+            MISSED_GIT_WRITE
+                .scope(path.into(), self.run_sync_cycle())
+                .await
+        }
+    }
+}
+
 impl SyncEngine {
     /// The pair whose waiting decisions this engine may start applying, when the service
     /// allows it.
@@ -318,6 +353,17 @@ impl SyncEngine {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
+        // Ask the real SVN client for an unavailable revision at the property read
+        // only; conflict detection still reads both original texts successfully.
+        #[cfg(all(debug_assertions, feature = "test-support"))]
+        let revision = if fixture::PROPERTY_READ
+            .try_with(|p| p == path)
+            .unwrap_or(false)
+        {
+            revision + 1
+        } else {
+            revision
+        };
         let props = svn.file_properties_at_rev(path, revision).await?;
         Ok(["svn:keywords", "svn:eol-style"]
             .iter()
@@ -388,6 +434,17 @@ impl SyncEngine {
         repo_path: &Path,
         overrides: &[(String, Option<String>)],
     ) -> Result<(), SyncError> {
+        // Model one silently lost write. Staging, both journals, the stored decision
+        // and the later read-back are untouched.
+        #[cfg(all(debug_assertions, feature = "test-support"))]
+        if let [(path, _)] = overrides {
+            if fixture::MISSED_GIT_WRITE
+                .try_with(|p| p == path)
+                .unwrap_or(false)
+            {
+                return Ok(());
+            }
+        }
         write_decided_content(repo_path, overrides)
     }
 
