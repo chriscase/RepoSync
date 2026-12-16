@@ -3,7 +3,7 @@
  "repo": "chriscase/RepoSync",
  "base": "epic/reposync-reliability-61",
  "goal": "Everything still buildable on the Reliability epic (#61), handed to Codex in gated waves: the file-kind limits, #268 and #73, the lab's PARTIAL rows, the Dec 13 incident fixes (legacy hotfix, incomplete-read guard, diagnostics), the remaining import, repair, skip, cleanup and writer-lease stories, and a regression-guard catalog so none of it can quietly come back.",
- "updated": "2026-12-15",
+ "updated": "2026-12-16",
  "defaults": [
   "Goal: everything still buildable on the Reliability epic #61, plus the Dec 13 incident fixes. Partial Sync #52, tags and releases, the live team instance, runners and the hook-gate lane (#213, #309) stay with Chris.",
   "Base branch: epic/reposync-reliability-61 for every story except the legacy hotfix #426, which targets legacy/team-install-hotfix (the line the site runs). main is far behind the epic and is never a target.",
@@ -80,8 +80,8 @@
   {
    "n": 1,
    "name": "Wave 1",
-   "gate": "Open once this playbook's PR #419 merges (it adds the regression-guard checker every prompt runs). #403, LDAP #420 and Git tags #422 are already in.",
-   "gate_state": "waiting",
+   "gate": "Open: this playbook (#419) merged into the epic on Dec 16 (9d600a7), so the regression-guard checker every prompt runs is in. #403, LDAP #420 and Git tags #422 are already in.",
+   "gate_state": "open",
    "prompts": true,
    "prs": [
     419
