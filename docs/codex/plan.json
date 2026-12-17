@@ -167,7 +167,7 @@
    "branch": "codex/404-commit-map-author",
    "title": "Commit map records the author Git stored",
    "prompt": "stories/w1-404-commit-map-author.md",
-   "status": "decision",
+   "status": "merged",
    "closes": true,
    "owns": [
     "crates/core/src/identity/",
@@ -175,7 +175,7 @@
     "docs/identity-mapping.md"
    ],
    "short": "Commit-map author",
-   "note": "Codex stopped: Team sync writes no commit-map rows. Waiting on Chris to choose the Team Git-author contract."
+   "note": "Full fix (Chris): Team Git-author receipt plus import author. Follow-ups in #438."
   },
   {
    "id": "405",
