@@ -78,6 +78,7 @@ async fn fixture(mapping_file: Option<&str>) -> Fixture {
     );
     let app = Router::new()
         .merge(api::setup::routes())
+        .merge(api::repos::routes())
         .merge(api::config::routes())
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -100,7 +101,7 @@ async fn fixture(mapping_file: Option<&str>) -> Fixture {
 
 fn apply_body(mapping_file: Option<&str>, mappings: Value) -> Value {
     let mut body = json!({
-        "svn_url": "", "svn_username": "", "git_api_url": "", "git_repo": "fixture/repo",
+        "svn_url": "file:///fixture", "svn_username": "", "git_api_url": "", "git_repo": "fixture/repo",
         "web_admin_password": "new-admin-pass",
         "identity_mappings": mappings,
     });
@@ -957,4 +958,159 @@ async fn setup_apply_keeps_github_logins_saved_in_settings() {
             {"svn_username":"ops","name":"Ops","email":"ops@example.invalid","github":"ops-gh"},
         ])
     );
+}
+
+type KvRows = Vec<(String, String, String)>;
+
+fn pair_and_state(f: &Fixture) -> (Value, KvRows) {
+    let pairs = serde_json::to_value(f.state.db.list_repositories().unwrap()).unwrap();
+    let db = f.state.db.conn();
+    let mut stmt = db
+        .prepare("SELECT key,value,updated_at FROM kv_state ORDER BY key")
+        .unwrap();
+    let kv = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    (pairs, kv)
+}
+
+#[tokio::test]
+async fn empty_svn_apply_changes_nothing() {
+    let f = fixture(None).await;
+    std::fs::write(&f.state.config_path, "untouched").unwrap();
+    let before = pair_and_state(&f);
+    let mut body = apply_body(None, hostile());
+    body["svn_url"] = json!("");
+    let (status, response) = apply(&f, body).await;
+    assert_eq!(status, 400);
+    assert!(response.to_string().contains("SVN URL"));
+    assert!(pair_and_state(&f) == before);
+    assert_eq!(
+        std::fs::read_to_string(&f.state.config_path).unwrap(),
+        "untouched"
+    );
+    assert!(!f.tmp.path().join("identity-mappings.toml").exists());
+}
+
+async fn save_rules(f: &Fixture, route: &str, changes: Value) -> (u16, Value) {
+    let mut payload = if route == "apply" {
+        apply_body(None, json!([]))
+    } else {
+        json!({"name":"new name","svn_url":"file:///fixture","git_repo":"fixture/repo"})
+    };
+    payload
+        .as_object_mut()
+        .unwrap()
+        .remove("web_admin_password");
+    payload
+        .as_object_mut()
+        .unwrap()
+        .extend(changes.as_object().unwrap().clone());
+    if route == "apply" {
+        return apply(f, payload).await;
+    }
+    let client = reqwest::Client::new();
+    let url = format!("http://{}/api/repos", f.addr);
+    let req = if route == "create" {
+        client.post(url)
+    } else {
+        let id = &f.state.db.list_repositories().unwrap()[0].id;
+        client.put(format!("{url}/{id}"))
+    };
+    let resp = req.bearer_auth(TOKEN).json(&payload).send().await.unwrap();
+    (
+        resp.status().as_u16(),
+        resp.json().await.unwrap_or(Value::Null),
+    )
+}
+
+async fn invalid_rules(route: &str) {
+    let f = fixture(None).await;
+    if route == "edit" {
+        assert_eq!(save_rules(&f, "create", json!({})).await.0, 200);
+    }
+    let before = pair_and_state(&f);
+    for key in ["allowed_paths", "blocked_patterns"] {
+        for bad in [
+            json!("\"private\""),
+            json!("{}"),
+            json!("[1]"),
+            json!("{"),
+            json!("null"),
+            json!({"private":1}),
+            json!(["private", 1]),
+        ] {
+            let (status, body) =
+                save_rules(&f, route, json!({(key):bad,"identity_mappings":hostile()})).await;
+            assert_eq!(status, 400, "{route} {key} {bad}");
+            assert!(body.to_string().contains(key));
+            assert!(!body.to_string().contains("private"));
+            assert!(pair_and_state(&f) == before);
+            assert!(!f.tmp.path().join("identity-mappings.toml").exists());
+        }
+    }
+}
+
+#[tokio::test]
+async fn create_rejects_malformed_rules() {
+    invalid_rules("create").await;
+}
+
+#[tokio::test]
+async fn edit_rejects_malformed_rules() {
+    invalid_rules("edit").await;
+}
+
+#[tokio::test]
+async fn setup_rejects_malformed_rules() {
+    invalid_rules("apply").await;
+}
+
+#[tokio::test]
+async fn path_rules_round_trip_clear_and_preserve_legacy_values() {
+    for route in ["create", "apply"] {
+        let f = fixture(None).await;
+        let rules = json!({"allowed_paths":["docs/"],"blocked_patterns":"[\"*.bin\"]"});
+        let (status, _) = save_rules(&f, route, rules).await;
+        assert_eq!(status, 200);
+        let pair = || f.state.db.list_repositories().unwrap().remove(0);
+        assert_eq!(pair().allowed_paths.as_deref(), Some("[\"docs/\"]"));
+        assert_eq!(pair().blocked_patterns.as_deref(), Some("[\"*.bin\"]"));
+        for endpoint in ["edit", "apply"] {
+            let mut old = pair();
+            old.allowed_paths = Some("{}".into());
+            f.state.db.update_repository(&old).unwrap();
+            let (status, _) = save_rules(
+                &f,
+                endpoint,
+                json!({"allowed_paths":"{}","blocked_patterns":["*.exe"]}),
+            )
+            .await;
+            assert_eq!(status, 200);
+            assert_eq!(pair().allowed_paths.as_deref(), Some("{}"));
+            assert_eq!(pair().blocked_patterns.as_deref(), Some("[\"*.exe\"]"));
+            assert_eq!(
+                save_rules(&f, endpoint, json!({"blocked_patterns":"{"}))
+                    .await
+                    .0,
+                400
+            );
+            assert_eq!(save_rules(&f, endpoint, json!({})).await.0, 200);
+            assert_eq!(pair().allowed_paths.as_deref(), Some("{}"));
+            assert_eq!(
+                save_rules(
+                    &f,
+                    endpoint,
+                    json!({"allowed_paths":null,"blocked_patterns":null})
+                )
+                .await
+                .0,
+                200
+            );
+            assert_eq!(pair().allowed_paths, None);
+            assert_eq!(pair().blocked_patterns, None);
+        }
+    }
 }

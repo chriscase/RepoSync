@@ -22,6 +22,24 @@ RepoSync is configured via a TOML file, typically at `/etc/reposync/config.toml`
 | `branches` | string | no | Custom branches path |
 | `tags` | string | no | Custom tags path |
 
+### Pair settings and refused cycles
+
+Setup Apply requires a usable SVN URL even on first run. Pair creation,
+edits and Setup Apply accept `allowed_paths` and `blocked_patterns` as JSON
+arrays of strings (for example `["src/"]`) or strings encoding those arrays.
+Omit a field to leave it alone, or send JSON `null` to clear it. `[]` also
+means no restriction for that rule. The string `"null"` is not an array.
+An invalid change returns HTTP 400 before saving. An unchanged legacy rule
+can still be sent while editing another setting; it is not repaired for you.
+
+Check the pair page for the first unusable Git branch, SVN URL/branch or
+path rule. When an initialized pair is due, the scheduler refuses it before
+Git or SVN preparation and records a failed `sync_refused` event under
+`scheduler`. It records the problem once, even across restarts, then records
+a different problem or a recurrence after observing corrected settings.
+Fix the named setting and check the next due cycle. This does not clear
+separate import, reconciliation or writer holds.
+
 ## [github]
 
 | Key | Type | Required | Description |

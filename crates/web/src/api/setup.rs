@@ -93,6 +93,17 @@ pub struct ApplyConfigRequest {
     pub lfs_patterns: Option<Vec<String>>,
     pub ignore_patterns: Option<Vec<String>>,
 
+    #[serde(
+        default,
+        deserialize_with = "reposync_core::models::deserialize_path_rule"
+    )]
+    pub allowed_paths: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "reposync_core::models::deserialize_path_rule"
+    )]
+    pub blocked_patterns: Option<Option<String>>,
+
     // Identity
     pub identity_email_domain: Option<String>,
     pub identity_mapping_file: Option<String>,
@@ -712,7 +723,7 @@ pub(crate) fn git_api_address_problem(value: &str, allow_file: bool) -> Option<&
 async fn apply_config(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
-    Json(body): Json<ApplyConfigRequest>,
+    Json(mut body): Json<ApplyConfigRequest>,
 ) -> Result<Json<ApplyConfigResponse>, AppError> {
     if crate::api::auth::sign_in_required(&state)? {
         require_admin(
@@ -736,17 +747,22 @@ async fn apply_config(
     {
         return Err(AppError::BadRequest(format!("LFS threshold {problem}")));
     }
-    // An address left empty is stored as before (the pair page reports it);
-    // one that is given must be usable.
-    if !body.svn_url.is_empty() {
-        if let Some(problem) = reposync_core::models::svn_branch_address_problem(
-            &body.svn_url,
-            body.svn_trunk_path.as_deref().unwrap_or_default(),
-        ) {
-            return Err(AppError::BadRequest(format!(
-                "SVN URL or trunk path is not usable: {problem}"
-            )));
-        }
+    if let Some(problem) = reposync_core::models::svn_branch_address_problem(
+        &body.svn_url,
+        body.svn_trunk_path.as_deref().unwrap_or_default(),
+    ) {
+        return Err(AppError::BadRequest(format!(
+            "SVN URL or trunk path is not usable: {problem}"
+        )));
+    }
+    if body.allowed_paths.is_some() || body.blocked_patterns.is_some() {
+        let stored = wizard_repository(&state)?;
+        reposync_core::models::validate_path_rule_edits(
+            stored.as_ref(),
+            &mut body.allowed_paths,
+            &mut body.blocked_patterns,
+        )
+        .map_err(AppError::BadRequest)?;
     }
     if let Some(problem) = git_api_url_problem(&body.git_api_url) {
         return Err(AppError::BadRequest(format!("Git API URL {problem}")));
@@ -974,6 +990,11 @@ async fn apply_config(
                 lfs_threshold_mb: lfs_mb,
                 auto_merge,
                 updated_at: now,
+                allowed_paths: body.allowed_paths.take().unwrap_or(existing.allowed_paths),
+                blocked_patterns: body
+                    .blocked_patterns
+                    .take()
+                    .unwrap_or(existing.blocked_patterns),
                 ..existing
             };
             match db.update_repository(&updated) {
@@ -1009,8 +1030,8 @@ async fn apply_config(
                 sync_status: "idle".to_string(),
                 total_syncs: 0,
                 total_errors: 0,
-                allowed_paths: None,
-                blocked_patterns: None,
+                allowed_paths: body.allowed_paths.take().flatten(),
+                blocked_patterns: body.blocked_patterns.take().flatten(),
                 consecutive_errors: 0,
                 teams_webhook_url: None,
             };
