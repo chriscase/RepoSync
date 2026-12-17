@@ -57,6 +57,10 @@ pub struct GitPushOperation {
     pub intended_local_git_tree: String,
     pub last_confirmed_git_sha: Option<String>,
     pub last_confirmed_git_tree: Option<String>,
+    /// Team author read from the confirmed commit. Older v1 documents and
+    /// intents that have not yet been verified carry no Git identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_author: Option<String>,
     #[serde(default)]
     pub resume_authorized: bool,
     pub outcome_detail: Option<String>,
@@ -300,7 +304,7 @@ fn finalize_tx(
     mut op: GitPushOperation,
     git_sha: &str,
     git_tree: &str,
-    svn_rev: i64,
+    git_author: Option<String>,
 ) -> Result<GitPushOperation, DatabaseError> {
     if git_sha.len() != 40 || !git_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(DatabaseError::Other(
@@ -317,6 +321,7 @@ fn finalize_tx(
             "observed Git SHA differs from the recorded local intent".into(),
         ));
     }
+    let svn_rev = op.source_svn_rev;
     if !mapping_exists(tx, &op.repo_id, git_sha, svn_rev)? {
         let now = Utc::now();
         let record = SyncRecord {
@@ -350,6 +355,33 @@ fn finalize_tx(
     }
     let removed = super::managed_remove::tombstone_present(tx, &op.repo_id)?;
     let now = Utc::now().to_rfc3339();
+    if let Some(author) = &git_author {
+        // A sync record is evidence of the SVN author, not a commit_map row.
+        // Accept an exact replay, but never rewrite or duplicate earlier history.
+        let counts: (i64, i64) = tx.query_row(
+            "SELECT COUNT(*), COUNT(*) FILTER (
+                 WHERE git_sha=?3 AND svn_author=?4 AND git_author=?5
+             ) FROM commit_map WHERE repo_id=?1 AND svn_rev=?2 AND direction='svn_to_git'",
+            params![op.repo_id, svn_rev, git_sha, op.source_svn_author, author],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        match counts {
+            (0, 0) => {
+                tx.execute(
+                    "INSERT INTO commit_map (svn_rev, git_sha, direction, synced_at, svn_author, git_author, repo_id)
+                     VALUES (?1, ?2, 'svn_to_git', ?3, ?4, ?5, ?6)",
+                    params![svn_rev, git_sha, now, op.source_svn_author, author, op.repo_id],
+                )?;
+            }
+            (1, 1) => {}
+            _ => {
+                return Err(DatabaseError::Other(
+                    "existing SVN-to-Git mapping differs from the verified push or is ambiguous"
+                        .into(),
+                ))
+            }
+        }
+    }
     if !removed {
         let updated_svn = tx.execute(
             "UPDATE repositories SET last_svn_rev=?1 WHERE id=?2",
@@ -396,6 +428,7 @@ fn finalize_tx(
     op.state = GitPushOperationState::Completed;
     op.last_confirmed_git_sha = Some(git_sha.into());
     op.last_confirmed_git_tree = Some(git_tree.into());
+    op.git_author = git_author;
     op.resume_authorized = false;
     op.updated_at = now;
     if !removed {
@@ -694,6 +727,7 @@ impl Database {
                 intended_local_git_tree: intent.intended_local_git_tree.into(),
                 last_confirmed_git_sha: None,
                 last_confirmed_git_tree: None,
+                git_author: None,
                 resume_authorized: false,
                 outcome_detail: None,
             };
@@ -785,6 +819,26 @@ impl Database {
         observed_git_tree: &str,
         fingerprint: &str,
     ) -> Result<ReconciledGitPush, DatabaseError> {
+        // Late-pair publication shares this journal but has its own mapping protocol.
+        self.finalize_verified_svn_to_git_push_with_author(
+            repo_id,
+            op_id,
+            observed_git_sha,
+            observed_git_tree,
+            fingerprint,
+            None,
+        )
+    }
+
+    pub(crate) fn finalize_verified_svn_to_git_push_with_author(
+        &self,
+        repo_id: &str,
+        op_id: &str,
+        observed_git_sha: &str,
+        observed_git_tree: &str,
+        fingerprint: &str,
+        git_author: Option<String>,
+    ) -> Result<ReconciledGitPush, DatabaseError> {
         self.transaction(|tx| {
             super::pair_refresh_operations::require_no_pair_refresh_hold_for_writer(tx, repo_id)?;
             crate::writer_fence::require_current(tx)?;
@@ -822,8 +876,7 @@ impl Database {
                     "observed Git tree differs from the recorded local intent".into(),
                 ));
             }
-            let svn_rev = op.source_svn_rev;
-            let operation = finalize_tx(tx, op, observed_git_sha, observed_git_tree, svn_rev)?;
+            let operation = finalize_tx(tx, op, observed_git_sha, observed_git_tree, git_author)?;
             Ok(ReconciledGitPush {
                 operation,
                 finalized: true,
@@ -838,6 +891,24 @@ impl Database {
         op_id: &str,
         observed_git_sha: &str,
         observed_git_tree: &str,
+    ) -> Result<GitPushOperation, DatabaseError> {
+        // As above, callers outside Team do not create an ordinary Team mapping.
+        self.confirm_svn_to_git_push_with_author(
+            repo_id,
+            op_id,
+            observed_git_sha,
+            observed_git_tree,
+            None,
+        )
+    }
+
+    pub(crate) fn confirm_svn_to_git_push_with_author(
+        &self,
+        repo_id: &str,
+        op_id: &str,
+        observed_git_sha: &str,
+        observed_git_tree: &str,
+        git_author: Option<String>,
     ) -> Result<GitPushOperation, DatabaseError> {
         // The Git ref has already advanced. Reserve the writer before reading
         // the active operation and recording its receipt and checkpoints.
@@ -858,8 +929,7 @@ impl Database {
                     "svn-to-git push is not running".into(),
                 ));
             }
-            let svn_rev = op.source_svn_rev;
-            finalize_tx(tx, op, observed_git_sha, observed_git_tree, svn_rev)
+            finalize_tx(tx, op, observed_git_sha, observed_git_tree, git_author)
         })
     }
 

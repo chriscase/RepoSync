@@ -1,0 +1,76 @@
+{
+  "issue": 404,
+  "title": "Match Git author bytes without replacing SVN attribution",
+  "guards": [
+    {
+      "id": "AUTHOR_404_IMPORT",
+      "crate": "core",
+      "binary": "author_edges_404",
+      "test": "full_import_records_the_published_git_author",
+      "proves": "Managed full import maps the literal bare Git author for leading/trailing spaces and paired quotes."
+    },
+    {
+      "id": "AUTHOR_404_DIRECT_IMPORT",
+      "crate": "core",
+      "binary": "author_edges_404",
+      "test": "direct_import_records_the_published_git_author",
+      "proves": "Full import without a managed operation writes the literal Git author directly to the unscoped map."
+    },
+    {
+      "id": "AUTHOR_404_TEAM",
+      "crate": "core",
+      "binary": "author_edges_404",
+      "test": "team_cycle_records_the_published_git_author",
+      "proves": "Each Team push records the published Git author on its receipt and map while preserving SVN source and audit attribution."
+    },
+    {
+      "id": "AUTHOR_404_RESTART",
+      "crate": "core",
+      "binary": "author_edges_404",
+      "test": "team_recovers_one_mapping_after_lost_push_reply",
+      "proves": "After a lost reply and process exit, automatic recovery and repeated reconciliation yield one correctly attributed mapping."
+    },
+    {
+      "id": "AUTHOR_404_OLD_INTENT",
+      "crate": "core",
+      "binary": "author_edges_404",
+      "test": "team_recovers_old_intent_by_published_oid",
+      "proves": "An old running intent without a Git author finalizes from the published OID even when HEAD points elsewhere and the mapping file is gone."
+    },
+    {
+      "id": "AUTHOR_404_EXISTING_MAPPING",
+      "crate": "core",
+      "binary": "author_edges_404",
+      "test": "team_recovery_preserves_existing_mappings",
+      "proves": "Recovery accepts an exact existing row once and holds a conflicting row without rewriting history or advancing the checkpoint."
+    },
+    {
+      "id": "AUTHOR_404_MIXED_RECEIPTS",
+      "crate": "core",
+      "binary": "team_mode_e2e",
+      "test": "candidate_rs05_get_status_scoped_svn_cursor_ignores_global",
+      "proves": "A new Team map leaves pair cursors isolated and keeps a higher applied revision from a sync-record-only pair visible globally."
+    },
+    {
+      "id": "AUTHOR_404_PLAIN",
+      "crate": "core",
+      "binary": "author_edges_404",
+      "test": "plain_author_preserves_internal_spaces",
+      "proves": "An ordinary mapped author keeps its internal spacing and email."
+    },
+    {
+      "id": "AUTHOR_404_IMPORT_REFUSAL",
+      "crate": "core",
+      "binary": "author_edges_404",
+      "test": "all_edge_name_rejected_without_a_mapping",
+      "proves": "When Git refuses an all-edge name the import publishes neither a branch nor a commit mapping."
+    },
+    {
+      "id": "AUTHOR_404_TEAM_REFUSAL",
+      "crate": "core",
+      "binary": "author_edges_404",
+      "test": "team_rejects_all_edge_name_before_publication",
+      "proves": "When Git refuses an all-edge name Team leaves the imported ref and map intact without a new receipt."
+    }
+  ]
+}

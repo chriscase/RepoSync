@@ -1952,6 +1952,19 @@ fn git_main_commit_and_tree(repo: &Path) -> (git2::Oid, git2::Oid) {
     (commit.id(), commit.tree_id())
 }
 
+fn assert_team_mapping(
+    row: &serde_json::Value,
+    rev: i64,
+    commit: &git2::Commit<'_>,
+    svn_author: &str,
+) {
+    assert_eq!(row["revision"], rev);
+    assert_eq!(row["sha"], commit.id().to_string());
+    assert_eq!(row["direction"], "svn_to_git");
+    assert_eq!(row["svn_author"], svn_author);
+    assert_eq!(row["git_author"], commit.author().to_string());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scenario_r16_svnserve_svn_remote_unreachable() {
     if !require_toolchain(CASE_SVN_REMOTE) {
@@ -2105,10 +2118,9 @@ async fn scenario_r16_svnserve_svn_remote_unreachable() {
         after.svn_checkpoint.target_git_sha,
         Some(last.id().to_string())
     );
-    // The team journal writes scoped sync_records and canonical outcomes.
-    // Its SVN-to-Git finalizer leaves the legacy commit_map alone.
-    assert_eq!(after.commit_map, before.commit_map);
+    // Preserve every pre-outage row and append exactly the two publications.
     for (current, prior) in [
+        (&after.commit_map, &before.commit_map),
         (&after.sync_records, &before.sync_records),
         (&after.outcomes, &before.outcomes),
     ] {
@@ -2123,6 +2135,12 @@ async fn scenario_r16_svnserve_svn_remote_unreachable() {
     .enumerate()
     {
         let sha = commit.id().to_string();
+        assert_team_mapping(
+            &after.commit_map[before.commit_map.len() + i],
+            rev,
+            commit,
+            &repo.username,
+        );
         let record = &after.sync_records[before.sync_records.len() + i];
         let outcome = &after.outcomes[before.outcomes.len() + i];
         for row in [record, outcome] {
@@ -2166,7 +2184,8 @@ async fn scenario_r16_svnserve_svn_remote_unreachable() {
             "seed_git_to_svn_revision": seed_rev,
             "svn_checkpoint_before_after": [before.svn_checkpoint.handled_source_key, after.svn_checkpoint.handled_source_key],
             "scoped_inbound_git_before_after": [before.inbound_git, after.inbound_git],
-            "legacy_commit_map_unchanged": true, "canonical_outcome_count_before_after": [before.outcomes.len(), after.outcomes.len()],
+            "prior_commit_map_rows_unchanged": true, "commit_map_count_before_after": [before.commit_map.len(), after.commit_map.len()],
+            "canonical_outcome_count_before_after": [before.outcomes.len(), after.outcomes.len()],
             "sync_record_count_before_after": [before.sync_records.len(), after.sync_records.len()],
             "outage_state_unchanged": true, "verified_sentinel": "origin.txt", "repeat_noop_cycles": 2,
         }),
@@ -3408,6 +3427,8 @@ async fn git_push_checkpoint_recovery() -> serde_json::Value {
          WHEN NEW.id='repo_sync' AND NEW.last_svn_rev={rev}
          AND EXISTS (SELECT 1 FROM sync_records WHERE repo_id=NEW.id AND svn_rev={rev}
                      AND direction='svn_to_git' AND status='applied')
+         AND EXISTS (SELECT 1 FROM commit_map WHERE repo_id=NEW.id AND svn_rev={rev}
+                     AND direction='svn_to_git')
          BEGIN SELECT RAISE(ABORT,'{FAULT}'); END;"
     );
     engine
@@ -3505,7 +3526,18 @@ async fn git_push_checkpoint_recovery() -> serde_json::Value {
     assert_eq!(after.lineage, before.lineage);
     assert_eq!(after.inbound_git, before.inbound_git);
     assert_eq!(after.git_checkpoint, before.git_checkpoint);
-    assert_eq!(after.commit_map, before.commit_map);
+    let [mapping] = after
+        .commit_map
+        .strip_prefix(before.commit_map.as_slice())
+        .unwrap()
+    else {
+        panic!("expected one new mapping")
+    };
+    assert_team_mapping(mapping, rev, &commit, &repo.username);
+    assert_eq!(
+        completed.git_author.as_deref(),
+        mapping["git_author"].as_str()
+    );
     let [receipt] = after
         .sync_records
         .strip_prefix(before.sync_records.as_slice())
