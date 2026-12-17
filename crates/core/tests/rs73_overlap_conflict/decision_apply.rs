@@ -1207,3 +1207,293 @@ async fn rs73_a_delete_then_a_re_add_on_one_side_is_closed_and_nothing_is_writte
         "the Git branch moved"
     );
 }
+
+/// The apply verdict is separate from the conflict row. A settled request must
+/// not republish an operation, even when verification reported a mismatch.
+async fn settle_once(fx: &mut Fixture, id: &str, expected: ConflictApplyState) {
+    let written = fx.state();
+    assert_eq!(apply_state(fx, id).0, ConflictApplyState::Applying);
+    assert!(written.git_push_active.is_none() && written.svn_commit_active.is_none());
+    reopen(fx, true);
+    for _ in 0..2 {
+        let quiet = fx.engine.run_sync_cycle().await.expect("settle or retry");
+        assert_eq!(
+            (
+                quiet.conflicts_detected,
+                quiet.svn_to_git_count,
+                quiet.git_to_svn_count
+            ),
+            (0, 0, 0)
+        );
+        let (state, detail) = apply_state(fx, id);
+        assert_eq!(state, expected, "{detail:?}");
+        assert_eq!(
+            fx.engine
+                .db()
+                .count_conflicts_blocking_apply_for_repo(REPO_ID)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            fx.state(),
+            written,
+            "verification or retry changed pair state"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_proven_svn_absence_allows_exact_restoration() {
+    let mut fx = Fixture::new().await;
+    reopen(&mut fx, true);
+    edit_against_delete(&fx, false);
+    let deleted = svn_youngest(&fx.svn_root);
+    let history = svn_history(&fx.svn_root);
+    let git = head_sha(&fx.developer);
+    let id = hold(&fx).await;
+    assert!(decide(&fx, &id, "custom", Some(CUSTOM), true));
+    let request = fx
+        .engine
+        .db()
+        .conflict_apply(REPO_ID, &id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(request.state, ConflictApplyState::Requested);
+    assert!(request.svn_absent && !request.git_absent);
+    assert_eq!(request.svn_rev, Some(deleted));
+    assert_eq!(request.git_sha.as_ref(), Some(&git));
+    assert!(!svn_listing(&fx.svn_root).contains(&"trunk/shared.txt".into()));
+    assert_eq!(svn_history(&fx.svn_root), history);
+    assert_eq!(git_output(&fx.bare, &["rev-parse", "refs/heads/main"]), git);
+    assert_eq!(
+        tracked_tree_at(&fx.bare, &git)["shared.txt"],
+        GIT_EDIT.as_bytes()
+    );
+
+    reopen(&mut fx, true);
+    fx.engine
+        .run_sync_cycle()
+        .await
+        .expect("restore on both sides");
+    let after = fx.state();
+    assert_eq!(after.svn_youngest, deleted + 1);
+    assert!(after.svn_history.starts_with(&history));
+    assert_eq!(after.svn_shared, CUSTOM.trim_end());
+    assert_eq!(after.remote_files["shared.txt"], CUSTOM.as_bytes());
+    assert_eq!(after.remote_commits[1], git);
+    assert_eq!(svn_file(&fx, "beside.txt"), "beside");
+    settle_once(&mut fx, &id, ConflictApplyState::Applied).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_held_pair_resumes_with_later_work_once() {
+    let mut fx = Fixture::new().await;
+    reopen(&mut fx, true);
+    let (rev, sha) = diverge(&fx);
+    let id = hold(&fx).await;
+    let first = fx.engine.db().get_conflict_entry(&id).unwrap();
+    let later = svn_commit_file(&fx.wc, "later.txt", "after the hold\n", "pending work");
+    let before = fx.state();
+    reopen(&mut fx, true);
+    assert_blocked_cycle(&fx, &first, &before, &sha).await;
+    assert!(decide(&fx, &id, "custom", Some(CUSTOM), true));
+    assert_eq!(apply_state(&fx, &id).0, ConflictApplyState::Requested);
+    assert_eq!(fx.state(), before);
+
+    let stats = fx.engine.run_sync_cycle().await.expect("resume");
+    assert_eq!(
+        (
+            stats.conflicts_detected,
+            stats.svn_to_git_count,
+            stats.git_to_svn_count
+        ),
+        (1, 2, 1)
+    );
+    let after = fx.state();
+    assert_eq!(after.svn_youngest, later + 1);
+    assert!(after.svn_history.starts_with(&before.svn_history));
+    assert_eq!(
+        svn_cat(&fx.trunk_url, "shared.txt", rev),
+        SVN_EDIT.trim_end()
+    );
+    assert_eq!(after.svn_shared, CUSTOM.trim_end());
+    assert_eq!(after.remote_files["shared.txt"], CUSTOM.as_bytes());
+    assert_eq!(after.remote_files["later.txt"], b"after the hold\n");
+    assert_eq!(after.remote_commits[2..], before.remote_commits);
+    assert!(!tracked_tree_at(&fx.bare, &after.remote_commits[1]).contains_key("later.txt"));
+    assert_eq!(
+        after
+            .mappings
+            .iter()
+            .filter(|(d, r, g)| d == "svn_to_git"
+                && *r == Some(later)
+                && g.as_ref() == Some(&after.remote_sha))
+            .count(),
+        1
+    );
+    settle_once(&mut fx, &id, ConflictApplyState::Applied).await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_property_read_error_leaves_the_request_retryable() {
+    let mut fx = Fixture::new().await;
+    reopen(&mut fx, true);
+    let (rev, sha) = diverge(&fx);
+    let id = hold(&fx).await;
+    assert!(decide(&fx, &id, "custom", Some(CUSTOM), true));
+    let request = fx
+        .engine
+        .db()
+        .conflict_apply(REPO_ID, &id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(request.state, ConflictApplyState::Requested);
+    let before = fx.state();
+    let error = fx
+        .engine
+        .cycle_with_conflict_property_error("shared.txt")
+        .await
+        .unwrap_err();
+    match error {
+        SyncError::SvnError(reposync_core::errors::SvnError::CommandFailed { stderr, .. }) => {
+            assert!(stderr.contains("E160006"), "{stderr}")
+        }
+        other => panic!("expected SVN proplist failure: {other:?}"),
+    }
+    assert_eq!(fx.state(), before);
+    reopen(&mut fx, true);
+    assert_eq!(
+        fx.engine.db().conflict_apply(REPO_ID, &id).unwrap(),
+        Some(request)
+    );
+    fx.engine.run_sync_cycle().await.expect("read succeeds");
+    let after = fx.state();
+    assert_eq!(after.svn_youngest, rev + 1);
+    assert!(after.svn_history.starts_with(&before.svn_history));
+    assert_eq!(after.remote_commits[1], sha);
+    assert_eq!(after.svn_shared, CUSTOM.trim_end());
+    assert_eq!(after.remote_files["shared.txt"], CUSTOM.as_bytes());
+    settle_once(&mut fx, &id, ConflictApplyState::Applied).await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_a_missed_git_write_fails_readback_without_republication() {
+    let mut fx = Fixture::new().await;
+    reopen(&mut fx, true);
+    let (rev, sha) = diverge(&fx);
+    let id = hold(&fx).await;
+    // Only Git needs a write. Omit it at the checkout, never edit the receipt.
+    assert!(decide(&fx, &id, "accept_svn", None, true));
+    assert_eq!(apply_state(&fx, &id).0, ConflictApplyState::Requested);
+    let before = fx.state();
+    fx.engine
+        .cycle_with_missed_conflict_write("shared.txt")
+        .await
+        .expect("cycle finishes before verification");
+    let after = fx.state();
+    assert_eq!(after.svn_youngest, rev);
+    assert_eq!(after.svn_history, before.svn_history);
+    assert_eq!(after.svn_listing, before.svn_listing);
+    assert_eq!(after.svn_shared, SVN_EDIT.trim_end());
+    assert_eq!(after.remote_sha, sha);
+    assert_eq!(after.remote_tree, before.remote_tree);
+    assert_eq!(after.remote_files["shared.txt"], GIT_EDIT.as_bytes());
+    settle_once(&mut fx, &id, ConflictApplyState::Failed).await;
+    let failed = fx
+        .engine
+        .db()
+        .conflict_apply(REPO_ID, &id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed.content, SVN_EDIT);
+    assert_eq!(failed.svn_revs, [rev]);
+    assert_eq!(failed.git_shas, [sha]);
+    assert!(failed
+        .detail
+        .unwrap()
+        .contains("Git does not hold the decided content"));
+}
+
+/// Missing *text* is not proof of deletion. A directory copy can put the child
+/// back without a new child-add row. A subsequent copy from it names it in the
+/// log as a source, pinning the conflict to a revision where it really exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rs73_present_svn_child_refuses_a_delete_decision() {
+    let mut fx = Fixture::new().await;
+    reopen(&mut fx, true);
+    let path = "folder/item";
+    let opaque = "opaque\0bytes";
+    let svn = |args: &[&str]| {
+        run_ok(
+            Command::new("svn").args(args).current_dir(&fx.wc),
+            "svn fixture",
+        )
+    };
+    svn(&["mkdir", "folder", "template"]);
+    std::fs::write(fx.wc.join("template/item"), opaque).unwrap();
+    svn(&["add", "template/item"]);
+    svn_commit_file(&fx.wc, path, BASE, "seed both folders");
+    fx.engine.run_sync_cycle().await.expect("import folder");
+    git_cli(&fx.developer, &["pull", "--ff-only", "origin", "main"]);
+    std::fs::write(fx.developer.join(path), GIT_EDIT).unwrap();
+    git_cli(&fx.developer, &["commit", "-am", "edit child"]);
+    git_cli(&fx.developer, &["push", "origin", "main"]);
+
+    svn_rm(&fx, path, "remove child");
+    svn_update(&fx.wc);
+    svn(&["rm", "folder"]);
+    svn(&["copy", "template", "folder"]);
+    svn(&["commit", "-m", "replace parent with a copy"]);
+    svn(&["copy", path, "duplicate"]);
+    svn(&["commit", "-m", "copy from the restored child"]);
+    let conflict_rev = svn_youngest(&fx.svn_root);
+    // Deleting the parent alone leaves no child at HEAD. Checking HEAD
+    // instead of the child's conflict revision would authorize a deletion.
+    svn_update(&fx.wc);
+    svn_rm(&fx, "folder", "delete parent only");
+    let before = fx.state();
+    assert_eq!(before.svn_youngest, conflict_rev + 1);
+    assert!(!before.svn_listing.contains(&format!("trunk/{path}")));
+    assert_eq!(svn_cat(&fx.trunk_url, path, conflict_rev), opaque);
+    assert_eq!(before.remote_files[path], GIT_EDIT.as_bytes());
+
+    let expect_hold = |result| match result {
+        Err(SyncError::UnresolvableConflict { file_path, .. }) => assert_eq!(file_path, path),
+        other => panic!("expected a held child, got {other:?}"),
+    };
+    expect_hold(fx.engine.run_sync_cycle().await);
+    let rows = fx.engine.db().list_conflicts(Some("detected"), 10).unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.conflict_type, "edit_delete");
+    assert!(row.svn_content.is_none());
+    assert!(decide(&fx, &row.id, "accept_svn", None, true));
+    let request = fx
+        .engine
+        .db()
+        .conflict_apply(REPO_ID, &row.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(request.state, ConflictApplyState::Requested);
+    assert!(request.svn_absent && request.delete);
+    assert!(request.matches(
+        path,
+        Some(conflict_rev),
+        Some(&before.remote_sha),
+        None,
+        Some(GIT_EDIT)
+    ));
+    reopen(&mut fx, true);
+    expect_hold(fx.engine.run_sync_cycle().await);
+    assert_eq!(apply_state(&fx, &row.id).0, ConflictApplyState::Superseded);
+    assert_eq!(
+        fx.engine
+            .db()
+            .count_conflicts_blocking_apply_for_repo(REPO_ID)
+            .unwrap(),
+        1
+    );
+    assert_eq!(fx.state(), before, "nothing written or acknowledged");
+}

@@ -203,3 +203,64 @@ decides that the file is empty, not that it is deleted. The Personal command has
 - A conflict detected for a path with an open request, where a different conflict on
   another path is undecided, waits until every held conflict has a matching decision.
 - Decisions recorded before the setting was turned on are not applied.
+
+## RS-07 evidence and remaining gaps
+
+Scope: the paired Team engine with applying enabled, disposable standard-layout
+SVN, bare Git and SQLite. The checks below map to the nine RS-07 items in
+[#73](https://github.com/chriscase/RepoSync/issues/73), in order. PASS is
+limited to the stated proof. An item with an outstanding part is NOT HANDLED
+as a whole. This is not a claim about a live installation.
+
+1. **PASS: hold at the proven frontier.**
+   `rs73_overlapping_shared_file_edits_surface_persisted_conflict_without_acknowledgement`
+   checks both histories, trees, checkpoints and mappings through a restart.
+   `rs73_held_pair_resumes_with_later_work_once` adds work behind the hold and
+   checks its exact mapping and quiet retries after the decision.
+2. **NOT HANDLED: exact inputs for every path and type.**
+   `with_applying_on_a_decision_is_handed_to_the_engine_with_the_exact_conflict`
+   proves the paired text receipt; `a_decision_made_on_an_earlier_read_is_refused_after_the_conflict_changes`
+   checks stale versions. A common base is stored only when proved, and
+   opaque inputs do not have stored text.
+3. **NOT HANDLED: journaled automatic results.**
+   Manual and side choices use the ordinary journaled paths.
+   `rs73_a_manual_edit_is_written_to_both_repositories` and
+   `rs73_a_missed_git_write_fails_readback_without_republication` distinguish
+   verified success from a real mismatch. No automatic result is written.
+4. **NOT HANDLED: full real-layout matrix.**
+   `rs73_accepting_svn_writes_the_svn_text_to_git`,
+   `rs73_accepting_git_writes_the_git_text_to_svn`,
+   `rs73_proven_svn_absence_allows_exact_restoration`,
+   `rs73_present_svn_child_refuses_a_delete_decision` and
+   `rs73_a_decision_interrupted_between_git_and_svn_is_finished_after_restart`
+   cover the supported choices. Nonoverlap auto-merge, binary/property
+   resolution and rename-aware application remain outside this path. The
+   older ignored flat-layout test is not counted here.
+5. **NOT HANDLED: eliminate boolean-only auto-merge.**
+   `rs73_property_read_error_leaves_the_request_retryable` separates requested,
+   applying and verified states; the auto-merge helper still returns a boolean.
+6. **PASS: exact manual text, including empty.** The UI test
+   `posts an empty manual edit as an empty string, with the version it was decided on`,
+   API test `an_empty_manual_edit_is_stored_as_empty_and_a_missing_one_is_refused`
+   and engine test `rs73_an_intentionally_empty_manual_edit_empties_the_file_on_both_sides`
+   cover consecutive boundaries, not one browser-driven test.
+7. **NOT HANDLED: mandatory version and identity on every request.**
+   The conflict ID scopes the resource, the web page sends the version,
+   and `rs73_a_decision_is_not_applied_to_a_conflict_that_changed` covers
+   a stale decision. The API still allows clients to omit the version.
+8. **NOT HANDLED: separate reconciliation status in the UI.**
+   `ConflictDecisionRecord.test.ts` checks “says what happened to it by the
+   server state, never more”, including record-only, requested, applying,
+   applied, failed, superseded and unverified. A separate journal
+   reconciliation state is not part of that display.
+9. **PASS: real local API plus independent engine evidence.**
+   `a_manual_edit_is_stored_byte_for_byte_with_the_user_who_decided`
+   verifies the HTTP request, bytes and actor. The engine tests in items
+   1 and 3 check the actual repository and checkpoint effects separately.
+
+The two fault cases use debug test support scoped to one engine cycle.
+A failed property read leaves the original request untouched. A silent
+write omission is different: the cycle can finish with no new content
+on either side, and only the next read-back discovers the mismatch.
+A terminal `failed` verdict does not automatically retry that write or
+hold the pair. Inspect both sides before settling it manually.
