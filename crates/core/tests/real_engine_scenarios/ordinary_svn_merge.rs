@@ -149,6 +149,9 @@ pub(super) fn assert_publication(
     assert_eq!(push.pre_push_git_branch, "main");
     assert_eq!(push.last_confirmed_git_sha.as_ref(), Some(&sha));
     assert_eq!(push.last_confirmed_git_tree, Some(tree.to_string()));
+    let mapping = ledger.commit_map.last().unwrap();
+    super::assert_team_mapping(mapping, rev, &commit, &f.repo.username);
+    assert_eq!(push.git_author.as_deref(), mapping["git_author"].as_str());
     assert_eq!(
         ledger.svn_checkpoint.outcome,
         MappingOutcome::AppliedAndVerified
@@ -177,11 +180,8 @@ pub(super) fn check_frontier(f: &SingleRepoFixture, ledger: &OutageLedger, rev: 
         ledger.svn_checkpoint.handled_source_key,
         svn_source_key(rev)
     );
-    assert!(
-        ledger.git_checkpoint.is_none()
-            && ledger.inbound_git.is_none()
-            && ledger.commit_map.is_empty()
-    );
+    assert!(ledger.git_checkpoint.is_none() && ledger.inbound_git.is_none());
+    assert_eq!(ledger.commit_map.len(), ledger.sync_records.len());
 }
 
 pub(super) async fn cycle(engine: &SyncEngine, imports: usize) {
@@ -300,6 +300,7 @@ pub(super) async fn run() -> Value {
     assert_eq!(after_merge.lineage, before.lineage);
     assert_eq!(after_merge.sync_records.len(), 2);
     assert!(after_merge.sync_records.starts_with(&before.sync_records));
+    assert!(after_merge.commit_map.starts_with(&before.commit_map));
     assert_eq!(after_merge.outcomes.len(), 2);
     assert!(after_merge.outcomes.starts_with(&before.outcomes));
     let merge_pushes = pushes();
@@ -369,6 +370,7 @@ pub(super) async fn run() -> Value {
     check_frontier(&f, &after_record, recorded, &merge_sha);
     assert_eq!(after_record.lineage, before.lineage);
     assert_eq!(after_record.sync_records, after_merge.sync_records);
+    assert_eq!(after_record.commit_map, after_merge.commit_map);
     let [no_target] = after_record
         .outcomes
         .strip_prefix(after_merge.outcomes.as_slice())
@@ -472,6 +474,9 @@ pub(super) async fn run() -> Value {
     check_frontier(&f, &final_ledger, continued, &child_sha);
     assert_eq!(final_ledger.lineage, before.lineage);
     assert_eq!(final_ledger.sync_records.len(), 3);
+    assert!(final_ledger
+        .commit_map
+        .starts_with(&after_record.commit_map));
     assert!(final_ledger
         .sync_records
         .starts_with(&after_record.sync_records));

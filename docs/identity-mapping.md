@@ -33,6 +33,27 @@ The mapping from `jsmith` → `John Smith <jsmith@company.com>` comes from:
 3. GitHub API user lookup (if configured)
 4. Fallback: `jsmith <jsmith@company.com>` (using configured email domain)
 
+#### What the commit map records
+
+Git can strip spaces, quotes and some punctuation from the edges of a
+mapped name. For example, Git writes `"Ada  Example"` as `Ada  Example`,
+keeping both interior spaces. If stripping leaves the name empty, Git
+rejects the commit. That revision gets no new mapping or published commit.
+
+Full import reads the exact `Name <email>` from each resulting Git commit.
+After a Team push, RepoSync verifies the remote commit and tree, then reads
+the author from that commit by its object ID. The Team push receipt and
+`commit_map.git_author` store that identity. The original SVN username stays
+in `source_svn_author`, `commit_map.svn_author`, the sync record and the
+SVN-to-Git audit event.
+
+If a push was interrupted, reconciliation uses the same commit object even
+when the old journal has no Git author. The receipt, mapping, sync record
+and checkpoints are saved together. An existing mapping for the same pair
+and revision must match the verified push exactly, or reconciliation stays
+on hold. Previously completed operations and historical mappings are left
+as they were.
+
 ### Git → SVN
 
 When a commit by `John Smith <jsmith@company.com>` is synced from Git to SVN:

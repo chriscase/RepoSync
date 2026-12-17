@@ -19,6 +19,38 @@ pub fn observed_git_tree(git: &GitClient, sha: &str) -> Result<String, GitError>
     Ok(tree)
 }
 
+fn observed_git_author(git: &GitClient, sha: &str) -> Result<String, DatabaseError> {
+    git2::Oid::from_str(sha)
+        .and_then(|oid| crate::identity::stored_git_author(git.repo(), oid))
+        .map_err(|e| {
+            DatabaseError::Other(format!("cannot read published Git author for {sha}: {e}"))
+        })
+}
+
+impl GitPushOperation {
+    /// The caller has verified that the remote tip matches this intent.
+    pub(crate) fn published_author(
+        &self,
+        git: &std::sync::Mutex<GitClient>,
+    ) -> Result<String, DatabaseError> {
+        let git = git.lock().unwrap_or_else(|p| p.into_inner());
+        observed_git_author(&git, &self.intended_local_git_sha)
+    }
+
+    /// Release the Git lock before taking the database writer. A failed read
+    /// follows the same reconciliation path as a failed checkpoint.
+    pub(crate) fn confirm_team(
+        &self,
+        db: &Database,
+        git: &std::sync::Mutex<GitClient>,
+        sha: &str,
+        tree: &str,
+    ) -> Result<GitPushOperation, DatabaseError> {
+        let author = self.published_author(git)?;
+        db.confirm_svn_to_git_push_with_author(&self.repo_id, &self.id, sha, tree, Some(author))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitPushInspect {
     UniqueMatch { git_sha: String, git_tree: String },
@@ -140,12 +172,13 @@ pub fn apply_git_push_reconciliation(
     match &inspect {
         GitPushInspect::UniqueMatch {
             git_sha, git_tree, ..
-        } => match db.finalize_verified_svn_to_git_push(
+        } => match db.finalize_verified_svn_to_git_push_with_author(
             repo_id,
             op_id,
             git_sha,
             git_tree,
             &fingerprint,
+            Some(observed_git_author(git, git_sha)?),
         ) {
             Ok(reconciled) => Ok(GitPushReconcileResult {
                 operation: reconciled.operation,

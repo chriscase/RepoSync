@@ -2514,7 +2514,20 @@ impl Database {
         let result: Result<Option<i64>, _> =
             conn.query_row("SELECT MAX(svn_rev) FROM commit_map", [], |row| row.get(0));
         match result {
-            Ok(Some(rev)) => Ok(Some(rev)),
+            Ok(Some(rev)) => {
+                // The first Team mapping must not hide a higher applied revision
+                // from another pair whose older worker wrote only sync_records.
+                // Keep the map authoritative for installations without managed pairs.
+                let newer: Option<i64> = conn.query_row(
+                    "SELECT CASE WHEN EXISTS (SELECT 1 FROM repositories) THEN
+                         (SELECT MAX(svn_rev) FROM sync_records
+                          WHERE repo_id IS NOT NULL AND status='applied' AND svn_rev>?1)
+                     END",
+                    [rev],
+                    |row| row.get(0),
+                )?;
+                Ok(Some(newer.unwrap_or(rev)))
+            }
             Ok(None) => {
                 // Try sync_records as fallback
                 let result2: Result<Option<i64>, _> = conn.query_row(
