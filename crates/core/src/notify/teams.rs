@@ -742,8 +742,16 @@ mod tests {
                                 })
                                 .unwrap_or(0);
                             if body.len() >= len {
+                                // This server answers one request per
+                                // connection and then drops it, so it must
+                                // say so. Without `connection: close` the
+                                // client pools the socket, and the next post
+                                // can go out on a connection already closed
+                                // here, fail, and never arrive (#421).
                                 let _ = stream
-                                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                                    .write_all(
+                                        b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                                    )
                                     .await;
                                 let _ = tx.send(body.to_string());
                                 return;
