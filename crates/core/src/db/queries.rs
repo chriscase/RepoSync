@@ -4310,12 +4310,6 @@ fn parse_datetime(s: &str) -> DateTime<Utc> {
         .unwrap_or_else(|_| Utc::now())
 }
 
-fn present_nullable_string<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Option<String>>, D::Error> {
-    <Option<String> as serde::Deserialize>::deserialize(deserializer).map(Some)
-}
-
 /// Partial administrator edit. Field presence and order are part of the save receipt payload.
 #[derive(serde::Deserialize, serde::Serialize)]
 pub struct RepositorySettingsUpdate {
@@ -4339,13 +4333,13 @@ pub struct RepositorySettingsUpdate {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "present_nullable_string"
+        deserialize_with = "crate::models::deserialize_path_rule"
     )]
     pub allowed_paths: Option<Option<String>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "present_nullable_string"
+        deserialize_with = "crate::models::deserialize_path_rule"
     )]
     pub blocked_patterns: Option<Option<String>>,
 }
