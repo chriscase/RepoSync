@@ -4082,24 +4082,22 @@ pub async fn run_full_import(
                 );
                 log(&progress, &ws_broadcast, log_line).await;
 
-                // Record in DB (commit_map for bidirectional mapping)
+                // Git may have removed edge characters from the mapped identity.
+                let git_author = {
+                    let git = git_client.lock().unwrap_or_else(|p| p.into_inner());
+                    crate::identity::stored_git_author(git.repo(), oid)
+                        .with_context(|| format!("r{rev}: cannot read author of {oid}"))?
+                };
                 if let (Some(repo), Some(op)) = (&repo_id, &operation_id) {
-                    db.stage_import_commit_map(
-                        repo,
-                        op,
-                        rev,
-                        &sha,
-                        &entry.author,
-                        &format!("{} <{}>", author_name, author_email),
-                    )
-                    .context("failed to stage import mapping")?;
+                    db.stage_import_commit_map(repo, op, rev, &sha, &entry.author, &git_author)
+                        .context("failed to stage import mapping")?;
                 } else {
                     let map_result = db.insert_commit_map_with_repo(
                         rev,
                         &sha,
                         "svn_to_git",
                         &entry.author,
-                        &format!("{} <{}>", author_name, author_email),
+                        &git_author,
                         repo_id.as_deref(),
                     );
                     if let Err(e) = map_result {

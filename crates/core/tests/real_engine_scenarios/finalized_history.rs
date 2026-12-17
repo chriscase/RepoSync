@@ -76,12 +76,9 @@ fn snapshot(f: &SingleRepoFixture, published: i64, youngest: i64) -> FinalizedHi
     assert_eq!(ledger.lineage.incarnation_created_rev, 1);
     assert_eq!(ledger.lineage.generation, 1);
     assert!(ledger.lineage.svn_branch_path.is_empty());
-    assert!(
-        ledger.git_checkpoint.is_none()
-            && ledger.inbound_git.is_none()
-            && ledger.commit_map.is_empty()
-    );
+    assert!(ledger.git_checkpoint.is_none() && ledger.inbound_git.is_none());
     assert_eq!(ledger.outcomes.len(), (published - 1) as usize);
+    assert_eq!(ledger.commit_map.len(), ledger.outcomes.len());
 
     let operations = git_push_documents(&db, &repo.id);
     assert_eq!(operations.len(), ledger.outcomes.len());
@@ -135,6 +132,9 @@ fn snapshot(f: &SingleRepoFixture, published: i64, youngest: i64) -> FinalizedHi
         let outcome = &ledger.outcomes[(revision - 2) as usize];
         let sha = &op.intended_local_git_sha;
         let commit = bare.find_commit(sha.parse().unwrap()).unwrap();
+        let mapping = &ledger.commit_map[(revision - 2) as usize];
+        super::assert_team_mapping(mapping, revision, &commit, &repo.username);
+        assert_eq!(op.git_author.as_deref(), mapping["git_author"].as_str());
         assert_eq!(op.state, GitPushOperationState::Completed);
         assert_eq!(op.source_svn_rev, revision);
         assert_eq!(op.initiator_id, "team_worker");
@@ -446,6 +446,10 @@ async fn mirror_recovery() -> Value {
         .sync_records
         .starts_with(&before.ledger.sync_records));
     assert!(after.ledger.outcomes.starts_with(&before.ledger.outcomes));
+    assert!(after
+        .ledger
+        .commit_map
+        .starts_with(&before.ledger.commit_map));
     assert!(after.operations.starts_with(&before.operations));
     assert_eq!(
         after

@@ -4383,10 +4383,7 @@ impl SyncEngine {
                         detail,
                     });
                 }
-                match self
-                    .db
-                    .confirm_svn_to_git_push(rid, &op.id, &observed_sha, &observed_tree)
-                {
+                match op.confirm_team(&self.db, &self.git_client, &observed_sha, &observed_tree) {
                     Ok(confirmed) => {
                         debug!(
                             operation_id = %confirmed.id,
@@ -4576,12 +4573,13 @@ impl SyncEngine {
                     &op.pre_push_git_branch,
                 );
                 self.db
-                    .finalize_verified_svn_to_git_push(
+                    .finalize_verified_svn_to_git_push_with_author(
                         rid,
                         &op.id,
                         &git_sha,
                         &git_tree,
                         &fingerprint,
+                        Some(op.published_author(&self.git_client)?),
                     )
                     .map_err(SyncError::DatabaseError)?;
                 self.record_resumed_svn_to_git_push(&op, &git_sha, false);
@@ -4794,10 +4792,7 @@ impl SyncEngine {
                 detail,
             });
         }
-        match self
-            .db
-            .confirm_svn_to_git_push(rid, &op.id, &observed_sha, &observed_tree)
-        {
+        match op.confirm_team(&self.db, &self.git_client, &observed_sha, &observed_tree) {
             Ok(_) => {
                 self.record_resumed_svn_to_git_push(&op, &observed_sha, true);
                 stats.svn_to_git_count += 1;
