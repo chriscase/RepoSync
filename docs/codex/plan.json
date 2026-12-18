@@ -186,7 +186,7 @@
    "branch": "codex/405-git-to-svn-named-holds",
    "title": "Git to SVN refuses by name what SVN cannot hold",
    "prompt": "stories/w1-405-git-to-svn-named-holds.md",
-   "status": "in-review",
+   "status": "merged",
    "closes": true,
    "owns": [
     "crates/core/src/sync_engine.rs",
