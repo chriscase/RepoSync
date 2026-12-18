@@ -8,6 +8,7 @@ mod commit_format;
 mod daemon;
 mod engine;
 mod git_to_svn;
+use reposync_personal::reconcile;
 mod scheduler;
 mod signals;
 mod svn_to_git;

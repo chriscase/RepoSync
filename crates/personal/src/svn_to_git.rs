@@ -55,6 +55,7 @@ pub struct SvnToGitSync {
     config: PersonalConfig,
     formatter: CommitFormatter,
     policy: FilePolicy,
+    admitted_checkpoint: Option<String>,
 }
 
 impl SvnToGitSync {
@@ -83,7 +84,13 @@ impl SvnToGitSync {
             config,
             formatter,
             policy,
+            admitted_checkpoint: None,
         }
+    }
+
+    pub(crate) fn with_admitted_checkpoint(mut self, checkpoint: Option<String>) -> Self {
+        self.admitted_checkpoint = checkpoint;
+        self
     }
 
     /// Run one SVN-to-Git sync pass.
@@ -192,6 +199,50 @@ impl SvnToGitSync {
                 continue;
             }
 
+            // Observe the branch before touching the checkout. A missing object after a
+            // concurrent merge can then be fetched by the next clean inspection.
+            let branch = self.config.github.default_branch.clone();
+            let (pre_push_sha, pre_push_tree, remote_advanced) = {
+                let git_client = self.git_client.lock().unwrap();
+                let pre_push_sha = git_client
+                    .ls_remote_ref(GIT_REMOTE, &branch)
+                    .with_context(|| format!("failed to read remote {GIT_REMOTE}/{branch}"))?
+                    .unwrap_or_default();
+                let pre_push_tree = if pre_push_sha.is_empty() {
+                    None
+                } else {
+                    Some(
+                        git_client
+                            .commit_parent_and_tree(&pre_push_sha)
+                            .with_context(|| {
+                                format!("failed to read remote tree for {}", pre_push_sha)
+                            })?
+                            .1,
+                    )
+                };
+                // The handled Git cursor can point to a replayed PR below a
+                // later, confirmed SVN-origin push on the same branch.
+                let mut advanced = false;
+                if let Some(tree) = &pre_push_tree {
+                    let remote = git_client.repo().find_commit(pre_push_sha.parse()?)?;
+                    // Standalone callers have no admitted database cursor. Use
+                    // their actual checkout, never a row from another scope.
+                    let head = git_client.repo().head()?.peel_to_commit()?.id().to_string();
+                    let checkpoint = self.admitted_checkpoint.as_deref().unwrap_or(&head);
+                    advanced = checkpoint != pre_push_sha
+                        && !self.db.is_personal_pr_synced(&pre_push_sha)?
+                        && !self.db.is_personal_git_sha_synced(&pre_push_sha)?
+                        && !(remote.parent_count() == 1
+                            && self.db.is_confirmed_personal_push(
+                                &branch,
+                                &pre_push_sha,
+                                tree,
+                                &remote.parent_id(0)?.to_string(),
+                            )?);
+                }
+                (pre_push_sha, pre_push_tree, advanced)
+            };
+
             // 5. Export the SVN revision to a temporary directory.
             let export_dir = tempfile::tempdir()
                 .context("failed to create temporary directory for SVN export")?;
@@ -237,29 +288,6 @@ impl SvnToGitSync {
                 self.formatter
                     .format_svn_to_git(&entry.message, rev, &entry.author, &entry.date);
 
-            // 8. Read the remote tip, then stage and commit locally.
-            let branch = self.config.github.default_branch.clone();
-            let (pre_push_sha, pre_push_tree) = {
-                let git_client = self.git_client.lock().unwrap();
-                let pre_push_sha = git_client
-                    .ls_remote_ref(GIT_REMOTE, &branch)
-                    .with_context(|| format!("failed to read remote {GIT_REMOTE}/{branch}"))?
-                    .unwrap_or_default();
-                let pre_push_tree = if pre_push_sha.is_empty() {
-                    None
-                } else {
-                    Some(
-                        git_client
-                            .commit_parent_and_tree(&pre_push_sha)
-                            .with_context(|| {
-                                format!("failed to read remote tree for {}", pre_push_sha)
-                            })?
-                            .1,
-                    )
-                };
-                (pre_push_sha, pre_push_tree)
-            };
-
             let git_author = format!(
                 "{} <{}>",
                 self.config.developer.name, self.config.developer.email
@@ -291,6 +319,27 @@ impl SvnToGitSync {
             };
 
             let sha_str = match git_sha {
+                PersonalRevisionCommit::Unchanged(head) if remote_advanced => {
+                    // Even a property-only revision needs classification while
+                    // Git is ahead. Retain the exact local input in the journal.
+                    let git = self.git_client.lock().unwrap();
+                    let repo = git.repo();
+                    let parent = repo.find_commit(head.parse()?)?;
+                    let signature = git2::Signature::now(
+                        &self.config.developer.name,
+                        &self.config.developer.email,
+                    )?;
+                    let tree = parent.tree()?;
+                    repo.commit(
+                        Some("HEAD"),
+                        &signature,
+                        &signature,
+                        &commit_message,
+                        &tree,
+                        &[&parent],
+                    )?
+                    .to_string()
+                }
                 PersonalRevisionCommit::Unchanged(head) => {
                     self.db
                         .record_personal_import_revision(rev, &head, &entry.author, &git_author)
@@ -353,6 +402,15 @@ impl SvnToGitSync {
                     "reconciliation_required: intent recorded before personal git push for r{}",
                     rev
                 );
+            }
+
+            if remote_advanced {
+                self.db.hold_svn_to_git_reconciliation(
+                    PERSONAL_REPO_ID,
+                    &push_op.id,
+                    "Personal remote advanced before SVN push",
+                )?;
+                anyhow::bail!("remote advanced; inspect both sides before pushing SVN r{rev}");
             }
 
             // 9. Push to origin after durable intent is recorded.

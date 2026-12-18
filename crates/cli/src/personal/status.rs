@@ -32,6 +32,9 @@ pub fn run_status(config: &PersonalConfig) -> Result<()> {
     if db_path.try_exists()? {
         let db = Database::open_existing_read_only(&db_path)
             .context("failed to inspect existing Personal database; preserve storage")?;
+        if reposync_personal::reconcile::held(&db)? {
+            println!("{}", style::warn(reposync_personal::reconcile::HELD));
+        }
         let svn_rev = db
             .get_watermark("svn_rev")
             .context("failed to read Personal SVN checkpoint")?

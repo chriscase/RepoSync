@@ -1,6 +1,6 @@
 //! Personal-mode ordinary sync against authenticated loopback svnserve (issue #62 / R01).
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -37,7 +37,7 @@ fn emit_evidence(case: &str, status: &str, detail: serde_json::Value) {
 }
 
 fn toolchain_available() -> Option<String> {
-    for tool in ["svn", "svnadmin", "svnserve", "git"] {
+    for tool in ["svn", "svnadmin", "svnlook", "svnserve", "git"] {
         let ok = Command::new(tool)
             .arg("--version")
             .stdout(Stdio::null())
@@ -249,18 +249,82 @@ fn make_config(
     }
 }
 
-fn spawn_github_exists_stub() -> (String, std::thread::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let handle = std::thread::spawn(move || {
-        if let Ok((mut stream, _)) = listener.accept() {
-            let mut buf = [0u8; 1024];
-            let _ = stream.read(&mut buf);
-            let response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
-            let _ = stream.write_all(response.as_bytes());
+#[derive(Clone)]
+struct PublishedPr {
+    merge: String,
+    member: String,
+}
+
+struct Provider {
+    addr: std::net::SocketAddr,
+    pr: Arc<std::sync::Mutex<Option<PublishedPr>>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Provider {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pr = Arc::new(std::sync::Mutex::new(None::<PublishedPr>));
+        let published = pr.clone();
+        let worker = std::thread::spawn(move || {
+            use std::io::BufRead;
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                if std::io::BufReader::new(&stream)
+                    .read_line(&mut line)
+                    .unwrap()
+                    == 0
+                {
+                    break;
+                }
+                let path = line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .split('?')
+                    .next()
+                    .unwrap();
+                let pr = published.lock().unwrap().clone();
+                let json = if path.ends_with("/pulls") {
+                    let prs:Vec<_> = pr.into_iter().map(|PublishedPr { merge, member }| serde_json::json!({
+                        "number":9,"title":"Merged PR","html_url":"local","state":"closed","merged":true,
+                        "merge_commit_sha":merge,"head":{"ref":"feature","sha":member},"base":{"ref":"main","sha":merge}
+                    })).collect();
+                    serde_json::json!(prs)
+                } else if path.ends_with("/pulls/9/commits") {
+                    serde_json::json!([github_commit(pr.unwrap().member, "Merged pull request")])
+                } else if path.contains("/commits/") {
+                    let mut commit =
+                        serde_json::json!(github_commit(pr.unwrap().merge, "Merged pull request"));
+                    commit["parents"] = serde_json::json!([]);
+                    commit
+                } else {
+                    serde_json::json!({})
+                };
+                let body = json.to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+        });
+        Self {
+            addr,
+            pr,
+            worker: Some(worker),
         }
-    });
-    (format!("http://127.0.0.1:{}", port), handle)
+    }
+}
+impl Drop for Provider {
+    fn drop(&mut self) {
+        drop(TcpStream::connect(self.addr).unwrap());
+        self.worker.take().unwrap().join().unwrap();
+    }
 }
 
 fn github_commit(sha: String, message: &str) -> reposync_core::git::github::GitHubCommit {
@@ -324,6 +388,7 @@ const FIXTURE_PASS: &str = "personal-svnserve-secret";
 /// A Personal pair after a snapshot import and one quiet cycle: SVN over svnserve, a bare
 /// Git remote, and the engine's own clone.
 struct PersonalFixture {
+    provider: Provider,
     tmp: TempDir,
     _daemon: SvnserveDaemon,
     svn_url: String,
@@ -356,7 +421,7 @@ async fn personal_fixture() -> PersonalFixture {
     svn_commit_file(&wc, "seed.txt", "personal seed\n", "Seed", user, pass);
     let svn_after_seed = svn_commit_file(&wc, ".gitkeep", "", "Anchor", user, pass);
 
-    let git_work = tmp.path().join("git_work");
+    let git_work = tmp.path().join("git-repo");
     let bare = tmp.path().join("origin.git");
     git2::Repository::init_bare(&bare).unwrap();
     let git_client = GitClient::init(&git_work).unwrap();
@@ -372,7 +437,8 @@ async fn personal_fixture() -> PersonalFixture {
 
     let db_path = tmp.path().join("personal.db");
     let db = setup_db(&db_path);
-    let (api_url, stub) = spawn_github_exists_stub();
+    let provider = Provider::start();
+    let api_url = format!("http://{}", provider.addr);
     let config = make_config(&svn_url, user, pass, tmp.path(), &api_url);
     let formatter = CommitFormatter::new(&config.commit_format);
     let importer = InitialImport {
@@ -387,7 +453,6 @@ async fn personal_fixture() -> PersonalFixture {
         .import(ImportMode::Snapshot)
         .await
         .expect("snapshot import");
-    drop(stub);
 
     inspect_personal_history(&db, &git_work, "main", "personal")
         .expect("inspect")
@@ -403,6 +468,7 @@ async fn personal_fixture() -> PersonalFixture {
     engine.run_cycle().await.expect("post-import cycle");
 
     PersonalFixture {
+        provider,
         tmp,
         _daemon,
         svn_url,
@@ -425,10 +491,11 @@ async fn scenario_r01_svnserve_personal_roundtrip() {
             "NOT RUN",
             serde_json::json!({"reason": "missing_tool", "tool": missing}),
         );
-        return;
+        panic!("NOT RUN: missing {missing}");
     }
 
     let PersonalFixture {
+        provider: _provider,
         tmp,
         _daemon,
         svn_url,
@@ -555,133 +622,478 @@ fn git_in(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-/// SVN gets a revision and the Git remote gets a commit from elsewhere (as a merged pull
-/// request does) before the next cycle. Personal mode does not merge the two and records
-/// no conflict: the SVN revision's push is refused by the remote, the pair is held for
-/// reconciliation, and neither side's change is overwritten.
-async fn changes_on_both_sides_are_held(svn_path: &str, git_path: &str) {
-    if let Some(missing) = toolchain_available() {
-        emit_evidence(
-            CASE_PERSONAL_BOTH_SIDES,
-            "NOT RUN",
-            serde_json::json!({"reason": "missing_tool", "tool": missing}),
-        );
-        return;
+#[cfg(debug_assertions)]
+use reposync_personal::reconcile::Fault;
+use reposync_personal::reconcile::{run_offline, Choice, Reconciler};
+
+impl PersonalFixture {
+    async fn simultaneous(svn_path: &str, git_path: &str) -> (Self, String, i64) {
+        Self::simultaneous_with_pr(svn_path, git_path, false).await
     }
-    let fx = personal_fixture().await;
-    let (user, pass) = (FIXTURE_USER, FIXTURE_PASS);
 
-    let other = fx.tmp.path().join("other-clone");
-    git_in(
-        fx.tmp.path(),
-        &[
-            "clone",
-            "-q",
-            "-b",
-            "main",
-            fx.bare.to_str().unwrap(),
-            other.to_str().unwrap(),
-        ],
-    );
-    std::fs::write(other.join(git_path), "changed in Git\n").unwrap();
-    git_in(&other, &["add", "-A"]);
-    git_in(&other, &["commit", "-q", "-m", "Merged pull request"]);
-    git_in(&other, &["push", "-q", "origin", "main"]);
-    let merged = git_in(&other, &["rev-parse", "HEAD"]);
-    let svn_rev = svn_commit_file(&fx.wc, svn_path, "changed in SVN\n", "SVN edit", user, pass);
+    async fn simultaneous_with_pr(
+        svn_path: &str,
+        git_path: &str,
+        merge_commit: bool,
+    ) -> (Self, String, i64) {
+        if let Some(tool) = toolchain_available() {
+            emit_evidence(
+                CASE_PERSONAL_BOTH_SIDES,
+                "NOT RUN",
+                serde_json::json!({"missing":tool}),
+            );
+            panic!("NOT RUN: missing {tool}");
+        }
+        let fx = personal_fixture().await;
+        drop(reposync_core::data_dir::acquire(&fx.config.personal.data_dir).unwrap());
+        let other = fx.tmp.path().join("other");
+        git_in(
+            fx.tmp.path(),
+            &[
+                "clone",
+                "-q",
+                "-b",
+                "main",
+                fx.bare.to_str().unwrap(),
+                other.to_str().unwrap(),
+            ],
+        );
+        if merge_commit {
+            git_in(&other, &["switch", "-qc", "feature"]);
+        }
+        std::fs::write(other.join(git_path), "changed in Git\n").unwrap();
+        git_in(&other, &["add", "-A"]);
+        git_in(&other, &["commit", "-qm", "Merged pull request"]);
+        let member = git_in(&other, &["rev-parse", "HEAD"]);
+        if merge_commit {
+            git_in(&other, &["switch", "-q", "main"]);
+            git_in(
+                &other,
+                &["merge", "-q", "--no-ff", "feature", "-m", "Merge PR"],
+            );
+        }
+        git_in(&other, &["push", "-q", "origin", "main"]);
+        let merged = git_in(&other, &["rev-parse", "HEAD"]);
+        *fx.provider.pr.lock().unwrap() = Some(PublishedPr {
+            merge: merged.clone(),
+            member,
+        });
+        let rev = svn_commit_file(
+            &fx.wc,
+            svn_path,
+            "changed in SVN\n",
+            "SVN edit",
+            FIXTURE_USER,
+            FIXTURE_PASS,
+        );
+        (fx, merged, rev)
+    }
 
-    let held_state = |when: &str| {
-        let db = Database::new(&fx.db_path).unwrap();
-        let op = db
-            .active_personal_git_push_operation()
-            .unwrap()
-            .unwrap_or_else(|| panic!("{when}: the refused push is held"));
-        assert_eq!(
-            op.state,
-            reposync_core::db::git_push_operations::GitPushOperationState::ReconciliationRequired,
-            "{when}"
-        );
-        assert_eq!(op.source_svn_rev, svn_rev, "{when}");
-        assert!(
-            db.list_conflicts(None, 10).unwrap().is_empty(),
-            "{when}: Personal mode records no conflict"
-        );
-        assert_eq!(
-            git_in(&fx.bare, &["rev-parse", "main"]),
-            merged,
-            "{when}: the remote branch still ends at the merged commit"
-        );
-        assert_eq!(
-            git_show_blob(&fx.bare, "main", git_path),
-            "changed in Git\n",
-            "{when}"
-        );
-        let youngest = Command::new("svnlook")
-            .arg("youngest")
-            .arg(fx.tmp.path().join("svnserve-root/personal_repo"))
+    fn svnlook(&self, cmd: &str, args: &[&str]) -> String {
+        let out = Command::new("svnlook")
+            .arg(cmd)
+            .arg(self.tmp.path().join("svnserve-root/personal_repo"))
+            .args(args)
             .output()
             .unwrap();
+        assert!(out.status.success(), "{:?}", out.stderr);
+        String::from_utf8(out.stdout).unwrap()
+    }
+    fn youngest(&self) -> i64 {
+        self.svnlook("youngest", &[]).trim().parse().unwrap()
+    }
+    fn tip(&self) -> String {
+        git_in(&self.bare, &["rev-parse", "main"])
+    }
+    fn db(&self) -> Database {
+        Database::new(&self.db_path).unwrap()
+    }
+    fn svn(&self) -> SvnClient {
+        SvnClient::new(&self.svn_url, FIXTURE_USER, FIXTURE_PASS)
+    }
+    async fn quiet(&self) {
+        let head = self.tip();
+        let rev = self.youngest();
+        let stats = self.engine.run_cycle().await.unwrap();
         assert_eq!(
-            String::from_utf8_lossy(&youngest.stdout).trim(),
-            svn_rev.to_string(),
-            "{when}: nothing was committed to SVN"
+            (
+                stats.svn_to_git_count,
+                stats.git_to_svn_count,
+                stats.prs_processed
+            ),
+            (0, 0, 0)
         );
-    };
+        assert_eq!((self.tip(), self.youngest()), (head, rev));
+        assert!(self
+            .db()
+            .active_personal_git_push_operation()
+            .unwrap()
+            .is_none());
+    }
+}
 
-    // The cycle itself reports no error for the refused push; it syncs nothing.
-    let stats = fx
-        .engine
-        .run_cycle()
-        .await
-        .expect("cycle with both changes");
-    assert_eq!((stats.svn_to_git_count, stats.git_to_svn_count), (0, 0));
-    held_state("first cycle");
+#[tokio::test]
+async fn personal_disjoint_changes_rebuild_then_replay_the_pr_once() {
+    let (fx, merged, rev) = PersonalFixture::simultaneous("svn.txt", "git.txt").await;
+    let next = svn_commit_file(
+        &fx.wc,
+        "more.txt",
+        "second SVN change",
+        "another revision",
+        FIXTURE_USER,
+        FIXTURE_PASS,
+    );
+    let stats = fx.engine.run_cycle().await.unwrap();
+    assert_eq!(
+        (
+            stats.svn_to_git_count,
+            stats.git_to_svn_count,
+            stats.prs_processed
+        ),
+        (2, 1, 1)
+    );
+    assert_eq!(git_in(&fx.bare, &["rev-parse", "main^^"]), merged);
+    assert_eq!(fx.youngest(), next + 1);
+    assert!(fx
+        .svnlook("log", &["-r", &(next + 1).to_string()])
+        .contains("Merged pull request"));
+    for (path, text) in [
+        ("svn.txt", "changed in SVN\n"),
+        ("more.txt", "second SVN change"),
+        ("git.txt", "changed in Git\n"),
+    ] {
+        assert_eq!(git_show_blob(&fx.bare, "main", path), text);
+        assert_eq!(fx.svnlook("cat", &[path]), text);
+    }
+    let rows = fx.db().list_commit_map(10).unwrap();
+    for (r, sha, dir) in [
+        (rev, git_in(&fx.bare, &["rev-parse", "main^"]), "svn_to_git"),
+        (next, fx.tip(), "svn_to_git"),
+        (next + 1, merged, "git_to_svn"),
+    ] {
+        assert_eq!(
+            rows.iter()
+                .filter(|m| m.svn_rev == r && m.git_sha == sha && m.direction == dir)
+                .count(),
+            1
+        );
+    }
+    fx.quiet().await;
+    emit_evidence(
+        CASE_PERSONAL_BOTH_SIDES,
+        "PASS",
+        serde_json::json!({"disjoint":"reconciled","svn_revisions":2,"pr_revisions":1}),
+    );
+}
 
-    // Later cycles do not get past the hold on their own: the clone now holds a commit
-    // the remote does not, and history inspection stops the cycle before either phase.
-    let error = fx
-        .engine
-        .run_cycle()
+fn snapshot(db: &Database) -> Vec<String> {
+    let conn = db.conn();
+    let tables = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let mut values = Vec::new();
+    for table in tables {
+        let mut statement = conn.prepare(&format!("SELECT * FROM \"{table}\"")).unwrap();
+        let count = statement.column_count();
+        let mut rows = statement.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            values.push(format!(
+                "{table} {:?}",
+                (0..count)
+                    .map(|i| row.get_ref(i).unwrap())
+                    .collect::<Vec<_>>()
+            ));
+        }
+    }
+    values
+}
+
+// Ordinary startup registers one fenced writer per process, as in the shipped
+// CLI. Keep the short offline write sessions from separate test pairs exclusive.
+static OFFLINE_WRITER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+enum Publication {
+    Complete,
+    #[cfg(debug_assertions)]
+    StopAfter(Fault),
+}
+
+async fn resolution(choice: Choice, expected: &str, publication: Publication) {
+    let (fx, merged, rev) = PersonalFixture::simultaneous("seed.txt", "seed.txt").await;
+    let e = fx.engine.run_cycle().await.unwrap_err();
+    assert!(format!("{e:#}").contains("personal reconcile"), "{e:#}");
+    let db = fx.db();
+    let rows = db.list_conflicts(Some("detected"), 10).unwrap();
+    assert_eq!(rows.len(), 1);
+    let conflict = &rows[0];
+    assert_eq!(
+        conflict.repo_id.as_deref(),
+        Some(reposync_core::db::personal_scope::PERSONAL_SCOPE_KEY)
+    );
+    assert_eq!(conflict.file_path, "seed.txt");
+    assert_eq!(conflict.svn_rev, Some(rev));
+    assert_eq!(conflict.git_sha.as_ref(), Some(&merged));
+    assert_eq!(conflict.git_content.as_deref(), Some("changed in Git\n"));
+    assert_eq!(conflict.svn_content.as_deref(), Some("changed in SVN\n"));
+    assert_eq!(fx.svnlook("cat", &["seed.txt"]), "changed in SVN\n");
+    let before = snapshot(&db);
+    assert!(run_offline(&fx.config, None)
         .await
-        .expect_err("a held pair does not sync");
+        .unwrap()
+        .contains("Overlap  seed.txt"));
+    assert_eq!(snapshot(&db), before);
+    assert_eq!(fx.tip(), merged);
+    assert_eq!(fx.youngest(), rev);
+    let write_svn = choice != Choice::Svn;
+    match publication {
+        #[cfg(debug_assertions)]
+        Publication::StopAfter(fault) => {
+            let svn = fx.svn();
+            let git = GitClient::new(&fx.git_work).unwrap();
+            let e = Reconciler::new(&db, &fx.config, &svn, &git)
+                .with_fault(fault)
+                .apply(choice)
+                .await
+                .unwrap_err();
+            assert!(format!("{e:#}").contains("injected stop"), "{e:#}");
+            match fault {
+                Fault::AfterSvn => assert_eq!((fx.youngest(), fx.tip()), (rev + 1, merged.clone())),
+                Fault::AfterGit => {
+                    assert_eq!(fx.youngest(), rev);
+                    assert_ne!(fx.tip(), merged);
+                }
+            }
+            let restarted = PersonalSyncEngine::new(
+                fx.config.clone(),
+                fx.db(),
+                fx.svn(),
+                GitClient::new(&fx.git_work).unwrap(),
+                GitHubClient::new(&fx.api_url, "fixture-token", GitProvider::GitHub),
+            );
+            restarted.run_cycle().await.unwrap();
+        }
+        Publication::Complete => {
+            let _writer = OFFLINE_WRITER.lock().await;
+            run_offline(&fx.config, Some(choice)).await.unwrap();
+        }
+    }
+    assert_eq!(fx.youngest(), rev + i64::from(write_svn));
+    if write_svn {
+        assert!(fx.svnlook("log", &[]).contains("RepoSync-Operation:"));
+    }
+    assert_eq!(fx.svnlook("cat", &["seed.txt"]), expected);
+    assert_eq!(git_show_blob(&fx.bare, "main", "seed.txt"), expected);
+    assert_eq!(git_in(&fx.bare, &["rev-parse", "main^"]), merged);
+    assert!(db.list_conflicts(Some("detected"), 10).unwrap().is_empty());
+    assert!(personal_commit_map_git_sha(&db, "git_to_svn", &merged));
+    fx.quiet().await;
+    emit_evidence(
+        CASE_PERSONAL_BOTH_SIDES,
+        "PASS",
+        serde_json::json!({"same_file":"resolved","preview":"read_only"}),
+    );
+}
+
+#[tokio::test]
+async fn personal_accept_svn() {
+    resolution(Choice::Svn, "changed in SVN\n", Publication::Complete).await;
+}
+#[tokio::test]
+async fn personal_accept_git() {
+    resolution(Choice::Git, "changed in Git\n", Publication::Complete).await;
+}
+
+#[tokio::test]
+async fn personal_resolved_merge_is_visible_to_ordinary_pr_replay() {
+    let (fx, merged, rev) =
+        PersonalFixture::simultaneous_with_pr("seed.txt", "seed.txt", true).await;
+    fx.engine.run_cycle().await.unwrap_err();
+    {
+        let _writer = OFFLINE_WRITER.lock().await;
+        run_offline(&fx.config, Some(Choice::Svn)).await.unwrap();
+    }
+    let db = fx.db();
+    let member = git_in(&fx.bare, &["rev-parse", "main^^2"]);
+    assert_ne!(merged, member);
+    assert!(db.is_personal_pr_synced(&merged).unwrap());
+    let receipts = db.list_pr_syncs(10).unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].merge_sha, merged);
+    assert_eq!(receipts[0].pr_number, 9);
+
+    // Simulate the receipt visibility of an earlier binary.
+    db.delete_kv_state(&format!("personal_reconcile_v1:landed:{merged}"))
+        .unwrap();
+    fx.quiet().await;
+    assert_eq!(fx.youngest(), rev);
+    assert_eq!(fx.svnlook("cat", &["seed.txt"]), "changed in SVN\n");
+    assert_eq!(
+        git_show_blob(&fx.bare, "main", "seed.txt"),
+        "changed in SVN\n"
+    );
+}
+#[tokio::test]
+async fn personal_manual_content() {
+    resolution(
+        Choice::Content(b"result".to_vec()),
+        "result",
+        Publication::Complete,
+    )
+    .await;
+}
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn personal_resume_after_svn_publication() {
+    resolution(
+        Choice::Content(b"result".to_vec()),
+        "result",
+        Publication::StopAfter(Fault::AfterSvn),
+    )
+    .await;
+}
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn personal_resume_after_git_publication() {
+    resolution(
+        Choice::Git,
+        "changed in Git\n",
+        Publication::StopAfter(Fault::AfterGit),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn personal_refuses_drift_since_preview() {
+    for move_git in [false, true] {
+        let (fx, _, _) = PersonalFixture::simultaneous("seed.txt", "seed.txt").await;
+        fx.engine.run_cycle().await.unwrap_err();
+        let (db, svn, git) = (fx.db(), fx.svn(), GitClient::new(&fx.git_work).unwrap());
+        let reconcile = Reconciler::new(&db, &fx.config, &svn, &git);
+        reconcile.preview().await.unwrap();
+        if move_git {
+            let other = fx.tmp.path().join("other");
+            git_in(&other, &["commit", "--allow-empty", "-qm", "new Git tip"]);
+            git_in(&other, &["push", "origin", "main"]);
+        } else {
+            svn_commit_file(
+                &fx.wc,
+                "new",
+                "new",
+                "later SVN change",
+                FIXTURE_USER,
+                FIXTURE_PASS,
+            );
+        }
+        let before = (fx.tip(), fx.youngest());
+        let error = reconcile.apply(Choice::Svn).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("moved since preview"),
+            "{error:#}"
+        );
+        assert_eq!((fx.tip(), fx.youngest()), before);
+        assert_eq!(db.list_conflicts(Some("detected"), 10).unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn personal_property_change_remains_held() {
+    let (fx, merged, _) = PersonalFixture::simultaneous("other.txt", "git.txt").await;
+    assert!(Command::new("svn")
+        .current_dir(&fx.wc)
+        .args(["propset", "custom:note", "value", "seed.txt"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("svn")
+        .current_dir(&fx.wc)
+        .args([
+            "commit",
+            "-m",
+            "property",
+            "--username",
+            FIXTURE_USER,
+            "--password",
+            FIXTURE_PASS,
+            "--non-interactive"
+        ])
+        .status()
+        .unwrap()
+        .success());
+    let rev = fx.youngest();
+    fx.engine.run_cycle().await.unwrap_err();
+    let (db, svn, git) = (fx.db(), fx.svn(), GitClient::new(&fx.git_work).unwrap());
+    let reconcile = Reconciler::new(&db, &fx.config, &svn, &git);
+    let preview = reconcile.preview().await.unwrap();
     assert!(
-        format!("{error:#}")
-            .contains("team history reconciliation required (unpublished_local_history)"),
+        preview.contains("unsupported") && preview.contains("seed.txt"),
+        "{preview}"
+    );
+    assert!(reconcile.apply(Choice::Git).await.is_err());
+    assert_eq!((fx.tip(), fx.youngest()), (merged, rev));
+}
+
+#[tokio::test]
+async fn personal_held_pair_refuses_preview_and_apply_with_daemon_lock() {
+    let (fx, merged, rev) = PersonalFixture::simultaneous("seed.txt", "seed.txt").await;
+    fx.engine.run_cycle().await.unwrap_err();
+    let _writer = OFFLINE_WRITER.lock().await;
+    let _owner = Database::open_personal_writer(&fx.config.personal.data_dir).unwrap();
+    let before = snapshot(&fx.db());
+    for choice in [None, Some(Choice::Git)] {
+        let error = run_offline(&fx.config, choice).await.unwrap_err();
+        assert!(format!("{error:#}").contains("holds the lock"), "{error:#}");
+    }
+    assert_eq!(snapshot(&fx.db()), before);
+    assert_eq!((fx.tip(), fx.youngest()), (merged, rev));
+}
+
+#[tokio::test]
+async fn personal_adopts_a_pre_upgrade_refused_push_with_unpublished_history() {
+    use reposync_personal::svn_to_git::SvnToGitSync;
+    let (fx, merged, rev) = PersonalFixture::simultaneous("svn.txt", "git.txt").await;
+    let db = Arc::new(fx.db());
+    inspect_personal_history(&db, &fx.git_work, "main", "personal").unwrap();
+    let git = Arc::new(std::sync::Mutex::new(GitClient::new(&fx.git_work).unwrap()));
+    let syncer = SvnToGitSync::new(fx.svn(), git.clone(), db.clone(), fx.config.clone());
+    syncer
+        .sync()
+        .await
+        .expect_err("journal before replaying the Git advance");
+    // Reproduce the stored outcome of the earlier worker against an actual
+    // non-fast-forward rejection, followed by the old history gate.
+    let op = db.active_personal_git_push_operation().unwrap().unwrap();
+    let refusal = git.lock().unwrap().push("origin", "main").unwrap_err();
+    db.hold_svn_to_git_reconciliation(
+        &op.repo_id,
+        &op.id,
+        &format!("git push failed after intent was recorded: {refusal}"),
+    )
+    .unwrap();
+    let history = inspect_personal_history(&db, &fx.git_work, "main", &op.repo_id).unwrap_err();
+    assert!(history.to_string().contains("unpublished_local_history"));
+    let stats = fx.engine.run_cycle().await.unwrap();
+    assert_eq!((stats.svn_to_git_count, stats.git_to_svn_count), (1, 1));
+    assert_eq!(fx.youngest(), rev + 1);
+    assert_eq!(git_in(&fx.bare, &["rev-parse", "main^"]), merged);
+    assert_eq!(fx.svnlook("cat", &["git.txt"]), "changed in Git\n");
+    fx.quiet().await;
+}
+
+#[tokio::test]
+async fn personal_direct_commit_cannot_be_published_to_svn_by_accept() {
+    let (fx, merged, rev) = PersonalFixture::simultaneous("seed.txt", "seed.txt").await;
+    *fx.provider.pr.lock().unwrap() = None;
+    fx.engine.run_cycle().await.unwrap_err();
+    let (db, svn, git) = (fx.db(), fx.svn(), GitClient::new(&fx.git_work).unwrap());
+    let reconcile = Reconciler::new(&db, &fx.config, &svn, &git);
+    let error = reconcile.apply(Choice::Git).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("merged PR discovery"),
         "{error:#}"
     );
-    held_state("second cycle");
-
-    // The merged commit is not replayed into SVN while the push is held.
-    let svn_wc = fx.tmp.path().join("replay-wc");
-    svn_checkout(&fx.svn_url, &svn_wc, user, pass);
-    let replay = GitToSvnSync::new(
-        SvnClient::new(&fx.svn_url, user, pass),
-        GitHubClient::new(&fx.api_url, "fixture-token", GitProvider::GitHub),
-        Arc::new(Database::new(&fx.db_path).unwrap()),
-        &fx.config,
-        svn_wc,
-        fx.git_work.clone(),
-    )
-    .replay_commit(
-        &github_commit(merged.clone(), "Merged pull request"),
-        9,
-        "feature/elsewhere",
-    )
-    .await
-    .expect_err("a held pair does not replay Git commits into SVN");
-    assert!(
-        format!("{replay:#}").contains("personal svn-to-git push held"),
-        "{replay:#}"
-    );
-    held_state("after the refused replay");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn personal_changes_to_one_file_on_both_sides_are_held_not_merged() {
-    changes_on_both_sides_are_held("seed.txt", "seed.txt").await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn personal_changes_to_different_files_on_both_sides_are_held_too() {
-    changes_on_both_sides_are_held("only_in_svn.txt", "only_in_git.txt").await;
+    assert_eq!((fx.tip(), fx.youngest()), (merged, rev));
 }

@@ -64,6 +64,22 @@ impl Drop for LockGuard {
     }
 }
 
+/// Hold an existing daemon lock during read-only inspection without writing a PID.
+pub fn lock_for_inspection(data_dir: &Path) -> Result<File, DatabaseError> {
+    let path = data_dir.join("reposync.lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)?;
+    require_named_lock(&file, &path)?;
+    try_lock_exclusive(&file).map_err(|_| {
+        DatabaseError::DataDirInUse(
+            "The Personal daemon or another writer holds the data directory lock".into(),
+        )
+    })?;
+    Ok(file)
+}
+
 /// Acquire an exclusive lock on `{data_dir}/reposync.lock`.
 ///
 /// Returns a [`LockGuard`] that must be held for the daemon's lifetime.

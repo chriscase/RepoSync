@@ -10,6 +10,7 @@ pub mod import;
 pub mod init;
 pub mod log;
 pub mod pr_log;
+pub mod reconcile;
 pub mod status;
 pub mod style;
 
@@ -68,6 +69,16 @@ pub enum PersonalCommands {
 
     /// Run health checks on the setup.
     Doctor,
+
+    /// Preview or apply forward-only recovery of simultaneous SVN and Git changes.
+    Reconcile {
+        /// Select the source for overlapping paths.
+        #[arg(long, value_enum, conflicts_with = "content_file")]
+        accept: Option<reconcile::Accept>,
+        /// Supply the result for a single overlapping file.
+        #[arg(long)]
+        content_file: Option<std::path::PathBuf>,
+    },
 
     /// Manage sync conflicts.
     Conflicts {
@@ -131,6 +142,10 @@ pub async fn run_personal(cmd: PersonalCommands, config_path: &str) -> Result<()
             doctor::run_doctor(&config)
         }
 
+        PersonalCommands::Reconcile {
+            accept,
+            content_file,
+        } => reconcile::run(&load_config(config_path)?, accept, content_file).await,
         PersonalCommands::Conflicts { action } => {
             let config = load_config(config_path)?;
             match action {

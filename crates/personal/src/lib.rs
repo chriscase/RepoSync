@@ -9,6 +9,7 @@ pub mod engine;
 pub mod git_to_svn;
 pub mod initial_import;
 pub mod pr_monitor;
+pub mod reconcile;
 pub mod scheduler;
 pub mod signals;
 pub mod svn_to_git;

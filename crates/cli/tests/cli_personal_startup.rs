@@ -553,3 +553,20 @@ fn personal_doctor_never_advises_destroying_refused_storage() {
         assert!(!data.join("reposync.lock").exists());
     }
 }
+
+#[test]
+fn reconcile_preview_and_apply_refuse_the_live_daemon_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let _daemon_owner = Database::open_personal_writer(&data).unwrap();
+    let config = config(root.path(), &data);
+    for args in [vec!["reconcile"], vec!["reconcile", "--accept", "git"]] {
+        let mut process = spawn(root.path(), &config, &args);
+        assert!(!process.0.wait().unwrap().success());
+        let stderr = std::fs::read_to_string(root.path().join("stderr")).unwrap();
+        assert!(
+            stderr.contains("daemon") && stderr.contains("lock"),
+            "{stderr}"
+        );
+    }
+}

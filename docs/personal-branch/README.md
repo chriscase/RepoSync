@@ -25,7 +25,7 @@ If your entire team is ready to move to Git, look at the full [team deployment](
 | Web dashboard | Yes (React UI via Axum) | No |
 | Multi-user identity mapping | Yes (LDAP/file-based) | No (single SVN user) |
 | Webhook receiver | Yes (GitHub webhooks) | No (polls GitHub API) |
-| Changes on both sides | Detected per file and held for a decision in the web UI | Not merged and not recorded as a conflict; sync is held |
+| Changes on both sides | Detected per file and held for a decision in the web UI | Disjoint files sync automatically. Overlaps are held for `personal reconcile` |
 | Setup | Config files + server provisioning | Interactive CLI wizard |
 | SVN hook required | `pre-revprop-change` | None |
 
@@ -72,7 +72,7 @@ Before your first import, use an absolute `[personal].data_dir` and set the name
 
 ### Changes on Both Sides
 
-Personal mode does not merge and does not record conflicts. If a pull request is merged on GitHub and someone commits to SVN before the daemon's next cycle, the daemon cannot push the SVN revision, because GitHub's branch has moved. It stops syncing and holds the pair for reconciliation. Neither side's change is overwritten. This happens whether or not the two changes touch the same file. [What to do](troubleshooting.md#changes-on-both-sides-at-once)
+When a merged PR and new SVN revisions arrive between polls, Personal mode checks the paths changed on both sides. For disjoint regular files, it pushes the SVN changes above the new Git tip and replays the PR into SVN. For an overlap, stop the daemon and run `reposync personal reconcile` to preview the pending changes. Choose `--accept svn`, `--accept git`, or `--content-file FILE` for one overlapping file. Renames, deletes, case collisions, LFS pointers and property changes stay held. [Recovery procedure](troubleshooting.md#changes-on-both-sides-at-once)
 
 ### Auto-Create GitHub Repository
 

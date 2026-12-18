@@ -150,8 +150,10 @@ impl PersonalSyncEngine {
             return Err(e);
         }
 
+        stats.svn_to_git_count = self.recover_refused_push().await? as u64;
+
         // Same P/O/R/L inspection as team Git→SVN, before any reset/replay.
-        if let Err(e) = self.inspect_git_history() {
+        let checkpoint = self.inspect_git_history().inspect_err(|e| {
             self.set_state(PersonalSyncState::Error);
             error!(error = %e, "personal Git history inspection blocked");
             self.db
@@ -165,14 +167,17 @@ impl PersonalSyncEngine {
                     false,
                 )
                 .ok();
-            return Err(e);
-        }
+        })?;
 
         // Phase 1: SVN → Git
         self.set_state(PersonalSyncState::PollingSvn);
-        match self.sync_svn_to_git().await {
+        match if crate::reconcile::awaiting_pr(&self.db)? {
+            Ok(0)
+        } else {
+            self.sync_svn_to_git(checkpoint).await
+        } {
             Ok(count) => {
-                stats.svn_to_git_count = count;
+                stats.svn_to_git_count += count;
                 info!(count, "SVN→Git sync completed");
             }
             Err(e) => {
@@ -193,6 +198,8 @@ impl PersonalSyncEngine {
                 warn!("continuing to Git→SVN despite SVN→Git error");
             }
         }
+
+        stats.svn_to_git_count += self.recover_refused_push().await? as u64;
 
         // Phase 2: Git → SVN (via merged PRs)
         self.set_state(PersonalSyncState::PollingGitPRs);
@@ -244,8 +251,30 @@ impl PersonalSyncEngine {
         Ok(stats)
     }
 
+    async fn recover_refused_push(&self) -> Result<usize> {
+        if self.db.active_personal_git_push_operation()?.is_none() {
+            return Ok(0);
+        }
+        let git = GitClient::new(&self.git_repo_path)?;
+        sync_git_http_auth_from_resolution(
+            &git,
+            &self.git_repo_path,
+            &self.db,
+            personal_scope_key(),
+            self.config.github.token.as_deref(),
+        )?;
+        let result =
+            crate::reconcile::Reconciler::new(&self.db, &self.config, &self.svn_client, &git)
+                .recover()
+                .await;
+        if result.is_err() && crate::reconcile::held(&self.db)? {
+            self.set_state(PersonalSyncState::ConflictDetected);
+        }
+        result
+    }
+
     /// SVN → Git sync phase.
-    async fn sync_svn_to_git(&self) -> Result<u64> {
+    async fn sync_svn_to_git(&self, checkpoint: Option<String>) -> Result<u64> {
         self.set_state(PersonalSyncState::ApplyingSvnToGit);
 
         let syncer = SvnToGitSync::new(
@@ -253,7 +282,8 @@ impl PersonalSyncEngine {
             self.git_client.clone(),
             self.db.clone(),
             self.config.clone(),
-        );
+        )
+        .with_admitted_checkpoint(checkpoint);
 
         let count = syncer.sync().await?;
         Ok(count as u64)
@@ -315,7 +345,7 @@ impl PersonalSyncEngine {
 
     /// Inspect the configured Git branch against the last handled SHA before
     /// SVN→Git or Git→SVN writes. Webhook `forced` is not consulted here.
-    fn inspect_git_history(&self) -> Result<()> {
+    fn inspect_git_history(&self) -> Result<Option<String>> {
         let config_token = self.config.github.token.as_deref();
         let (git_path, http_auth_token) = {
             let git = self
@@ -346,7 +376,7 @@ impl PersonalSyncEngine {
             http_auth_token.as_deref(),
             config_token,
         )
-        .map(|_| ())
+        .map(|admitted| admitted.map(|a| a.checkpoint))
         .map_err(|e| anyhow::anyhow!(e))
     }
 }

@@ -99,7 +99,7 @@ reposync personal start --foreground
 reposync personal conflicts list
 ```
 
-Personal mode records no conflicts, so this list is normally empty. If the log says `held for reconcile` or `reconciliation required`, see [Changes on both sides at once](#changes-on-both-sides-at-once).
+If the list shows held paths from a simultaneous change, see [Changes on both sides at once](#changes-on-both-sides-at-once).
 
 **Step 6**: Verify SVN and GitHub connectivity:
 
@@ -113,32 +113,7 @@ curl -H "Authorization: token $REPOSYNC_GITHUB_TOKEN" https://api.github.com/use
 
 ## Conflict Won't Resolve
 
-**Symptom**: Running `reposync personal conflicts resolve` fails or changes nothing.
-
-**Common causes**:
-
-1. **Invalid conflict ID**: The conflict ID shown in the list may be truncated. Use the full ID:
-
-   ```bash
-   reposync personal conflicts list
-   # Note the full ID from the table, then resolve:
-   reposync personal conflicts resolve abc12345-full-id --accept git
-   ```
-
-2. **Invalid resolution value**: The `--accept` flag only accepts `svn` or `git`:
-
-   ```bash
-   # Correct:
-   reposync personal conflicts resolve abc12345 --accept svn
-   reposync personal conflicts resolve abc12345 --accept git
-
-   # Wrong:
-   reposync personal conflicts resolve abc12345 --accept mine
-   ```
-
-3. **Resolving changed nothing**: Resolving records your decision; RepoSync does not write the chosen version in Personal mode. Make the change in the repositories yourself.
-
-Personal mode does not create conflict records. When SVN and GitHub both changed, it holds the pair; see [Changes on both sides at once](#changes-on-both-sides-at-once).
+For a simultaneous-change hold, `reposync personal conflicts list` shows the paths, SVN revisions and Git commits. Use `reposync personal reconcile` to review and apply one choice for the pair. [Changes on both sides at once](#changes-on-both-sides-at-once)
 
 ## GitHub Push Rejected
 
@@ -148,11 +123,27 @@ Personal mode does not create conflict records. When SVN and GitHub both changed
 
 ### Changes on both sides at once
 
-A pull request was merged on GitHub and SVN got a new revision before the daemon's next cycle. The daemon's push of the SVN revision is refused because GitHub's branch has moved. The log shows `failed to push Git commit for SVN r<N>; held for reconcile`. From the next cycle on, a second check stops the cycle before either direction runs: the log shows `personal Git history inspection blocked` with `team history reconciliation required (unpublished_local_history)`, because the daemon's clone now holds a commit that GitHub's branch does not. Nothing is synced in either direction while the pair is held. Neither GitHub's branch nor SVN has been changed, and no conflict is recorded. It does not matter whether the two changes touch the same file.
+When a PR lands while SVN has pending revisions, the daemon checks that the Git branch advanced from a handled commit. If the changes affect disjoint regular files, it publishes one rebuilt Git commit per SVN revision above the merged tip. The normal PR replay then writes the PR changes to SVN. The existing SVN revisions stay in place.
 
-Personal mode has no command that clears this hold. Stop the daemon. Your changes are safe where they are: the merged pull request is on GitHub and the SVN revision is in SVN. Getting the two back in step is manual work, and this guide has no tested procedure for it. Do not edit the database to skip the held revision.
+For overlapping paths, status and doctor report a held pair. Inspect the conflict list, stop the daemon, and preview the pinned Git tip, SVN youngest revision and files.
 
-To make this less likely, use a short `poll_interval_secs`, and avoid merging a pull request while SVN commits are arriving.
+```bash
+reposync personal conflicts list
+reposync personal stop
+reposync personal reconcile
+```
+
+Choose **one** command. The choice applies to all overlapping paths. Changes unique to each side are preserved.
+
+```bash
+reposync personal reconcile --accept svn         # Keep the SVN bytes
+reposync personal reconcile --accept git         # Keep the Git bytes
+reposync personal reconcile --content-file FILE  # Supply the result for one overlap
+```
+
+The command publishes a fast-forward Git commit for each pending SVN revision and writes a new SVN revision when the chosen result changes SVN. Restart the daemon with `reposync personal start` after completion. If interrupted, repeat the same choice or restart the daemon to finish the journaled decision.
+
+Manual recovery verifies the pending Git commits against merged PRs. Direct pushes and incomplete PR discovery stay held. Changed tips invalidate the preview. Keep the pair stopped and inspect both histories if either side moved. Renames, deletes, case collisions, LFS pointers, SVN property changes and other unclassified paths require separate operator investigation. The command also refuses unrelated push, credential and history-rewrite holds. It does not perform a line merge.
 
 ### Force-push detection / branch protection
 

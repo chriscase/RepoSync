@@ -335,11 +335,14 @@ reposync personal status                         # Show sync dashboard
 reposync personal log                            # Show sync history
 reposync personal pr-log                         # Show PR sync history
 reposync personal doctor                         # Run health checks
-reposync personal conflicts list                 # List conflict records (Personal mode writes none)
-reposync personal conflicts resolve ID --accept git  # Record a decision; nothing is written
+reposync personal conflicts list                 # List held paths and both source revisions
+reposync personal reconcile                      # Preview with the daemon stopped
+reposync personal reconcile --accept svn         # Keep SVN content on overlaps
+reposync personal reconcile --accept git         # Keep Git content on overlaps
+reposync personal reconcile --content-file FILE  # Supply one overlapping file
 ```
 
-Personal mode does not merge or record conflicts. If SVN and GitHub both change between two cycles, it holds the pair: see [Handling Conflicts](docs/personal-branch/workflows.md#handling-conflicts).
+When SVN advances alongside a merged PR, Personal mode rebuilds disjoint SVN changes above the GitHub tip. Overlapping paths appear in the conflict list. [Handling conflicts](docs/personal-branch/troubleshooting.md#changes-on-both-sides-at-once)
 
 ## Development
 
