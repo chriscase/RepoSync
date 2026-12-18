@@ -52,9 +52,9 @@ Every state transition is logged to SQLite. On crash/restart, the daemon reads t
 
 In Team polling, the last nonblank line must match the direction exactly:
 - SVN copies end in `[reposync] synced from Git <7–40 hexadecimal digits>`.
-- Git copies end in `[reposync] synced from SVN r<digits>` **and** require an applied SVN-to-Git `sync_records` row for this pair, that revision and this exact Git SHA. The older single-pair namespace uses a null pair ID.
+- Git copies end in `[reposync] synced from SVN r<digits>`, or in the import block `[reposync] imported from SVN r<digits>` followed by `SVN-Author:` and `SVN-Date:` lines. No `sync_records` receipt is required: retention prunes receipts, and a missing one must never send an old copy back to SVN.
 
-Quoting the marker in a revert or the middle of a message is ordinary work. The trailer writers, Personal mode, and schema are unchanged. An SVN author can still write an exact trailer. A genuine old Git copy whose record was pruned cannot be distinguished from human work by this check. See [troubleshooting](troubleshooting.md) before replaying old history.
+Quoting the marker in a revert or the middle of a message is ordinary work. The trailer writers, Personal mode, and schema are unchanged. An author on either side can still write an exact trailer as the last line, and that commit is then skipped.
 
 ## Conflict Resolution Pipeline
 

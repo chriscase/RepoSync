@@ -1034,7 +1034,7 @@ impl SyncEngine {
         let mut svn_wc_initialized = false;
 
         for change in git_changes {
-            if self.is_echo_commit(&change.message, &change.sha)? {
+            if Self::is_echo_commit(&change.message) {
                 debug!(sha = %change.sha, "skipping echo Git commit");
                 continue;
             }
@@ -1826,7 +1826,7 @@ impl SyncEngine {
 
         let mut change_sets: Vec<GitChangeSet> = Vec::new();
         for c in commits {
-            if self.is_echo_commit(&c.message, &c.sha)? {
+            if Self::is_echo_commit(&c.message) {
                 continue;
             }
             // Populate changed_files from the commit's diff.
@@ -2038,27 +2038,29 @@ impl SyncEngine {
             })
     }
 
-    fn is_echo_commit(&self, message: &str, sha: &str) -> Result<bool, SyncError> {
-        let Some(rev) = Self::trailer(message)
-            .and_then(|line| line.strip_prefix("[reposync] synced from SVN r"))
-            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
-            .and_then(|s| s.parse::<i64>().ok())
-        else {
-            return Ok(false);
+    /// A Git commit is the tool's own copy only when its message ends with
+    /// the exact trailer the tool writes: `[reposync] synced from SVN rN`, or
+    /// the import block `[reposync] imported from SVN rN` + `SVN-Author:` +
+    /// `SVN-Date:`. No receipt is required: retention prunes receipts, and a
+    /// missing one must never send an old copy back to SVN. A revert ends
+    /// "This reverts commit …", so it is human work.
+    fn is_echo_commit(message: &str) -> bool {
+        let mut lines = message
+            .lines()
+            .map(str::trim_end)
+            .rev()
+            .skip_while(|line| line.is_empty());
+        let numbered = |line: Option<&str>, prefix: &str| {
+            line.and_then(|line| line.strip_prefix(prefix))
+                .is_some_and(|rev| !rev.is_empty() && rev.bytes().all(|b| b.is_ascii_digit()))
         };
-        // NULL is the legacy single-pair namespace; never accept an unrelated
-        // pair's receipt, an abbreviated hash, or a failed attempt as evidence.
-        self.db
-            .conn()
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM sync_records
-              WHERE repo_id IS ?1 AND svn_rev = ?2 AND git_sha = ?3
-              AND direction = 'svn_to_git' AND status = 'applied')",
-                rusqlite::params![self.effective_repo_id(), rev, sha],
-                |row| row.get(0),
-            )
-            .map_err(crate::errors::DatabaseError::from)
-            .map_err(SyncError::from)
+        match lines.next() {
+            Some(last) if last.starts_with("SVN-Date:") => {
+                lines.next().is_some_and(|l| l.starts_with("SVN-Author:"))
+                    && numbered(lines.next(), "[reposync] imported from SVN r")
+            }
+            last => numbered(last, "[reposync] synced from SVN r"),
+        }
     }
 
     fn try_auto_merge(&self, conflict: &Conflict) -> bool {
@@ -2298,11 +2300,26 @@ mod tests {
 
     #[test]
     fn test_is_echo_commit() {
-        let message_with_marker = "Fix bug\n\n[reposync] synced from SVN r42";
-        assert!(message_with_marker.contains(SYNC_MARKER));
-
-        let normal_message = "Fix bug in authentication";
-        assert!(!normal_message.contains(SYNC_MARKER));
+        for echo in [
+            "Fix bug\n\n[reposync] synced from SVN r42",
+            "Fix bug\n\n[reposync] synced from SVN r42\n\n",
+            "\n\n[reposync] imported from SVN r7\nSVN-Author: alice\nSVN-Date: 2026-01-01T00:00:00Z",
+            "Msg\n\n[reposync] imported from SVN r7\nSVN-Author: \nSVN-Date: ",
+        ] {
+            assert!(SyncEngine::is_echo_commit(echo), "{echo:?}");
+        }
+        for human in [
+            "Fix bug in authentication",
+            "Human\n\n[reposync] synced from SVN r2\n\nNot an echo",
+            "Revert \"[reposync] synced from SVN r4249\"\n\nThis reverts commit 4d0706b39f.",
+            "[reposync] synced from SVN r",
+            "[reposync] synced from SVN r12x",
+            "x\n[reposync] synced from SVN r1\nSVN-Author: a\nSVN-Date: d",
+            "x\n[reposync] imported from SVN r1\nSVN-Date: d",
+            "[reposync] synced from Git abcdef1",
+        ] {
+            assert!(!SyncEngine::is_echo_commit(human), "{human:?}");
+        }
     }
 
     #[test]

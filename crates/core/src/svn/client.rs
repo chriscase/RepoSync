@@ -111,8 +111,10 @@ impl SvnClient {
         Ok(xml)
     }
 
-    /// Verify one bounded range twice, not one additional network call per
-    /// revision. Neither snapshot is merged with or used to patch the other.
+    /// Read one bounded range once. Only when an entry is incomplete, read
+    /// that one revision again and use it if that read is complete; the
+    /// entries after it are left for the next poll. Nothing is merged across
+    /// reads, and a short but complete-looking reply cannot be detected here.
     pub(crate) async fn checked_sync_log(
         &self,
         start: i64,
@@ -120,77 +122,68 @@ impl SvnClient {
         pair: &str,
         name: &str,
     ) -> Result<Vec<SvnLogEntry>, SvnError> {
-        use super::parser::parse_verbose_log;
+        use super::parser::parse_verbose_log_into;
         let range = format!("{start}:{end}");
-        let first_xml = self.sync_log_xml(&range, false).await?;
-        let first = parse_verbose_log(&first_xml);
-        let second_xml = match self.sync_log_xml(&range, true).await {
-            Ok(xml) => xml,
-            Err(error) => {
-                if let Err(fault) = first {
-                    warn_once(
-                        pair,
-                        name,
-                        fault.revision.unwrap_or(start),
-                        fault.missing,
-                        Some(fault.paths),
-                        None,
-                        &first_xml,
-                    );
-                }
-                return Err(error);
-            }
-        };
-        let second = parse_verbose_log(&second_xml);
-        let paths = |result: &Result<Vec<SvnLogEntry>, super::parser::LogFault>, rev| match result {
-            Ok(log) => log
-                .iter()
-                .find(|e| e.revision == rev)
-                .map(|e| e.changed_paths.len()),
-            Err(fault) if fault.revision == Some(rev) => Some(fault.paths),
-            _ => None,
-        };
-        let incomplete = |rev, reason: &str, xml: &str| {
-            warn_once(
-                pair,
-                name,
-                rev,
-                reason,
-                paths(&first, rev),
-                paths(&second, rev),
-                xml,
-            );
+        let xml = self.sync_log_xml(&range, false).await?;
+        let mut entries = Vec::new();
+        let parsed = parse_verbose_log_into(&xml, &mut entries);
+        let incomplete = |rev: i64, reason: &str, first, second, xml: &str| {
+            warn_once(pair, name, rev, reason, first, second, xml);
             SvnError::XmlParseError(format!(
                 "incomplete verbose log at r{rev}: {reason}; retry next poll"
             ))
         };
-        let a = first
-            .as_ref()
-            .map_err(|f| incomplete(f.revision.unwrap_or(start), f.missing, &first_xml))?;
-        let b = second
-            .as_ref()
-            .map_err(|f| incomplete(f.revision.unwrap_or(start), f.missing, &second_xml))?;
-        let mut previous = start - 1;
-        for (left, right) in a.iter().zip(b) {
-            let rev = left.revision;
-            if rev <= previous || rev > end || rev != right.revision {
-                return Err(incomplete(rev, "revision mismatch", &first_xml));
-            }
-            if left.changed_paths.len() != right.changed_paths.len() {
-                return Err(incomplete(rev, "paths count mismatch", &first_xml));
-            }
-            previous = rev;
+        let in_order = |log: &[SvnLogEntry]| {
+            log.iter().try_fold(start - 1, |previous, e| {
+                (e.revision > previous && e.revision <= end).then_some(e.revision)
+            })
+        };
+        if in_order(&entries).is_none() {
+            let rev = entries.first().map_or(start, |e| e.revision);
+            return Err(incomplete(rev, "revision mismatch", None, None, &xml));
         }
-        if a.len() != b.len() {
-            let rev = if a.len() > b.len() {
-                a[b.len()].revision
-            } else {
-                b[a.len()].revision
-            };
-            return Err(incomplete(rev, "revision mismatch", &first_xml));
+        let fault = match parsed {
+            Ok(()) => return Ok(entries),
+            Err(fault) => fault,
+        };
+        // Only a fault inside a named revision of this range can be re-read.
+        let Some(rev) = fault.revision.filter(|rev| (start..=end).contains(rev)) else {
+            return Err(incomplete(
+                fault.revision.unwrap_or(start),
+                fault.missing,
+                Some(fault.paths),
+                None,
+                &xml,
+            ));
+        };
+        entries.retain(|e| e.revision < rev);
+        let reread = self.sync_log_xml(&rev.to_string(), true).await?;
+        match super::parser::parse_verbose_log(&reread) {
+            Ok(mut one)
+                if one.len() == 1
+                    && one[0].revision == rev
+                    && one[0].changed_paths.len() >= fault.paths =>
+            {
+                entries.append(&mut one);
+                Ok(entries)
+            }
+            Ok(one) => Err(incomplete(
+                rev,
+                fault.missing,
+                Some(fault.paths),
+                one.iter()
+                    .find(|e| e.revision == rev)
+                    .map(|e| e.changed_paths.len()),
+                &xml,
+            )),
+            Err(again) => Err(incomplete(
+                rev,
+                fault.missing,
+                Some(fault.paths),
+                (again.revision == Some(rev)).then_some(again.paths),
+                &xml,
+            )),
         }
-        // Return the second complete view, never a union of partial reads.
-        second.map_err(|f| SvnError::XmlParseError(f.missing.into()))
     }
 
     #[instrument(skip(self), fields(url = %self.url, rev))]

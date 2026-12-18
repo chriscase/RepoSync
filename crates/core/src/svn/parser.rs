@@ -226,6 +226,16 @@ pub(super) struct LogFault {
 }
 
 pub(super) fn parse_verbose_log(xml: &str) -> Result<Vec<SvnLogEntry>, LogFault> {
+    let mut entries = Vec::new();
+    parse_verbose_log_into(xml, &mut entries).map(|()| entries)
+}
+
+/// As [`parse_verbose_log`], but on a fault `entries` keeps every entry that
+/// closed before it, so one exact re-read can repair only the faulting one.
+pub(super) fn parse_verbose_log_into(
+    xml: &str,
+    entries: &mut Vec<SvnLogEntry>,
+) -> Result<(), LogFault> {
     let mut fault = LogFault {
         revision: None,
         missing: "parse error",
@@ -236,7 +246,6 @@ pub(super) fn parse_verbose_log(xml: &str) -> Result<Vec<SvnLogEntry>, LogFault>
         input = input.split_once("?>").ok_or(fault)?.1.trim_start();
     }
     input = input.strip_prefix("<log>").ok_or(fault)?.trim_start();
-    let mut entries = Vec::new();
     while !input.starts_with("</log>") {
         let (header, rest) = input
             .strip_prefix("<logentry")
@@ -268,14 +277,11 @@ pub(super) fn parse_verbose_log(xml: &str) -> Result<Vec<SvnLogEntry>, LogFault>
         let mut changed_paths = Vec::new();
         if let Some(rest) = input.strip_prefix("<paths/>") {
             input = rest.trim_start();
-        } else {
-            input = input
-                .strip_prefix("<paths>")
-                .ok_or(LogFault {
-                    missing: "paths",
-                    ..fault
-                })?
-                .trim_start();
+        } else if let Some(rest) = input.strip_prefix("<paths>") {
+            // No <paths> at all is a real empty revision (svndumpfilter,
+            // svnsync): SVN omits it when nothing changed. A partial authz
+            // read drops <msg> instead, which is still refused below.
+            input = rest.trim_start();
             while !input.starts_with("</paths>") {
                 let (header, rest) = input
                     .strip_prefix("<path")
@@ -326,7 +332,7 @@ pub(super) fn parse_verbose_log(xml: &str) -> Result<Vec<SvnLogEntry>, LogFault>
     if input != "</log>" {
         return Err(fault);
     }
-    Ok(entries)
+    Ok(())
 }
 
 fn log_attributes(mut input: &str) -> Option<std::collections::HashMap<&str, String>> {
@@ -383,15 +389,35 @@ fn log_text(mut s: &str) -> Option<String> {
 mod verbose_tests {
     use super::*;
     #[test]
+    fn message_without_paths_is_a_complete_empty_revision() {
+        // Exactly what `svn log --xml --verbose` prints for an empty revision.
+        let xml =
+            r#"<log><logentry revision="3"><author>z</author><msg>empty</msg></logentry></log>"#;
+        let entries = parse_verbose_log(xml).unwrap();
+        assert_eq!(
+            (entries[0].revision, entries[0].message.as_str()),
+            (3, "empty")
+        );
+        assert!(entries[0].changed_paths.is_empty());
+        // A wholly unreadable revision has neither, and is still refused.
+        let err =
+            parse_verbose_log(r#"<log><logentry revision="3"></logentry></log>"#).unwrap_err();
+        assert_eq!((err.missing, err.revision), ("msg", Some(3)));
+    }
+    #[test]
+    fn a_fault_keeps_only_entries_that_closed_before_it() {
+        let xml = r#"<log><logentry revision="2"><msg>a</msg></logentry><logentry revision="3"><paths><path action="A">/b</path></paths></logentry></log>"#;
+        let mut entries = Vec::new();
+        let err = parse_verbose_log_into(xml, &mut entries).unwrap_err();
+        assert_eq!((err.missing, err.revision, err.paths), ("msg", Some(3), 1));
+        assert_eq!(entries.iter().map(|e| e.revision).collect::<Vec<_>>(), [2]);
+    }
+    #[test]
     fn strict_team_xml_rejects_partial_entries_not_empty_messages() {
         let xml = r#"<log><logentry revision="2"><author>test</author><paths><path action="A">/a</path></paths><msg></msg></logentry></log>"#;
         assert_eq!(parse_verbose_log(xml).unwrap()[0].message, "");
         for (broken, reason) in [
             (xml.replace("<msg></msg>", ""), "msg"),
-            (
-                xml.replace(r#"<paths><path action="A">/a</path></paths>"#, ""),
-                "paths",
-            ),
             (xml.replace("</log>", ""), "parse error"),
             (xml.replace("</path>", "</other>"), "parse error"),
             (xml.replace("/a", "/a&bad;"), "parse error"),

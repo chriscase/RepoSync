@@ -77,15 +77,14 @@ reposync audit --limit 10
 - Daemon not running → `systemctl status reposync`
 - Sync is paused due to unresolved conflict → `reposync conflicts list`
 - Webhook not configured (relying on polling) → check poll interval
-- Suspected echo → compare the exact final trailer and, for Git, the applied pair/revision/SHA in `sync_records`. See [Echo Suppression](architecture.md#echo-suppression).
+- Suspected echo → compare the exact final trailer (for Git, also the import block). See [Echo Suppression](architecture.md#echo-suppression).
 
 ### Team poll reports an incomplete SVN log
 
-The engine checks two verbose reads of the same fixed revision range before applying anything. Missing `msg` (not an explicitly empty message), missing `paths`, malformed XML, or different revision lists or path counts hold the whole range. The poll returns a transient error and retries next cycle without advancing the SVN cursor. A failed SVN command retains its own classification, including permanent authentication and access errors.
+The engine reads the verbose log of the fixed revision range once. Missing `msg` (not an explicitly empty message) or malformed XML is incomplete. A revision with `msg` and no `paths` is a real empty revision and is complete. On an incomplete entry the engine reads that one revision again: if that read is complete it applies the entries before it and that revision, and reads the rest next poll. Otherwise the poll returns a transient error and retries next cycle without advancing the SVN cursor. A failed SVN command retains its own classification, including permanent authentication and access errors.
 
-Look for **incomplete SVN log** once per pair and revision per daemon process. It shows the pair name, revision (range start if unknown), reason, path counts when available and up to 4 KiB of XML with URL userinfo stripped. Treat excerpts as private: they may still contain paths, authors or log text. Repeated errors after that warning can mean the account sees only part of the revision, or that its message property is absent. Verify visibility and repository health with an administrator; don't move the cursor past it. Two similarly incomplete replies with all required fields and equal path counts cannot reliably be detected.
+Look for **incomplete SVN log** once per pair and revision per daemon process. It shows the pair name, revision (range start if unknown), reason, path counts when available and up to 4 KiB of XML with URL userinfo stripped. Treat excerpts as private: they may still contain paths, authors or log text. Repeated errors after that warning can mean the account sees only part of the revision, or that its message property is absent. Verify visibility and repository health with an administrator; don't move the cursor past it. A reply that drops paths but keeps every required element cannot be detected.
 
-Before replaying old history, verify that applied receipts still exist. Retention can remove them; an old Git copy without its receipt will not be suppressed by its trailer alone. Do not infer that all such commits are safe to replay.
 
 ### Webhook not received
 

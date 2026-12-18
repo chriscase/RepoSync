@@ -53,7 +53,7 @@
 - Need to verify fix with clean test after watermark fix deployed
 
 ### Team echo history and incomplete logs (#426)
-- Old Git copies with pruned receipts are not identifiable by their trailer alone; review before any historical replay. Persistent partial visibility or a missing log property can block the pair until corrected. See [troubleshooting](docs/troubleshooting.md#team-poll-reports-an-incomplete-svn-log).
+- A Git commit is the tool's own copy when its last nonblank line is exactly `[reposync] synced from SVN rN`, or it ends in the import block (`[reposync] imported from SVN rN`, `SVN-Author:`, `SVN-Date:`). A human commit whose literal last line is that trailer is skipped and does not reach SVN. Persistent partial visibility or a missing log property (no `svn:log` at all) can block the pair until corrected. See [troubleshooting](docs/troubleshooting.md#team-poll-reports-an-incomplete-svn-log).
 
 ## Hardening Needed
 
