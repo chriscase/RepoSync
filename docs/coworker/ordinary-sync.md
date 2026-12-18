@@ -85,12 +85,12 @@ every file, in the form SVN stores them.
 
 | What you commit | What happens |
 |---|---|
-| Text, binary and empty files, any line endings | Carried both ways, byte for byte. |
+| Text, binary and empty files without translation properties, any line endings | Carried both ways, byte for byte. |
 | Executable bit (`chmod +x`, `svn:executable`) | Carried both ways. |
 | Symbolic links | Carried both ways as links (`svn:special` in SVN). A target longer than 1024 bytes, or one SVN cannot store, holds the pair. |
-| A file, folder or link replaced by another kind | Carried both ways. Replacing a folder that still holds SVN content your commit did not delete holds the pair. |
+| A file, folder or link replaced by another kind | Carried both ways. Replacing a folder that still holds SVN content your commit did not delete holds the pair. An SVN file blocking a Git folder after a skip also holds the pair. |
 | Files with `svn:keywords` | Git holds the unexpanded form (`$Id$`), which is what SVN stores. Do not commit expanded keywords. |
-| Files with `svn:eol-style` | Git holds SVN's stored line endings. A Git commit that SVN would store differently is held before anything is written to SVN. |
+| Files with `svn:eol-style` | Git holds SVN's stored line endings. Use LF throughout for native files; mixed endings hold the pair. A Git commit that SVN would store differently is held before anything is written to SVN. |
 | Files in Git LFS (`filter=lfs` in `.gitattributes`) | Carried both ways as the file's real bytes: SVN never holds pointer text. Git to SVN: RepoSync downloads the object, checks that its SHA-256 and length are the pointer's, and writes those bytes to SVN. A missing or damaged object holds the pair with `lfs_object_missing` before anything is written to SVN; a commit whose object is lost can be skipped. SVN to Git: an edit to a file that Git keeps in LFS is committed as a new pointer, and the object is uploaded before the branch is pushed. A commit that only moves a file into LFS changes nothing in SVN and makes no revision. The RepoSync host needs `git-lfs`; without it the pair holds with `lfs_unavailable`. One object may be at most 1 GiB; a pointer that declares more is held with `lfs_object_too_large` without a download, and skipping the commit releases the pair. |
 | SVN files above the pair's LFS threshold (`lfs_threshold_mb` above 0) | Git stores the file as an LFS pointer, under a `.gitattributes` rule for that one path (`/dir/file.bin filter=lfs ...`), which exists in Git only. Other files of the same extension stay ordinary files. Raising or lowering the threshold later converts nothing that is already in Git. |
 | A file Git stores whole although a `.gitattributes` rule gives its path to LFS (the rule was committed later and the file was not converted) | Stays in Git exactly as it is while other changes are carried in either direction; SVN holds its bytes. A Git commit made from an SVN revision changes only the paths that revision changed. An SVN revision that edits the file is committed as an LFS pointer with its object uploaded; so is a conversion you commit in Git, which changes nothing in SVN. |
@@ -104,7 +104,7 @@ every file, in the form SVN stores them.
 | `svn merge` (a whole branch, one revision, or a reverse merge) | Git gets one ordinary commit with the file changes the merge made. `svn:mergeinfo` stays in SVN only. A revision that records a merge and changes no file makes no Git commit. |
 | An SVN tag or branch copy, or any other revision outside the pair's SVN path | Nothing is written to Git. The audit log gets one `svn_to_git_no_target` row naming the revisions, and the pair goes on syncing. |
 | `svn:externals` | Not carried. A revision that sets `svn:externals` on a folder in the pair's SVN path (adds it, changes its value, or adds a folder that has one) holds the pair with `svn_externals` until every such property is removed in SVN with `svn propdel`. While any folder in the path has the property, even an empty one or one from before RepoSync checked, Git commits are not written to SVN (`unsupported SVN external or special node`); SVN revisions that leave the externals alone still cross to Git. The import refuses them. |
-| A link named `.gitignore`, `.gitattributes` or `.gitmodules` | Refused. |
+| A link named `.gitignore`, `.gitattributes` or `.gitmodules` | Refused in both directions at any depth. |
 
 A Git `.gitattributes` rule or a `core.autocrlf` setting that rewrites line
 endings stops the pair instead of syncing different bytes. The Git commit made
