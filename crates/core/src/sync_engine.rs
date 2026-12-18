@@ -341,17 +341,8 @@ impl SyncEngine {
 
     async fn do_sync_cycle(&self, stats: &mut SyncStats) -> Result<(), SyncError> {
         // 1. Fetch changes from both sides.
-        let (svn_changes, svn_read_complete) = self.fetch_svn_changes().await?;
-        // After a repaired re-read only part of the SVN range is known. Git
-        // changes must not be checked against or applied over revisions this
-        // cycle never read; they wait for the next poll.
-        // The fetch still runs: it is the cycle's only pull, and SVN -> Git
-        // must commit on an up-to-date mirror. The Git cursor only moves when
-        // changes are applied, so discarding them here loses nothing.
-        let mut git_changes = self.fetch_git_changes().await?;
-        if !svn_read_complete {
-            git_changes.clear();
-        }
+        let svn_changes = self.fetch_svn_changes().await?;
+        let git_changes = self.fetch_git_changes().await?;
 
         // 2. Detect conflicts.
         let conflicts = self.detect_conflicts_internal(&svn_changes, &git_changes);
@@ -1607,7 +1598,7 @@ impl SyncEngine {
     // Change fetching
     // -----------------------------------------------------------------------
 
-    async fn fetch_svn_changes(&self) -> Result<(Vec<SvnChangeSet>, bool), SyncError> {
+    async fn fetch_svn_changes(&self) -> Result<Vec<SvnChangeSet>, SyncError> {
         // Try the repo table watermark first (authoritative), then fall back
         // to kv_state, then to commit_map / sync_records for legacy databases.
         let mut last_rev = 0i64;
@@ -1697,7 +1688,7 @@ impl SyncEngine {
         if head_rev <= last_rev {
             save_detected();
             debug!("SVN is up to date");
-            return Ok((Vec::new(), true));
+            return Ok(Vec::new());
         }
 
         let pair = self.effective_repo_id().unwrap_or(&self.config.github.repo);
@@ -1707,7 +1698,7 @@ impl SyncEngine {
             .transpose()?
             .flatten()
             .map(|r| r.name);
-        let (entries, complete) = svn
+        let entries = svn
             .checked_sync_log(
                 last_rev + 1,
                 head_rev,
@@ -1768,7 +1759,7 @@ impl SyncEngine {
             .collect();
 
         debug!(count = change_sets.len(), "fetched SVN change sets");
-        Ok((change_sets, complete))
+        Ok(change_sets)
     }
 
     async fn fetch_git_changes(&self) -> Result<Vec<GitChangeSet>, SyncError> {

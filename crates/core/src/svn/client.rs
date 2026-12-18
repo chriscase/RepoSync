@@ -115,14 +115,13 @@ impl SvnClient {
     /// that one revision again and use it if that read is complete; the
     /// entries after it are left for the next poll. Nothing is merged across
     /// reads, and a short but complete-looking reply cannot be detected here.
-    /// The flag is false when entries after the repaired one were not read.
     pub(crate) async fn checked_sync_log(
         &self,
         start: i64,
         end: i64,
         pair: &str,
         name: &str,
-    ) -> Result<(Vec<SvnLogEntry>, bool), SvnError> {
+    ) -> Result<Vec<SvnLogEntry>, SvnError> {
         use super::parser::parse_verbose_log_into;
         let range = format!("{start}:{end}");
         let xml = self.sync_log_xml(&range, false).await?;
@@ -144,7 +143,7 @@ impl SvnClient {
             return Err(incomplete(rev, "revision mismatch", None, None, &xml));
         }
         let fault = match parsed {
-            Ok(()) => return Ok((entries, true)),
+            Ok(()) => return Ok(entries),
             Err(fault) => fault,
         };
         // Only a fault inside a named revision of this range can be re-read.
@@ -166,7 +165,7 @@ impl SvnClient {
                     && one[0].changed_paths.len() >= fault.paths =>
             {
                 entries.append(&mut one);
-                Ok((entries, rev == end))
+                Ok(entries)
             }
             Ok(one) => Err(incomplete(
                 rev,
