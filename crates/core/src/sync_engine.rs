@@ -345,11 +345,13 @@ impl SyncEngine {
         // After a repaired re-read only part of the SVN range is known. Git
         // changes must not be checked against or applied over revisions this
         // cycle never read; they wait for the next poll.
-        let git_changes = if svn_read_complete {
-            self.fetch_git_changes().await?
-        } else {
-            Vec::new()
-        };
+        // The fetch still runs: it is the cycle's only pull, and SVN -> Git
+        // must commit on an up-to-date mirror. The Git cursor only moves when
+        // changes are applied, so discarding them here loses nothing.
+        let mut git_changes = self.fetch_git_changes().await?;
+        if !svn_read_complete {
+            git_changes.clear();
+        }
 
         // 2. Detect conflicts.
         let conflicts = self.detect_conflicts_internal(&svn_changes, &git_changes);

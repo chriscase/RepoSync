@@ -350,11 +350,16 @@ async fn one_reread_repairs_only_the_faulting_revision() {
     svn.set_sync_log_fixture(Some((range.replace("<msg>Both files</msg>", ""), only_r2)));
     // A Git change waiting while only part of the SVN range is known must not
     // be checked or applied against revisions this cycle never read.
-    let git = dir.join("work");
-    fs::write(git.join("c"), "from git\n").unwrap();
-    run(&git, "git", &["add", "c"]);
-    run(&git, "git", &["commit", "-qm", "From Git"]);
-    run(&git, "git", &["push", "-q"]);
+    // Pushed from another clone, so the engine's mirror is behind origin and
+    // the partial cycle must still pull before it commits SVN -> Git.
+    run(dir, "git", &["clone", "-q", "origin.git", "other"]);
+    let other = dir.join("other");
+    run(&other, "git", &["config", "user.name", "Bob"]);
+    run(&other, "git", &["config", "user.email", "bob@example.com"]);
+    fs::write(other.join("c"), "from git\n").unwrap();
+    run(&other, "git", &["add", "c"]);
+    run(&other, "git", &["commit", "-qm", "From Git"]);
+    run(&other, "git", &["push", "-q"]);
     let sync = engine(dir, svn.clone());
     let partial = sync.run_sync_cycle().await.unwrap();
     assert_eq!((partial.svn_to_git_count, partial.git_to_svn_count), (1, 0));
