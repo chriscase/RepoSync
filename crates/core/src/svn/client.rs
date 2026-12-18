@@ -181,6 +181,9 @@ pub(crate) fn parse_revision_changes(
     })
 }
 
+#[cfg(all(debug_assertions, feature = "test-support"))]
+pub type LogTestHook = Arc<dyn Fn(&[&str], &str) -> String + Send + Sync>;
+
 /// Asynchronous client for interacting with an SVN repository via the CLI.
 #[derive(Clone)]
 pub struct SvnClient {
@@ -195,6 +198,8 @@ pub struct SvnClient {
     /// Whether this client imports history as SVN stores it. See
     /// [`SvnClient::for_team_import`].
     stored_form: bool,
+    #[cfg(all(debug_assertions, feature = "test-support"))]
+    log_test_reply: Arc<std::sync::Mutex<Option<LogTestHook>>>,
 }
 
 // Never log unvalidated userinfo/query text, including unsupported or malformed
@@ -261,6 +266,8 @@ impl SvnClient {
             refresh_config: None,
             carry_links: false,
             stored_form: false,
+            #[cfg(all(debug_assertions, feature = "test-support"))]
+            log_test_reply: Default::default(),
         };
         info!(url = %diagnostic_url(&client.url), username = %client.username, "created SvnClient");
         client
@@ -480,19 +487,90 @@ impl SvnClient {
         } else {
             end_rev.to_string()
         };
-        let rev_range = format!("{}:{}", start_rev, end_str);
+        let mut next = start_rev;
+        let mut entries = Vec::new();
+        loop {
+            let range = format!("{next}:{end_str}");
+            match self.verbose_log(&range).await {
+                Ok(page) => {
+                    entries.extend(page);
+                    return Ok(entries);
+                }
+                Err(SvnError::IncompleteLogEntry {
+                    revision,
+                    missing,
+                    paths_seen,
+                    raw_excerpt,
+                    complete_prefix,
+                }) => {
+                    entries.extend(complete_prefix);
+                    let revision = revision.or((next == end_rev).then_some(next));
+                    let refusal = |complete_prefix| SvnError::IncompleteLogEntry {
+                        revision,
+                        missing,
+                        paths_seen,
+                        raw_excerpt,
+                        complete_prefix,
+                    };
+                    // Only a single-revision request identifies a revision
+                    // when the XML was torn before its opening tag.
+                    let Some(rev) = revision else {
+                        return Err(refusal(entries));
+                    };
+                    if rev == i64::MAX
+                        || rev < next
+                        || (end_rev >= 0 && rev > end_rev)
+                        || entries.last().is_some_and(|e| e.revision >= rev)
+                    {
+                        return Err(refusal(entries));
+                    }
+                    // One exact, independent retry. Do not combine paths,
+                    // trust an empty result, or consume a different revision.
+                    let retry = match self.verbose_log(&rev.to_string()).await {
+                        Ok(page)
+                            if page.len() == 1
+                                && page[0].revision == rev
+                                && page[0].changed_paths.len() >= paths_seen =>
+                        {
+                            page
+                        }
+                        Ok(_) | Err(SvnError::IncompleteLogEntry { .. }) => {
+                            return Err(refusal(entries))
+                        }
+                        Err(other) => return Err(other),
+                    };
+                    entries.extend(retry);
+                    if rev == end_rev {
+                        return Ok(entries);
+                    }
+                    // A torn reply may have lost its entire tail; get that
+                    // range independently, never infer that it was empty.
+                    next = rev + 1;
+                }
+                Err(other) => return Err(other),
+            }
+        }
+    }
+
+    async fn verbose_log(&self, range: &str) -> Result<Vec<SvnLogEntry>, SvnError> {
         let output = self
             .run_svn(&[
                 "log",
                 "--xml",
                 "--verbose",
                 "-r",
-                &rev_range,
+                range,
                 "--",
                 &literal_url(&self.url, None)?,
             ])
             .await?;
         parse_svn_log(&output)
+    }
+
+    /// Replace successful log stdout on this client (including clones) until cleared.
+    #[cfg(all(debug_assertions, feature = "test-support"))]
+    pub fn set_log_test_reply(&self, reply: Option<LogTestHook>) {
+        *self.log_test_reply.lock().unwrap() = reply;
     }
 
     /// A complete bounded verbose observation for checkpoint proof. Unlike
@@ -1487,7 +1565,7 @@ impl SvnClient {
                 &literal_url(url, Some(to))?,
             ])
             .await?;
-        Ok(parse_svn_log(&output)?
+        Ok(super::parser::parse_message_log(&output)?
             .into_iter()
             .map(|entry| (entry.revision, entry.message))
             .collect())
@@ -1607,6 +1685,13 @@ impl SvnClient {
             stdout_len = stdout.len(),
             "svn command completed"
         );
+        #[cfg(all(debug_assertions, feature = "test-support"))]
+        if *verb == "log" {
+            let hook = self.log_test_reply.lock().unwrap().clone();
+            if let Some(replace) = hook {
+                return Ok(replace(args, &stdout));
+            }
+        }
         Ok(stdout)
     }
 

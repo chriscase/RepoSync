@@ -56,6 +56,17 @@ pub enum SvnError {
     #[error("svn command failed (exit {exit_code}): {stderr}")]
     CommandFailed { exit_code: i32, stderr: String },
 
+    /// An otherwise successful log command omitted required evidence.
+    /// The revision is unknown when the reply ended before its header.
+    #[error("incomplete SVN log entry (revision {revision:?}, missing {missing}, {paths_seen} paths observed)")]
+    IncompleteLogEntry {
+        revision: Option<i64>,
+        missing: &'static str,
+        paths_seen: usize,
+        raw_excerpt: String,
+        complete_prefix: Vec<crate::svn::SvnLogEntry>,
+    },
+
     /// Could not parse the XML output produced by `svn`.
     #[error("failed to parse svn XML output: {0}")]
     XmlParseError(String),
@@ -95,6 +106,7 @@ impl SvnError {
     /// server hooks, and missing binaries.
     pub fn is_permanent(&self) -> bool {
         match self {
+            SvnError::IncompleteLogEntry { .. } => false,
             SvnError::AuthenticationFailed { .. } => true,
             SvnError::BinaryNotFound(_) => true,
             SvnError::LineageRefused { .. } => true,

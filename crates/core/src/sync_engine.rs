@@ -3310,7 +3310,7 @@ impl SyncEngine {
         let admission = tokio::task::block_in_place(|| self.inspect_team_history())?;
 
         // 1. Fetch changes from both sides.
-        let (svn_changes, outside_runs) = self.fetch_svn_changes().await?;
+        let (svn_changes, outside_runs) = self.fetch_svn_changes(&admission).await?;
         let git_fetch = self.fetch_git_changes(&admission, &svn_changes).await?;
 
         stats.git_replay_has_more = git_fetch.has_more;
@@ -6250,6 +6250,7 @@ impl SyncEngine {
 
     async fn fetch_svn_changes(
         &self,
+        admission: &TeamHistoryAdmission,
     ) -> Result<(Vec<SvnChangeSet>, Vec<OutsidePathRun>), SyncError> {
         let last_rev = if let Some(rid) = self.effective_repo_id() {
             // Team mode: scoped import baseline is the only SVN checkpoint
@@ -6359,10 +6360,18 @@ impl SyncEngine {
             return Ok((Vec::new(), Vec::new()));
         }
 
-        let entries = svn
-            .log(last_rev + 1, head_rev)
-            .await
-            .map_err(SyncError::SvnError)?;
+        // Never record the unread tail as outside-path work, or publish
+        // pending Git changes against an incomplete SVN conflict horizon.
+        let (entries, head_rev) = match svn.log(last_rev + 1, head_rev).await {
+            Ok(entries) => (entries, head_rev),
+            Err(crate::errors::SvnError::IncompleteLogEntry {
+                complete_prefix, ..
+            }) if !complete_prefix.is_empty() && admission.remote_tip == admission.checkpoint => {
+                let through = complete_prefix.last().unwrap().revision;
+                (complete_prefix, through)
+            }
+            Err(error) => return Err(SyncError::SvnError(error)),
+        };
 
         // Verbose SVN logs use repository-relative paths even when the client
         // targets trunk or a custom branch. Project exactly once from canonical

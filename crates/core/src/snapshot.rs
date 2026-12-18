@@ -80,7 +80,7 @@ pub async fn resolve_snapshot_pin(
             head.uuid
         );
     }
-    let (copy_from_path, copy_from_rev) = copy_ancestry_if_available(svn, operative).await;
+    let (copy_from_path, copy_from_rev) = copy_ancestry_if_available(svn, operative).await?;
     info!(
         uuid = %pinned.uuid,
         url = %pinned.url,
@@ -99,19 +99,23 @@ pub async fn resolve_snapshot_pin(
     })
 }
 
-async fn copy_ancestry_if_available(svn: &SvnClient, rev: i64) -> (Option<String>, Option<i64>) {
+async fn copy_ancestry_if_available(
+    svn: &SvnClient,
+    rev: i64,
+) -> Result<(Option<String>, Option<i64>)> {
     match svn.log(rev, rev).await {
         Ok(entries) => {
             for entry in entries {
                 for path in entry.changed_paths {
                     if path.copy_from_path.is_some() {
-                        return (path.copy_from_path, path.copy_from_rev);
+                        return Ok((path.copy_from_path, path.copy_from_rev));
                     }
                 }
             }
-            (None, None)
+            Ok((None, None))
         }
-        Err(_) => (None, None),
+        Err(e @ crate::errors::SvnError::IncompleteLogEntry { .. }) => Err(e.into()),
+        Err(_) => Ok((None, None)),
     }
 }
 
