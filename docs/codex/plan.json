@@ -3,7 +3,7 @@
  "repo": "chriscase/RepoSync",
  "base": "epic/reposync-reliability-61",
  "goal": "Everything still buildable on the Reliability epic (#61), handed to Codex in gated waves: the file-kind limits, #268 and #73, the lab's PARTIAL rows, the Dec 13 incident fixes (legacy hotfix, incomplete-read guard, diagnostics), the remaining import, repair, skip, cleanup and writer-lease stories, and a regression-guard catalog so none of it can quietly come back.",
- "updated": "2026-12-15",
+ "updated": "2026-12-17",
  "defaults": [
   "Goal: everything still buildable on the Reliability epic #61, plus the Dec 13 incident fixes. Partial Sync #52, tags and releases, the live team instance, runners and the hook-gate lane (#213, #309) stay with Chris.",
   "Base branch: epic/reposync-reliability-61 for every story except the legacy hotfix #426, which targets legacy/team-install-hotfix (the line the site runs). main is far behind the epic and is never a target.",
@@ -80,8 +80,8 @@
   {
    "n": 1,
    "name": "Wave 1",
-   "gate": "Open once this playbook's PR #419 merges (it adds the regression-guard checker every prompt runs). #403, LDAP #420 and Git tags #422 are already in.",
-   "gate_state": "waiting",
+   "gate": "Open: this playbook (#419) merged into the epic on Dec 16 (9d600a7), so the regression-guard checker every prompt runs is in. #403, LDAP #420 and Git tags #422 are already in.",
+   "gate_state": "open",
    "prompts": true,
    "prs": [
     419
@@ -146,7 +146,7 @@
    "branch": "codex/268-pair-settings-refusals",
    "title": "Refuse unusable pair settings at save; record scheduler refusals",
    "prompt": "stories/w1-268-pair-settings.md",
-   "status": "ready",
+   "status": "merged",
    "closes": true,
    "owns": [
     "crates/web/src/api/setup.rs",
@@ -167,14 +167,15 @@
    "branch": "codex/404-commit-map-author",
    "title": "Commit map records the author Git stored",
    "prompt": "stories/w1-404-commit-map-author.md",
-   "status": "ready",
+   "status": "merged",
    "closes": true,
    "owns": [
     "crates/core/src/identity/",
     "crates/core/src/import.rs",
     "docs/identity-mapping.md"
    ],
-   "short": "Commit-map author"
+   "short": "Commit-map author",
+   "note": "Full fix (Chris): Team Git-author receipt plus import author. Follow-ups in #438."
   },
   {
    "id": "405",
@@ -185,7 +186,7 @@
    "branch": "codex/405-git-to-svn-named-holds",
    "title": "Git to SVN refuses by name what SVN cannot hold",
    "prompt": "stories/w1-405-git-to-svn-named-holds.md",
-   "status": "ready",
+   "status": "merged",
    "closes": true,
    "owns": [
     "crates/core/src/sync_engine.rs",
@@ -206,7 +207,7 @@
    "branch": "codex/73-conflict-applier-gaps",
    "title": "Close the conflict applier's test gaps",
    "prompt": "stories/w1-73-conflict-applier-gaps.md",
-   "status": "ready",
+   "status": "merged",
    "closes": false,
    "owns": [
     "crates/core/src/sync_engine/conflict_apply.rs",
@@ -225,7 +226,7 @@
    "branch": "codex/406-lab-partial-rows",
    "title": "Lab: real verdicts for harness-only PARTIAL rows",
    "prompt": "stories/w1-406-lab-partial-rows.md",
-   "status": "ready",
+   "status": "merged",
    "closes": true,
    "owns": [
     "tests/acceptance-lab/",
@@ -243,7 +244,7 @@
    "branch": "codex/426-legacy-incomplete-read-echo",
    "title": "Legacy hotfix: retry an incomplete SVN read; echo only by the tool's own trailer",
    "prompt": "stories/w1-426-legacy-incomplete-read-and-echo.md",
-   "status": "ready",
+   "status": "merged",
    "closes": true,
    "owns": [
     "crates/core/src/svn/parser.rs",
@@ -262,7 +263,7 @@
    "branch": "codex/427-incomplete-svn-read-guard",
    "title": "Never import an SVN revision that was read incompletely",
    "prompt": "stories/w1-427-incomplete-svn-read-guard.md",
-   "status": "ready",
+   "status": "merged",
    "closes": true,
    "owns": [
     "crates/core/src/svn/",
