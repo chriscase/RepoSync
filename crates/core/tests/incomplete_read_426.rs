@@ -348,21 +348,32 @@ async fn one_reread_repairs_only_the_faulting_revision() {
     let only_r2 = run(dir, "svn", &["log", "--verbose", "--xml", "-r", "2", &url]);
     let mut svn = SvnClient::new(&url, "", "");
     svn.set_sync_log_fixture(Some((range.replace("<msg>Both files</msg>", ""), only_r2)));
+    // A Git change waiting while only part of the SVN range is known must not
+    // be checked or applied against revisions this cycle never read.
+    let git = dir.join("work");
+    fs::write(git.join("c"), "from git\n").unwrap();
+    run(&git, "git", &["add", "c"]);
+    run(&git, "git", &["commit", "-qm", "From Git"]);
+    run(&git, "git", &["push", "-q"]);
     let sync = engine(dir, svn.clone());
-    assert_eq!(sync.run_sync_cycle().await.unwrap().svn_to_git_count, 1);
+    let partial = sync.run_sync_cycle().await.unwrap();
+    assert_eq!((partial.svn_to_git_count, partial.git_to_svn_count), (1, 0));
     assert_eq!(
         sync.db().get_state("last_svn_rev").unwrap().as_deref(),
         Some("2")
     );
+    assert_eq!(run(dir, "svnlook", &["youngest", "svn"]).trim(), "3");
     svn.set_sync_log_fixture(None);
     let sync = engine(dir, svn);
-    assert_eq!(sync.run_sync_cycle().await.unwrap().svn_to_git_count, 1);
+    let whole = sync.run_sync_cycle().await.unwrap();
+    assert_eq!((whole.svn_to_git_count, whole.git_to_svn_count), (1, 1));
+    assert_eq!(run(dir, "svn", &["cat", &format!("{url}/c")]), "from git\n");
     assert_eq!(sync.run_sync_cycle().await.unwrap().svn_to_git_count, 0);
     assert_eq!(
         sync.db().get_state("last_svn_rev").unwrap().as_deref(),
         Some("3")
     );
-    assert_eq!(sync.db().count_sync_records().unwrap(), 2);
+    assert_eq!(sync.db().count_sync_records().unwrap(), 3);
     assert_eq!(
         run(&dir.join("origin.git"), "git", &["show", "main:b"]),
         "later\n"
