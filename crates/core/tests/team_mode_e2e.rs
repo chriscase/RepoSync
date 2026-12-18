@@ -17096,3 +17096,6 @@ mod lfs_ongoing;
 
 #[path = "team_mode_e2e/tag_sync.rs"]
 mod tag_sync;
+
+#[path = "team_mode_e2e/git_to_svn_named_holds.rs"]
+mod git_to_svn_named_holds;

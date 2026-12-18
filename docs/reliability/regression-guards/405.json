@@ -1,0 +1,69 @@
+{
+  "issue": 405,
+  "title": "Team Git to SVN preflight holds",
+  "guards": [
+    {
+      "id": "TEAM_405_CONTROL_NAME_LINK",
+      "crate": "core",
+      "binary": "team_mode_e2e",
+      "test": "git_to_svn_named_holds::control_name_link_holds_until_skip_and_correction",
+      "proves": "A real Team pair holds a Git rule-file link by name with SVN, watermarks and transactions unchanged; skip and an ordinary file converge once."
+    },
+    {
+      "id": "TEAM_405_CONTROL_NAME_CLASSIFIER",
+      "crate": "core",
+      "binary": "lib",
+      "test": "sync_engine::tests::control_link_preflight_uses_only_name_and_mode",
+      "proves": "Git rule names at any depth are refused as links, not as ordinary files or deletions, on inert entry metadata."
+    },
+    {
+      "id": "TEAM_405_MIXED_NATIVE",
+      "crate": "core",
+      "binary": "team_mode_e2e",
+      "test": "git_to_svn_named_holds::mixed_native_endings_hold_until_skip_and_correction",
+      "proves": "Mixed endings under native translation hold before publication; skip and an LF edit converge once."
+    },
+    {
+      "id": "TEAM_405_RETAINED_FILE",
+      "crate": "core",
+      "binary": "team_mode_e2e",
+      "test": "git_to_svn_named_holds::skipped_submodule_does_not_authorize_removing_an_svn_file",
+      "proves": "A skipped pointer leaves a file in SVN: a folder cannot displace it implicitly; skip and correction restore equality."
+    },
+    {
+      "id": "TEAM_405_RETAINED_CHILD_DELETE",
+      "crate": "core",
+      "binary": "team_mode_e2e",
+      "test": "git_to_svn_named_holds::deleting_a_skipped_folder_child_under_a_retained_file_writes_nothing",
+      "proves": "Deleting a child that never reached SVN, under a file a skip retained, writes nothing and raises no raw I/O error."
+    },
+    {
+      "id": "TEAM_405_NO_TRANSLATION",
+      "crate": "core",
+      "binary": "team_mode_e2e",
+      "test": "git_to_svn_named_holds::mixed_endings_without_translation_stay_exact",
+      "proves": "No behaviour change: without an EOL property a mixed file stays byte exact."
+    },
+    {
+      "id": "TEAM_405_ORDINARY_LINK",
+      "crate": "core",
+      "binary": "team_mode_e2e",
+      "test": "svn_content_parity::git_links_become_svn_links",
+      "proves": "No behaviour change: ordinary links continue to cross as links."
+    },
+    {
+      "id": "TEAM_405_ORDINARY_SWAP",
+      "crate": "core",
+      "binary": "team_mode_e2e",
+      "test": "svn_content_parity::git_swaps_between_file_folder_and_link_land_as_one_revision_each",
+      "proves": "No behaviour change: an explicit file-to-folder swap still lands atomically."
+    },
+    {
+      "id": "TEAM_405_CONSISTENT_NATIVE",
+      "crate": "core",
+      "binary": "team_mode_e2e",
+      "test": "svn_content_parity::a_git_edit_to_a_keyword_file_is_verified_against_what_svn_stores",
+      "proves": "No behaviour change: a consistent native-EOL edit still crosses."
+    }
+  ]
+}

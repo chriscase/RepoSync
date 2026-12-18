@@ -511,6 +511,22 @@ the path and the SVN revision or Git commit.
   fetch succeeds and the hold stays, the checkout's object store is damaged:
   stop the service and run `git fsck` in
   `<data_dir>/repos/<pair id>/git-repo`.
+- **"git_control_name_link"**: the Git commit would carry a symbolic link
+  named `.gitignore`, `.gitattributes` or `.gitmodules` at any depth. Use an
+  ordinary file for rules, or give the link a different name.
+- **"svn_eol_style_mixed_endings"**: the Git edit mixes line endings in
+  a file marked `svn:eol-style native`. Save the file with LF throughout.
+  Unmarked files still carry their exact bytes.
+- **"svn_file_where_git_has_folder"**: SVN still holds a file where Git
+  needs a folder, for example after skipping a submodule. The file has
+  not been removed. Restore it as a file first. If you want a folder,
+  make the ordinary file-to-folder change in a separate commit.
+
+  Each of these three holds stops **that commit** before publication.
+  Review all its paths with the operator. Skipping excludes the entire
+  commit, not just the path in the message. Send the corrected files and
+  any other needed changes in a later commit and verify both trees.
+  A later Git commit alone does not bypass an earlier pending commit.
 - **"git_submodule"**: a Git commit adds a submodule or moves its pointer. The
   message names the path, the Git commit, and the commit the submodule points
   at. Submodules do not cross to SVN and nothing was written. Skip the named

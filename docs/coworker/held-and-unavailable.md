@@ -19,6 +19,20 @@ The following pieces have since been delivered on Reliability:
   They protect the selected clone's normal Git commands, including linked
   worktrees; they are not server-side enforcement.
 
+## Team commits waiting for an operator
+
+Git to SVN stops before publishing the affected commit:
+
+- `git_control_name_link`: rename the link or store the Git rules in an
+  ordinary file. The three rule names are reserved for files at any depth.
+- `svn_eol_style_mixed_endings`: save the native-EOL file with LF throughout.
+- `svn_file_where_git_has_folder`: SVN retained a file. Restore the file in
+  Git before deliberately replacing it with a folder in a separate commit.
+
+Ask the operator to review the named commit and [skip it only if appropriate](../troubleshooting.md).
+A skip omits every change in the commit. Reapply the intended changes in a
+corrected commit and check that both sides agree. Do not edit the bridge.
+
 ## The held remainder
 
 | #71 criterion | Still open | Safe next step |
