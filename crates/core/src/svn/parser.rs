@@ -326,12 +326,13 @@ pub(crate) fn parse_copy_history_entries(
 /// A verbose log page is a unit of evidence. Missing elements are not
 /// interchangeable with intentionally empty values.
 pub fn parse_svn_log(xml: &str) -> Result<Vec<SvnLogEntry>, SvnError> {
-    parse_log(xml, true)
+    parse_log(xml)
 }
 
-// The message-only query deliberately does not request --verbose.
+// The message-only query deliberately does not request --verbose; with no
+// <paths> requested, the same rules apply (a missing <msg> refuses).
 pub(super) fn parse_message_log(xml: &str) -> Result<Vec<SvnLogEntry>, SvnError> {
-    parse_log(xml, false)
+    parse_log(xml)
 }
 
 fn incomplete(
@@ -358,16 +359,16 @@ fn incomplete(
     }
 }
 
-fn parse_log(xml: &str, verbose: bool) -> Result<Vec<SvnLogEntry>, SvnError> {
+fn parse_log(xml: &str) -> Result<Vec<SvnLogEntry>, SvnError> {
     match roxmltree::Document::parse(xml) {
-        Ok(doc) => parse_document(xml, &doc, verbose),
+        Ok(doc) => parse_document(xml, &doc),
         Err(_) => {
             // Only retain a prefix if it independently parses up to a new
             // entry boundary. Never synthesize data for the torn entry.
             if let Some((before, tail)) = xml.rsplit_once("<logentry") {
                 let prefix = format!("{before}</log>");
                 if let Ok(doc) = roxmltree::Document::parse(&prefix) {
-                    let entries = parse_document(xml, &doc, verbose)?;
+                    let entries = parse_document(xml, &doc)?;
                     let revision = tail.split_once('>').and_then(|(attrs, _)| {
                         let header = format!("<logentry{attrs}/>");
                         roxmltree::Document::parse(&header)
@@ -394,7 +395,6 @@ fn parse_log(xml: &str, verbose: bool) -> Result<Vec<SvnLogEntry>, SvnError> {
 fn parse_document(
     xml: &str,
     document: &roxmltree::Document<'_>,
-    verbose: bool,
 ) -> Result<Vec<SvnLogEntry>, SvnError> {
     if !document.root_element().has_tag_name("log") {
         return Err(incomplete(xml, None, "xml", 0, Vec::new()));
@@ -416,9 +416,9 @@ fn parse_document(
             });
             return Err(incomplete(xml, Some(revision), "msg", count, entries));
         }
-        if verbose && paths.is_none() {
-            return Err(incomplete(xml, Some(revision), "paths", 0, entries));
-        }
+        // A present <msg> with no <paths> is a real empty revision (common
+        // after svndumpfilter or svnsync): SVN omits <paths> when nothing
+        // changed. A partial authz read drops <msg> instead, handled above.
         let field = |name| {
             entry
                 .children()
@@ -710,19 +710,27 @@ mod tests {
 
     #[test]
     fn malformed_or_missing_paths_is_incomplete() {
-        for (xml, reason) in [
-            (
-                r#"<log><logentry revision="7"><msg/></logentry></log>"#,
-                "paths",
-            ),
-            (r#"<log><logentry revision="7"><paths><path"#, "xml"),
-        ] {
-            let error = parse_svn_log(xml).unwrap_err();
-            assert!(!error.is_permanent());
-            assert!(error.to_string().contains(reason));
-        }
+        let xml = r#"<log><logentry revision="7"><paths><path"#;
+        let error = parse_svn_log(xml).unwrap_err();
+        assert!(!error.is_permanent());
+        assert!(error.to_string().contains("xml"));
         let xml = r#"<log><logentry revision="7"><paths><path action="A">/a</path></paths><msg></msg></logentry></log>"#;
         assert_eq!(parse_svn_log(xml).unwrap()[0].message, "");
+    }
+    #[test]
+    fn message_without_paths_is_a_complete_empty_revision() {
+        // Exactly what `svn log --xml --verbose` prints for an empty revision.
+        let xml =
+            r#"<log><logentry revision="3"><author>z</author><msg>empty</msg></logentry></log>"#;
+        let entries = parse_svn_log(xml).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            (entries[0].revision, entries[0].message.as_str()),
+            (3, "empty")
+        );
+        assert!(entries[0].changed_paths.is_empty());
+        let xml = r#"<log><logentry revision="3"><msg/></logentry></log>"#;
+        assert!(parse_svn_log(xml).unwrap()[0].changed_paths.is_empty());
     }
     #[test]
     fn interrupted_entry_keeps_only_closed_prefix_and_redacts_excerpt() {

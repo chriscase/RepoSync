@@ -14,7 +14,21 @@
       "crate": "core",
       "binary": "lib",
       "test": "svn::parser::tests::malformed_or_missing_paths_is_incomplete",
-      "proves": "Missing paths and torn XML are incomplete; an intentionally empty message is accepted."
+      "proves": "Torn XML is incomplete; an intentionally empty message is accepted."
+    },
+    {
+      "id": "SVN_LOG_EMPTY_REVISION",
+      "crate": "core",
+      "binary": "lib",
+      "test": "svn::parser::tests::message_without_paths_is_a_complete_empty_revision",
+      "proves": "An entry with a message and no paths is a complete empty revision, not an incomplete read."
+    },
+    {
+      "id": "SVN_LOG_EMPTY_REVISION_REAL",
+      "crate": "core",
+      "binary": "svn_incomplete_read_427",
+      "test": "empty_revision_is_complete",
+      "proves": "A real svnserve read spanning an empty revision succeeds and returns it with no changed paths."
     },
     {
       "id": "SVN_LOG_EXCERPT",

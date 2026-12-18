@@ -573,3 +573,45 @@ async fn concurrent_git_change_waits_for_complete_svn_history() {
     assert_eq!(f.state(), before);
     assert_eq!(run(root, "svnlook", &["youngest", "repo"]), "5");
 }
+
+// An empty revision (no changed paths, as left by svndumpfilter or svnsync)
+// comes back with <msg> and no <paths>. It is complete: a read that spans it
+// must succeed, or a root-URL read would stall on every poll.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_revision_is_complete() {
+    let f = Pair::new().await;
+    let dump = "SVN-fs-dump-format-version: 2\n\nRevision-number: 4\n\
+                Prop-content-length: 57\nContent-length: 57\n\n\
+                K 7\nsvn:log\nV 8\nfiltered\nK 10\nsvn:author\nV 1\nz\nPROPS-END\n\n";
+    let out = Command::new("svnadmin")
+        .current_dir(f.dir.path())
+        .args(["load", "-q", "repo"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write;
+            child.stdin.take().unwrap().write_all(dump.as_bytes())?;
+            child.wait_with_output()
+        })
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let root = f.svn.url().trim_end_matches("/trunk").to_owned();
+    let xml = run(
+        f.dir.path(),
+        "svn",
+        &["log", "--xml", "--verbose", "-r", "4", &root],
+    );
+    assert!(
+        xml.contains("<msg>filtered</msg>") && !xml.contains("<paths"),
+        "{xml}"
+    );
+    let entries = SvnClient::new(root, "", "").log(1, 4).await.unwrap();
+    let revisions: Vec<_> = entries.iter().map(|e| e.revision).collect();
+    assert_eq!(revisions, [1, 2, 3, 4]);
+    assert_eq!(entries[3].message, "filtered");
+    assert!(entries[3].changed_paths.is_empty());
+}
