@@ -2906,7 +2906,16 @@ impl SyncEngine {
                         ));
                     }
                     Ok(_) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                    // A file in place of a parent (one a skip retained) means
+                    // the path is absent from the target, as NotFound does.
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        break
+                    }
                     Err(_) => {
                         return Err(self.record_history_block(
                             "unverified_no_target",
@@ -5673,15 +5682,10 @@ impl SyncEngine {
                                 &format!("Git commit {} needs a folder at '{prefix}', but SVN still holds a file there. Nothing was written to SVN", change.sha),
                                 Some(&change.sha), None, None, None));
                         }
-                        // Restoring a skipped folder to the retained file:
-                        // its children were never present in SVN.
-                        Some(NodeKind::File)
-                            if file_contents.iter().any(|(op, name, bytes)| {
-                                op != "D" && name == prefix && bytes.is_some()
-                            }) =>
-                        {
-                            return Ok(None)
-                        }
+                        // A deletion under a file SVN still holds: a skipped
+                        // commit left that file, so the child was never in SVN
+                        // and there is nothing to delete.
+                        Some(NodeKind::File) => return Ok(None),
                         _ => break,
                     }
                 }

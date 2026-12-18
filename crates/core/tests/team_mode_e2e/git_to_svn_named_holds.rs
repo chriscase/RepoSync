@@ -183,3 +183,75 @@ async fn mixed_endings_without_translation_stay_exact() {
     sync_to_svn(&pair, 1, "no translation").await;
     assert_quiet(&pair, "no translation").await;
 }
+
+// After both skips SVN still holds the file `module`. A later commit that only
+// deletes the folder's child has nothing to delete in SVN: it must neither
+// fail on the file in the way nor touch it.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_skipped_folder_child_under_a_retained_file_writes_nothing() {
+    let pair = pair("retained-child-delete").await;
+    pair.developer_commit("module", "keep this file\n", "seed");
+    developer_push(&pair);
+    sync_to_svn(&pair, 1, "seed").await;
+    let dev = &pair.developer;
+    git_cli(dev, &["rm", "--quiet", "module"]);
+    git_cli(
+        dev,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{},module", "5".repeat(40)),
+        ],
+    );
+    git_cli(dev, &["commit", "--quiet", "-m", "replace with submodule"]);
+    developer_push(&pair);
+    assert_hold(&pair, "git_submodule", "module").await;
+    skip_tip(&pair);
+    git_cli(dev, &["rm", "--quiet", "--cached", "module"]);
+    std::fs::create_dir_all(dev.join("module/src")).unwrap();
+    std::fs::write(dev.join("module/src/file"), "content\n").unwrap();
+    developer_commit_all(&pair, "use a folder");
+    developer_push(&pair);
+    assert_hold(&pair, "svn_file_where_git_has_folder", "module").await;
+    skip_tip(&pair);
+    let revision = svn_youngest(&pair.svn_repo_root);
+    let retained = svn_tree_at(&pair, revision);
+    git_cli(dev, &["rm", "--quiet", "-r", "module"]);
+    git_cli(dev, &["commit", "--quiet", "-m", "drop the folder"]);
+    developer_push(&pair);
+    pair.engine
+        .run_sync_cycle()
+        .await
+        .unwrap_or_else(|e| panic!("deleting a child SVN never held failed: {e:?}"));
+    let after = svn_youngest(&pair.svn_repo_root);
+    assert_eq!(svn_tree_at(&pair, after), retained);
+    assert!(reposync_core::history_inspect::load_history_block_for_repo(
+        pair.engine.db(),
+        &pair.repo_id
+    )
+    .unwrap()
+    .is_none());
+    assert_quiet(&pair, "child delete").await;
+    corrected_file(&pair, "module").await;
+}
+
+// A link named for a Git rule file is refused by name, before SVN is touched.
+// Skip and an ordinary file at that path converge once.
+#[tokio::test(flavor = "multi_thread")]
+async fn control_name_link_holds_until_skip_and_correction() {
+    let pair = pair("control-link").await;
+    pair.developer_commit("a/target", "ordinary\n", "seed");
+    developer_push(&pair);
+    sync_to_svn(&pair, 1, "seed").await;
+    let name = "a/.gitignore";
+    std::os::unix::fs::symlink("target", pair.developer.join(name)).unwrap();
+    developer_commit_all(&pair, "rule file as a link");
+    developer_push(&pair);
+    assert_eq!(git_mode(&pair, name), "120000");
+    assert_hold(&pair, "git_control_name_link", name).await;
+    skip_tip(&pair);
+    std::fs::remove_file(pair.developer.join(name)).unwrap();
+    corrected_file(&pair, name).await;
+    assert_sides_equal(&pair, "control link corrected");
+}
