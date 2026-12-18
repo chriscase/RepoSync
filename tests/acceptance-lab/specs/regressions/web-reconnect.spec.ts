@@ -11,22 +11,50 @@ const hashes = ["a".repeat(40), "b".repeat(40)];
 
 // A stand-in for the daemon and its page. The page polls GET /api/status and
 // renders the position region. `stale` is a page that stops asking after its
-// first failed request, as a page without recovery would.
-async function daemon(stale: boolean) {
+// first failed poll, as a page without recovery would. `once` ends the
+// outage right after one poll has failed: its warning renders after the last
+// failed request, so only a record of the status line can see it.
+type Display = "unavailable" | "stale" | "silent" | "hidden" | "stuck" | "brief" | "once";
+async function daemon(stale: boolean, display: Display = "unavailable") {
   const state = {revision: 4, hash: hashes[0], down: false};
   const sockets = new Set<Socket>();
-  const page = `<!doctype html><title>fixture</title><section data-rs-region="position"><h2>Sync Position</h2>
+  const page = `<!doctype html><title>fixture</title><div data-rs-region="health"><section aria-label="Repository status and evidence">
+<p role="status" id="availability">Loading status.</p></section></div>
+<section data-rs-region="position"><h2>Sync Position</h2>
 <div><span>Last SVN Revision</span><p id="revision">Unknown</p></div><div><span>Last Git Hash</span><p id="hash">Unknown</p></div></section><script>
 let stopped = false;
+window.failedPolls = 0;
+const statusLine = document.getElementById("availability");
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+// Like the dashboard's React Query: retry: 2, so a poll fails only after
+// three failed attempts with backoff between them (scaled down here), and the
+// warning renders a little after the last failure, not inside its event.
+async function read() {
+  for (let attempt = 0; ; attempt++) {
+    try { return await (await fetch("/api/status?repo_id=${pair.id}")).json(); }
+    catch (error) { if (attempt === 2) throw error; await pause(100 * 2 ** attempt); }
+  }
+}
 async function poll() {
   if (stopped) return;
   try {
-    const body = await (await fetch("/api/status?repo_id=${pair.id}")).json();
+    const body = await read();
     document.getElementById("revision").textContent = "r" + body.last_svn_revision;
     document.getElementById("hash").textContent = body.last_git_hash.substring(0, 12);
-  } catch { stopped = ${stale ? "true" : "false"}; }
+    if (${display !== "stuck"} || !window.failedPolls) {
+      statusLine.style.visibility = "visible";
+      statusLine.textContent = "Idle (stored state). Status observed.";
+    }
+  } catch {
+    window.failedPolls++;
+    stopped = ${stale};
+    await pause(50);
+    if (${display !== "silent"}) statusLine.textContent = "Unknown. ${display === "stale" ? "Status observation stale" : "Status unavailable / malformed"}.";
+    if (${display === "hidden"}) statusLine.style.visibility = "hidden";
+  }
+  if (!stopped) setTimeout(poll, 200);
 }
-poll(); setInterval(poll, 200);
+poll();
 </script>`;
   const server: Server = createServer((request, response) => {
     if (state.down) { request.socket.destroy(); return; }
@@ -57,11 +85,14 @@ poll(); setInterval(poll, 200);
   return {
     state,
     url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
-    restart: async () => {
+    restart: async (page: Page) => {
       state.down = true;
       for (const socket of sockets) socket.destroy();
-      await new Promise(resolve => setTimeout(resolve, 700));
-      state.down = false;
+      try {
+        // A brief outage is over before three attempts in a row have failed.
+        if (display === "brief") await new Promise(resolve => setTimeout(resolve, 150));
+        else await page.waitForFunction(count => (window as any).failedPolls >= count, stale || display === "once" ? 1 : 2, {timeout: 6_000});
+      } finally { state.down = false; }
     },
     close: () => new Promise<void>(resolve => { for (const socket of sockets) socket.destroy(); server.close(() => resolve()); }),
   };
@@ -73,7 +104,7 @@ function reconnectLab(page: Page, fixture: Awaited<ReturnType<typeof daemon>>, f
   let marked: {status: string; reason: string; qualification: string} | null = null;
   const receipts: string[] = [];
   const fake: any = {
-    page, ui: fixture.url, adminUser: "admin", adminPassword: "unused", reconnectWaitTimeout: 4_000,
+    page, ui: fixture.url, adminUser: "admin", adminPassword: "unused", reconnectWaitTimeout: 6_000,
     createPair: async () => pair,
     uiLogin: async () => { await page.goto(`${fixture.url}/login`); return {status: 200, json: {token}}; },
     api: async (_method: string, path: string) => {
@@ -81,7 +112,7 @@ function reconnectLab(page: Page, fixture: Awaited<ReturnType<typeof daemon>>, f
       return {status: 200, json: {last_svn_revision: fixture.state.revision, last_git_hash: fixture.state.hash}, text: ""};
     },
     snap: async () => snap(),
-    restartDaemon: async () => { await fixture.restart(); },
+    restartDaemon: () => fixture.restart(page),
     syncSvnChange: async () => {
       fixture.state.revision += 1; fixture.state.hash = hashes[1];
       // A harness that reloads the page would hide a page that cannot recover.
@@ -91,9 +122,7 @@ function reconnectLab(page: Page, fixture: Awaited<ReturnType<typeof daemon>>, f
     assertSingleReceipt: async (_pair: Pair, direction: string, source: string) => { receipts.push(`${direction}:${source}`); },
     waitUntil: (read: () => Promise<boolean>, timeout?: number) => Lab.prototype.waitUntil.call(fake, read, timeout),
     observation: () => undefined,
-    // The row is NOT_IMPLEMENTED: the UI has no WebSocket client. No run of
-    // this case may end in PASS.
-    pass: () => { throw new Error("the reconnect case must not pass: the product has no WebSocket reconnect"); },
+    pass: (reason: string) => { marked = {status: "PASS", reason, qualification: "executed"}; },
     mark: (status: string, reason: string, qualification = "") => { marked = {status, reason, qualification}; },
     gap: (reason: string) => { throw new Error(reason); },
     marked: () => marked,
@@ -104,25 +133,39 @@ function reconnectLab(page: Page, fixture: Awaited<ReturnType<typeof daemon>>, f
 
 const operation = {id: "WEB-RECONNECT", title: "fixture", suite: "full"};
 
-test("WEB-RECONNECT is PARTIAL, not PASS, when the open page shows the state recorded after the restart", async ({page}) => {
-  const fixture = await daemon(false);
-  try {
-    const fake = reconnectLab(page, fixture);
-    await runCase(fake, operation);
-    const verdict = fake.marked();
-    expect(verdict?.status).toBe("PARTIAL");
-    expect(verdict?.qualification).toBe("UNQUALIFIED");
-    // What was verified, and what the product lacks.
-    expect(verdict?.reason).toMatch(/r4 before the restart .* r5 and b{12} after it/);
-    expect(verdict?.reason).toMatch(/by HTTP polling/);
-    expect(verdict?.reason).toMatch(/no WebSocket client/);
-    expect(verdict?.reason).toMatch(/no disconnected state/);
-    expect(verdict?.reason).toMatch(/NOT_IMPLEMENTED/);
-    expect(verdict?.reason).not.toMatch(/replayed/);
-    expect(fake.receipts()).toEqual(["svn_to_git:5"]);
-    await expect(page.locator("#revision")).toHaveText("r5");
-  } finally { await fixture.close(); }
-});
+for (const display of ["unavailable", "stale", "once"] as const) {
+  test(`WEB-RECONNECT recovers by polling after a visible ${display} warning`, async ({page}) => {
+    const fixture = await daemon(false, display);
+    try {
+      const fake = reconnectLab(page, fixture);
+      await runCase(fake, operation);
+      expect(fake.marked()).toMatchObject({status: "PASS", qualification: "executed"});
+      expect(fake.marked().reason).toContain("HTTP polling");
+      expect(fake.marked().reason).toContain(display === "stale" ? "Status observation stale" : "Status unavailable / malformed");
+      expect(fake.marked().reason).toMatch(/r4 before the restart .* r5 and b{12} after it/);
+      expect(fake.marked().reason).not.toMatch(/replayed/);
+      expect(fake.receipts()).toEqual(["svn_to_git:5"]);
+      await expect(page.locator("#revision")).toHaveText("r5");
+    } finally { await fixture.close(); }
+  });
+}
+
+for (const display of ["silent", "hidden", "stuck", "brief"] as const) {
+  test(`WEB-RECONNECT rejects a ${display} outage indicator`, async ({page}) => {
+    const fixture = await daemon(false, display);
+    try {
+      const fake = reconnectLab(page, fixture);
+      if (display !== "stuck") {
+        await runCase(fake, operation);
+        expect(fake.marked()).toMatchObject({status: "PARTIAL", qualification: "UNQUALIFIED", reason: expect.stringMatching(/never showed an outage warning/)});
+      } else {
+        await expect(runCase(fake, operation)).rejects.toThrow(/did not clear/);
+        expect(fake.marked()).toBeNull();
+      }
+      expect(fixture.state.down).toBe(false);
+    } finally { await fixture.close(); }
+  });
+}
 
 test("WEB-RECONNECT fails when the open page does not recover after the restart", async ({page}) => {
   const fixture = await daemon(true);
