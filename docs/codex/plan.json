@@ -226,7 +226,7 @@
    "branch": "codex/406-lab-partial-rows",
    "title": "Lab: real verdicts for harness-only PARTIAL rows",
    "prompt": "stories/w1-406-lab-partial-rows.md",
-   "status": "in-review",
+   "status": "merged",
    "closes": true,
    "owns": [
     "tests/acceptance-lab/",
@@ -263,7 +263,7 @@
    "branch": "codex/427-incomplete-svn-read-guard",
    "title": "Never import an SVN revision that was read incompletely",
    "prompt": "stories/w1-427-incomplete-svn-read-guard.md",
-   "status": "in-review",
+   "status": "merged",
    "closes": true,
    "owns": [
     "crates/core/src/svn/",
