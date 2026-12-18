@@ -244,7 +244,7 @@
    "branch": "codex/426-legacy-incomplete-read-echo",
    "title": "Legacy hotfix: retry an incomplete SVN read; echo only by the tool's own trailer",
    "prompt": "stories/w1-426-legacy-incomplete-read-and-echo.md",
-   "status": "in-review",
+   "status": "merged",
    "closes": true,
    "owns": [
     "crates/core/src/svn/parser.rs",
