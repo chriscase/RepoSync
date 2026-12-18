@@ -215,6 +215,221 @@ fn parse_changed_paths(entry_xml: &str) -> Vec<SvnChangedPath> {
     paths
 }
 
+/// The generic log parser also reads non-verbose output. Team sync needs a
+/// stricter boundary: consume the entire fixed "svn log --xml --verbose"
+/// grammar before giving the engine even one revision.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LogFault {
+    pub revision: Option<i64>,
+    pub missing: &'static str,
+    pub paths: usize,
+}
+
+pub(super) fn parse_verbose_log(xml: &str) -> Result<Vec<SvnLogEntry>, LogFault> {
+    let mut entries = Vec::new();
+    parse_verbose_log_into(xml, &mut entries).map(|()| entries)
+}
+
+/// As [`parse_verbose_log`], but on a fault `entries` keeps every entry that
+/// closed before it, so one exact re-read can repair only the faulting one.
+pub(super) fn parse_verbose_log_into(
+    xml: &str,
+    entries: &mut Vec<SvnLogEntry>,
+) -> Result<(), LogFault> {
+    let mut fault = LogFault {
+        revision: None,
+        missing: "parse error",
+        paths: 0,
+    };
+    let mut input = xml.trim();
+    if input.starts_with("<?xml ") {
+        input = input.split_once("?>").ok_or(fault)?.1.trim_start();
+    }
+    input = input.strip_prefix("<log>").ok_or(fault)?.trim_start();
+    while !input.starts_with("</log>") {
+        let (header, rest) = input
+            .strip_prefix("<logentry")
+            .and_then(|s| s.split_once('>'))
+            .ok_or(fault)?;
+        let attrs = log_attributes(header).ok_or(fault)?;
+        let revision = attrs
+            .get("revision")
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|n| *n > 0)
+            .ok_or(fault)?;
+        fault.revision = Some(revision);
+        fault.paths = 0;
+        input = rest.trim_start();
+        let mut field = |name: &str| -> Result<Option<String>, LogFault> {
+            if let Some(rest) = input.strip_prefix(&format!("<{name}/>")) {
+                input = rest.trim_start();
+                return Ok(Some(String::new()));
+            }
+            let Some(rest) = input.strip_prefix(&format!("<{name}>")) else {
+                return Ok(None);
+            };
+            let (content, tail) = rest.split_once(&format!("</{name}>")).ok_or(fault)?;
+            input = tail.trim_start();
+            Ok(Some(log_text(content).ok_or(fault)?))
+        };
+        let author = field("author")?.unwrap_or_default();
+        let date = field("date")?.unwrap_or_default();
+        let mut changed_paths = Vec::new();
+        if let Some(rest) = input.strip_prefix("<paths/>") {
+            input = rest.trim_start();
+        } else if let Some(rest) = input.strip_prefix("<paths>") {
+            // No <paths> at all is a real empty revision (svndumpfilter,
+            // svnsync): SVN omits it when nothing changed. A partial authz
+            // read drops <msg> instead, which is still refused below.
+            input = rest.trim_start();
+            while !input.starts_with("</paths>") {
+                let (header, rest) = input
+                    .strip_prefix("<path")
+                    .and_then(|s| s.split_once('>'))
+                    .ok_or(fault)?;
+                let attrs = log_attributes(header).ok_or(fault)?;
+                let (path, rest) = rest.split_once("</path>").ok_or(fault)?;
+                let action = attrs
+                    .get("action")
+                    .filter(|s| matches!(s.as_str(), "A" | "D" | "M" | "R"))
+                    .ok_or(fault)?;
+                let path = log_text(path).filter(|s| s.starts_with('/')).ok_or(fault)?;
+                changed_paths.push(SvnChangedPath {
+                    action: action.clone(),
+                    path,
+                    copy_from_path: attrs.get("copyfrom-path").cloned(),
+                    copy_from_rev: attrs
+                        .get("copyfrom-rev")
+                        .map(|s| s.parse().map_err(|_| fault))
+                        .transpose()?,
+                });
+                fault.paths += 1;
+                input = rest.trim_start();
+            }
+            input = input["</paths>".len()..].trim_start();
+        }
+        let message = if let Some(rest) = input.strip_prefix("<msg/>") {
+            input = rest.trim_start();
+            String::new()
+        } else {
+            let rest = input.strip_prefix("<msg>").ok_or(LogFault {
+                missing: "msg",
+                ..fault
+            })?;
+            let (message, rest) = rest.split_once("</msg>").ok_or(fault)?;
+            input = rest.trim_start();
+            log_text(message).ok_or(fault)?
+        };
+        input = input.strip_prefix("</logentry>").ok_or(fault)?.trim_start();
+        entries.push(SvnLogEntry {
+            revision,
+            author,
+            date,
+            message,
+            changed_paths,
+        });
+    }
+    if input != "</log>" {
+        return Err(fault);
+    }
+    Ok(())
+}
+
+fn log_attributes(mut input: &str) -> Option<std::collections::HashMap<&str, String>> {
+    let mut attrs = std::collections::HashMap::new();
+    while !input.trim().is_empty() {
+        if !input.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let (name, rest) = input.trim_start().split_once('=')?;
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-') {
+            return None;
+        }
+        let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        let (value, tail) = rest[1..].split_once(quote)?;
+        if attrs.insert(name, log_text(value)?).is_some() {
+            return None;
+        }
+        input = tail;
+    }
+    Some(attrs)
+}
+
+// Decode each reference just once. Unknown entities, nested markup or a
+// cut-off reference in an otherwise closed document must not become data.
+fn log_text(mut s: &str) -> Option<String> {
+    if s.contains('<') || s.contains("]]>") {
+        return None;
+    }
+    let mut out = String::with_capacity(s.len());
+    while let Some((head, tail)) = s.split_once('&') {
+        out.push_str(head);
+        let (reference, rest) = tail.split_once(';')?;
+        out.push(match reference {
+            "amp" => '&',
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            _ if reference.starts_with("#x") => {
+                char::from_u32(u32::from_str_radix(&reference[2..], 16).ok()?)?
+            }
+            _ => char::from_u32(reference.strip_prefix('#')?.parse().ok()?)?,
+        });
+        s = rest;
+    }
+    out.push_str(s);
+    (!out.chars().any(
+        |c| matches!(c,'\0'..='\u{8}'|'\u{b}'|'\u{c}'|'\u{e}'..='\u{1f}'|'\u{fffe}'|'\u{ffff}'),
+    ))
+    .then_some(out)
+}
+
+#[cfg(test)]
+mod verbose_tests {
+    use super::*;
+    #[test]
+    fn message_without_paths_is_a_complete_empty_revision() {
+        // Exactly what `svn log --xml --verbose` prints for an empty revision.
+        let xml =
+            r#"<log><logentry revision="3"><author>z</author><msg>empty</msg></logentry></log>"#;
+        let entries = parse_verbose_log(xml).unwrap();
+        assert_eq!(
+            (entries[0].revision, entries[0].message.as_str()),
+            (3, "empty")
+        );
+        assert!(entries[0].changed_paths.is_empty());
+        // A wholly unreadable revision has neither, and is still refused.
+        let err =
+            parse_verbose_log(r#"<log><logentry revision="3"></logentry></log>"#).unwrap_err();
+        assert_eq!((err.missing, err.revision), ("msg", Some(3)));
+    }
+    #[test]
+    fn a_fault_keeps_only_entries_that_closed_before_it() {
+        let xml = r#"<log><logentry revision="2"><msg>a</msg></logentry><logentry revision="3"><paths><path action="A">/b</path></paths></logentry></log>"#;
+        let mut entries = Vec::new();
+        let err = parse_verbose_log_into(xml, &mut entries).unwrap_err();
+        assert_eq!((err.missing, err.revision, err.paths), ("msg", Some(3), 1));
+        assert_eq!(entries.iter().map(|e| e.revision).collect::<Vec<_>>(), [2]);
+    }
+    #[test]
+    fn strict_team_xml_rejects_partial_entries_not_empty_messages() {
+        let xml = r#"<log><logentry revision="2"><author>test</author><paths><path action="A">/a</path></paths><msg></msg></logentry></log>"#;
+        assert_eq!(parse_verbose_log(xml).unwrap()[0].message, "");
+        for (broken, reason) in [
+            (xml.replace("<msg></msg>", ""), "msg"),
+            (xml.replace("</log>", ""), "parse error"),
+            (xml.replace("</path>", "</other>"), "parse error"),
+            (xml.replace("/a", "/a&bad;"), "parse error"),
+            (xml.replace("</msg>", ""), "parse error"),
+        ] {
+            let err = parse_verbose_log(&broken).unwrap_err();
+            assert_eq!(err.missing, reason);
+            assert_eq!(err.revision, Some(2));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

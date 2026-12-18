@@ -4,7 +4,7 @@ This is a narrow backport to `legacy/team-install`. SVN commit messages use a pr
 
 All four Teams display snippets retain their 100/120/300-byte prefix budgets, backing up to a UTF-8 boundary before adding the ellipsis. This display change does not truncate stored history.
 
-The branch's existing schema, configuration, checkpoints, echo detection, timeouts, retries and APIs remain unchanged. In particular, this backport does **not** import the epic's durable reconciliation/uncertain-cleanup machinery. An existing message containing `[reposync]` is still treated as an echo by the legacy engine. SVN's inherited editor-sentinel handling is unchanged; lossless input transport does not establish arbitrary-message verbatim SVN behavior.
+The branch's existing schema, configuration, checkpoints, echo detection, timeouts, retries and APIs remain unchanged. In particular, this backport does **not** import the epic's durable reconciliation/uncertain-cleanup machinery. At #228, an existing message containing `[reposync]` was still treated as an echo. #426 subsequently tightened [Team echo suppression](../architecture.md#echo-suppression). SVN's inherited editor-sentinel handling is unchanged; lossless input transport does not establish arbitrary-message verbatim SVN behavior.
 
 ## Verification
 

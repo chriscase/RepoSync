@@ -50,7 +50,11 @@ Every state transition is logged to SQLite. On crash/restart, the daemon reads t
 
 ## Echo Suppression
 
-When the daemon syncs a commit from SVN to Git, that Git push triggers a webhook. The daemon must recognize this as its own work and skip it. This is tracked via the commit mapping table — if a Git push matches a known synced commit SHA, it's suppressed.
+In Team polling, the last nonblank line must match the direction exactly:
+- SVN copies end in `[reposync] synced from Git <7–40 hexadecimal digits>`.
+- Git copies end in `[reposync] synced from SVN r<digits>`, or in the import block `[reposync] imported from SVN r<digits>` followed by `SVN-Author:` and `SVN-Date:` lines. No `sync_records` receipt is required: retention prunes receipts, and a missing one must never send an old copy back to SVN.
+
+Quoting the marker in a revert or the middle of a message is ordinary work. The trailer writers, Personal mode, and schema are unchanged. An author on either side can still write an exact trailer as the last line, and that commit is then skipped.
 
 ## Conflict Resolution Pipeline
 

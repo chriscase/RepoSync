@@ -22,6 +22,8 @@ pub struct SvnClient {
     url: String,
     username: String,
     password: String,
+    #[cfg(debug_assertions)]
+    log_fixture: Option<std::sync::Arc<(String, String)>>,
 }
 
 // Custom Debug implementation that redacts the password field.
@@ -46,6 +48,8 @@ impl SvnClient {
             url: url.into(),
             username: username.into(),
             password: password.into(),
+            #[cfg(debug_assertions)]
+            log_fixture: None,
         };
         info!(url = %client.url, username = %client.username, "created SvnClient");
         client
@@ -83,6 +87,103 @@ impl SvnClient {
             .run_svn(&["log", "--xml", "--verbose", "-r", &rev_range, &self.url])
             .await?;
         parse_svn_log(&output)
+    }
+
+    /// Fault injection is confined to this client (and its clones) until cleared.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_sync_log_fixture(&mut self, replies: Option<(String, String)>) {
+        self.log_fixture = replies.map(std::sync::Arc::new);
+    }
+
+    async fn sync_log_xml(&self, range: &str, _verify: bool) -> Result<String, SvnError> {
+        let xml = self
+            .run_svn(&["log", "--xml", "--verbose", "-r", range, &self.url])
+            .await?;
+        #[cfg(debug_assertions)]
+        if let Some(pair) = &self.log_fixture {
+            return Ok(if _verify {
+                pair.1.clone()
+            } else {
+                pair.0.clone()
+            });
+        }
+        Ok(xml)
+    }
+
+    /// Read one bounded range once. Only when an entry is incomplete, read
+    /// that one revision again and use it if that read is complete; the
+    /// entries after it are left for the next poll. Nothing is merged across
+    /// reads, and a short but complete-looking reply cannot be detected here.
+    pub(crate) async fn checked_sync_log(
+        &self,
+        start: i64,
+        end: i64,
+        pair: &str,
+        name: &str,
+    ) -> Result<Vec<SvnLogEntry>, SvnError> {
+        use super::parser::parse_verbose_log_into;
+        let range = format!("{start}:{end}");
+        let xml = self.sync_log_xml(&range, false).await?;
+        let mut entries = Vec::new();
+        let parsed = parse_verbose_log_into(&xml, &mut entries);
+        let incomplete = |rev: i64, reason: &str, first, second, xml: &str| {
+            warn_once(pair, name, rev, reason, first, second, xml);
+            SvnError::XmlParseError(format!(
+                "incomplete verbose log at r{rev}: {reason}; retry next poll"
+            ))
+        };
+        let in_order = |log: &[SvnLogEntry]| {
+            log.iter().try_fold(start - 1, |previous, e| {
+                (e.revision > previous && e.revision <= end).then_some(e.revision)
+            })
+        };
+        if in_order(&entries).is_none() {
+            let rev = entries.first().map_or(start, |e| e.revision);
+            return Err(incomplete(rev, "revision mismatch", None, None, &xml));
+        }
+        let fault = match parsed {
+            Ok(()) => return Ok(entries),
+            Err(fault) => fault,
+        };
+        // Only a fault inside a named revision of this range can be re-read.
+        let Some(rev) = fault.revision.filter(|rev| (start..=end).contains(rev)) else {
+            return Err(incomplete(
+                fault.revision.unwrap_or(start),
+                fault.missing,
+                Some(fault.paths),
+                None,
+                &xml,
+            ));
+        };
+        entries.retain(|e| e.revision < rev);
+        let reread = self.sync_log_xml(&rev.to_string(), true).await?;
+        match super::parser::parse_verbose_log(&reread) {
+            Ok(mut one)
+                if one.len() == 1
+                    && one[0].revision == rev
+                    && one[0].changed_paths.len() >= fault.paths =>
+            {
+                entries.append(&mut one);
+                Ok(entries)
+            }
+            Ok(one) => Err(incomplete(
+                rev,
+                fault.missing,
+                Some(fault.paths),
+                one.iter()
+                    .find(|e| e.revision == rev)
+                    .map(|e| e.changed_paths.len()),
+                &xml,
+            )),
+            Err(again) => Err(incomplete(
+                rev,
+                fault.missing,
+                Some(fault.paths),
+                (again.revision == Some(rev)).then_some(again.paths),
+                &xml,
+            )),
+        }
     }
 
     #[instrument(skip(self), fields(url = %self.url, rev))]
@@ -641,6 +742,48 @@ fn parse_committed_revision(output: &str) -> Option<i64> {
     None
 }
 
+fn safe_excerpt(xml: &str) -> String {
+    // Strip userinfo before clipping, including credentials straddling the limit.
+    static USERINFO: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    let clean = USERINFO
+        .get_or_init(|| regex_lite::Regex::new(r"//[^\s/<>]+@").unwrap())
+        .replace_all(xml, "//");
+    let mut end = clean.len().min(4096);
+    while !clean.is_char_boundary(end) {
+        end -= 1
+    }
+    clean[..end].to_owned()
+}
+
+fn warn_once(
+    pair: &str,
+    name: &str,
+    revision: i64,
+    missing: &str,
+    first: Option<usize>,
+    second: Option<usize>,
+    xml: &str,
+) -> bool {
+    use std::{
+        collections::HashSet,
+        sync::{Mutex, OnceLock},
+    };
+    static WARNED: OnceLock<Mutex<HashSet<(String, i64)>>> = OnceLock::new();
+    if !WARNED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((pair.to_owned(), revision))
+    {
+        return false;
+    }
+    warn!(
+        pair = name, revision, missing, first_paths = ?first, second_paths = ?second,
+        xml = ?safe_excerpt(xml), "incomplete SVN log; will retry next poll"
+    );
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -658,5 +801,33 @@ mod tests {
     fn test_client_construction() {
         let client = SvnClient::new("https://svn.example.com/repo", "user", "pass");
         assert_eq!(client.url(), "https://svn.example.com/repo");
+    }
+}
+
+#[cfg(test)]
+mod log_warning_tests {
+    use super::*;
+
+    #[test]
+    fn warning_is_once_per_pair_and_revision_across_polls() {
+        assert!(warn_once("pair-a", "A", 5, "msg", Some(1), Some(1), ""));
+        assert!(!warn_once("pair-a", "A", 5, "paths", Some(2), Some(1), ""));
+        assert!(warn_once("pair-b", "B", 5, "msg", Some(1), Some(1), ""));
+        assert!(warn_once("pair-a", "A", 6, "msg", Some(1), Some(1), ""));
+    }
+    #[test]
+    fn excerpt_redacts_before_truncation() {
+        let xml = format!(
+            "svn://user:pass@example.org/{}https://alice:secret@example.com/{}",
+            "a".repeat(4057),
+            "你".repeat(5000)
+        );
+        // Both hosts fit after sanitization, but the raw boundary splits the second username.
+        assert!(xml[..4096].ends_with("ali"));
+        let safe = safe_excerpt(&xml);
+        assert!(safe.starts_with("svn://example.org/"));
+        assert!(safe.contains("https://example.com/"));
+        assert!(!safe.contains("alice"));
+        assert!((4094..=4096).contains(&safe.len()));
     }
 }

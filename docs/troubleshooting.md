@@ -77,7 +77,14 @@ reposync audit --limit 10
 - Daemon not running → `systemctl status reposync`
 - Sync is paused due to unresolved conflict → `reposync conflicts list`
 - Webhook not configured (relying on polling) → check poll interval
-- Echo suppression false positive → check commit mapping table
+- Suspected echo → compare the exact final trailer (for Git, also the import block). See [Echo Suppression](architecture.md#echo-suppression).
+
+### Team poll reports an incomplete SVN log
+
+The engine reads the verbose log of the fixed revision range once. Missing `msg` (not an explicitly empty message) or malformed XML is incomplete. A revision with `msg` and no `paths` is a real empty revision and is complete. On an incomplete entry the engine reads that one revision again: if that read is complete it applies the entries before it and that revision, and reads the rest next poll. Otherwise the poll returns a transient error and retries next cycle without advancing the SVN cursor. A failed SVN command retains its own classification, including permanent authentication and access errors.
+
+Look for **incomplete SVN log** once per pair and revision per daemon process. It shows the pair name, revision (range start if unknown), reason, path counts when available and up to 4 KiB of XML with URL userinfo stripped. Treat excerpts as private: they may still contain paths, authors or log text. Repeated errors after that warning can mean the account sees only part of the revision, or that its message property is absent. Verify visibility and repository health with an administrator; don't move the cursor past it. A reply that drops paths but keeps every required element cannot be detected.
+
 
 ### Webhook not received
 
