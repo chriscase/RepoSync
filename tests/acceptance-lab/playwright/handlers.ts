@@ -1564,8 +1564,9 @@ async function webReconnectCase(lab: Lab, op: LabOp): Promise<void> {
       log.push(lines.length === 1 && line.checkVisibility({opacityProperty: true, visibilityProperty: true}) ? line.innerText : "");
     };
     const observer = new MutationObserver(record);
-    observer.observe(document.querySelector('[data-rs-region="health"]') ?? document.body,
-      {subtree: true, childList: true, characterData: true, attributes: true});
+    // Observe the whole document: a remounted dashboard must not leave the
+    // observer on a detached node. select() still scopes the status line.
+    observer.observe(document.body, {subtree: true, childList: true, characterData: true, attributes: true});
     record();
     (window as unknown as Record<string, unknown>).labStatusLine = {log, stop: () => { record(); observer.disconnect(); }};
   });
