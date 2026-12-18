@@ -1545,28 +1545,33 @@ async function webReconnectCase(lab: Lab, op: LabOp): Promise<void> {
 
   const before = await lab.snap(pair);
   // Listen only to this page's GET for this pair, not the lab's own probes.
-  // Capture the visible warning on a failed poll, not after a healthy reply.
   const isPoll = (request: Request) => {
     const url = new URL(request.url());
     return request.method() === "GET" && url.origin === new URL(lab.ui).origin
       && url.pathname === "/api/status" && url.searchParams.get("repo_id") === pair.id;
   };
-  const samples: Promise<string>[] = [];
-  let recovered = false;
-  const sampleFailure = () => {
-    samples.push(availability.evaluateAll(nodes => {
-      const line = nodes[0] as HTMLElement | undefined;
-      return nodes.length === 1 && line?.checkVisibility({opacityProperty: true, visibilityProperty: true}) ? line.innerText : "";
-    }).then(text => recovered ? "" : text, () => ""));
-  };
-  const failed = (request: Request) => {
-    if (isPoll(request)) sampleFailure();
-  };
-  const responded = (response: Response) => {
-    if (!isPoll(response.request())) return;
-    if (response.status() >= 500) sampleFailure();
-    else if (samples.length) recovered = true;
-  };
+  // React Query retries a failed status read twice with backoff, so the
+  // warning renders only after the third failed attempt, and later than the
+  // request event that reports it. Record every text and visibility the
+  // status line takes from before the restart until it reads "Status
+  // observed" again, and judge the outage from that record, not from samples.
+  await page.evaluate(() => {
+    const select = () => document.querySelectorAll<HTMLElement>('[data-rs-region="health"] [aria-label="Repository status and evidence"] [role="status"]');
+    const log: string[] = [];
+    const record = () => {
+      const lines = select();
+      const line = lines[0];
+      log.push(lines.length === 1 && line.checkVisibility({opacityProperty: true, visibilityProperty: true}) ? line.innerText : "");
+    };
+    const observer = new MutationObserver(record);
+    observer.observe(document.querySelector('[data-rs-region="health"]') ?? document.body,
+      {subtree: true, childList: true, characterData: true, attributes: true});
+    record();
+    (window as unknown as Record<string, unknown>).labStatusLine = {log, stop: () => { record(); observer.disconnect(); }};
+  });
+  let failedPolls = 0;
+  const failed = (request: Request) => { if (isPoll(request)) failedPolls += 1; };
+  const responded = (response: Response) => { if (isPoll(response.request()) && response.status() >= 500) failedPolls += 1; };
   page.on("requestfailed", failed);
   page.on("response", responded);
   try {
@@ -1575,7 +1580,6 @@ async function webReconnectCase(lab: Lab, op: LabOp): Promise<void> {
     page.off("requestfailed", failed);
     page.off("response", responded);
   }
-  const outage = (await Promise.all(samples)).find(text => /Status (unavailable \/ malformed|observation stale)\.$/.test(text));
   await expect.poll(() => page.evaluate(() => (window as unknown as Record<string, {closed?: boolean}>).labSocketBefore?.closed === true),
     {timeout, message: "the socket opened before the restart was not closed by it"}).toBe(true);
   const restarted = await lab.snap(pair);
@@ -1609,15 +1613,21 @@ async function webReconnectCase(lab: Lab, op: LabOp): Promise<void> {
   await sameDocument();
   await expect(availability, "the outage warning did not clear on the recovered dashboard").toHaveText(current, {timeout});
   await expect(availability).toBeVisible({timeout});
+  const statusLog = await page.evaluate(() => {
+    const line = (window as unknown as Record<string, {log: string[]; stop: () => void}>).labStatusLine;
+    line.stop();
+    return line.log;
+  });
+  const outage = statusLog.find(text => /Status (unavailable \/ malformed|observation stale)\.$/.test(text));
   await lab.assertSingleReceipt(pair, "svn_to_git", after.svn);
 
   const second = await openPageSocket(lab, "labSocketAfter", token);
   if (second.first !== "connected") throw new Error(`/ws did not admit a new authenticated socket after the restart: ${second.first}`);
   await sameDocument();
-  lab.observation(`${pair.name}-web-reconnect`, {pair, baseline, outage, failedPolls: samples.length, reported, before, after,
+  lab.observation(`${pair.name}-web-reconnect`, {pair, baseline, outage, failedPolls, statusLog: [...new Set(statusLog)], reported, before, after,
     sockets: [first.first, "closed by restart", second.first], navigations, logins});
   if (!outage) {
-    lab.mark("PARTIAL", `HTTP polling recovered, but no outage warning was observed during a failed poll (${samples.length} failures); the restart may have completed between polls`, "UNQUALIFIED");
+    lab.mark("PARTIAL", `HTTP polling recovered, but the status line never showed an outage warning (${failedPolls} failed status requests); the dashboard warns only after three failed attempts in a row, so the restart may have been shorter than that`, "UNQUALIFIED");
     return;
   }
   lab.pass(`HTTP polling: r${baseline.revision} before the restart → ${outage} → r${reported.revision} and ${reported.hash.slice(0, 12)} after it; warning cleared without reload, navigation or login; one sync receipt; /ws separately checked by the harness`);

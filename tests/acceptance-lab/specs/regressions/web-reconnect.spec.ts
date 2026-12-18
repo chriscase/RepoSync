@@ -11,8 +11,10 @@ const hashes = ["a".repeat(40), "b".repeat(40)];
 
 // A stand-in for the daemon and its page. The page polls GET /api/status and
 // renders the position region. `stale` is a page that stops asking after its
-// first failed request, as a page without recovery would.
-type Display = "unavailable" | "stale" | "silent" | "hidden" | "stuck";
+// first failed poll, as a page without recovery would. `once` ends the
+// outage right after one poll has failed: its warning renders after the last
+// failed request, so only a record of the status line can see it.
+type Display = "unavailable" | "stale" | "silent" | "hidden" | "stuck" | "brief" | "once";
 async function daemon(stale: boolean, display: Display = "unavailable") {
   const state = {revision: 4, hash: hashes[0], down: false};
   const sockets = new Set<Socket>();
@@ -23,10 +25,20 @@ async function daemon(stale: boolean, display: Display = "unavailable") {
 let stopped = false;
 window.failedPolls = 0;
 const statusLine = document.getElementById("availability");
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+// Like the dashboard's React Query: retry: 2, so a poll fails only after
+// three failed attempts with backoff between them (scaled down here), and the
+// warning renders a little after the last failure, not inside its event.
+async function read() {
+  for (let attempt = 0; ; attempt++) {
+    try { return await (await fetch("/api/status?repo_id=${pair.id}")).json(); }
+    catch (error) { if (attempt === 2) throw error; await pause(100 * 2 ** attempt); }
+  }
+}
 async function poll() {
   if (stopped) return;
   try {
-    const body = await (await fetch("/api/status?repo_id=${pair.id}")).json();
+    const body = await read();
     document.getElementById("revision").textContent = "r" + body.last_svn_revision;
     document.getElementById("hash").textContent = body.last_git_hash.substring(0, 12);
     if (${display !== "stuck"} || !window.failedPolls) {
@@ -34,13 +46,15 @@ async function poll() {
       statusLine.textContent = "Idle (stored state). Status observed.";
     }
   } catch {
-    if (${display !== "silent"}) statusLine.textContent = "Unknown. ${display === "stale" ? "Status observation stale" : "Status unavailable / malformed"}.";
-    if (${display === "hidden"}) statusLine.style.visibility = "hidden";
     window.failedPolls++;
     stopped = ${stale};
+    await pause(50);
+    if (${display !== "silent"}) statusLine.textContent = "Unknown. ${display === "stale" ? "Status observation stale" : "Status unavailable / malformed"}.";
+    if (${display === "hidden"}) statusLine.style.visibility = "hidden";
   }
+  if (!stopped) setTimeout(poll, 200);
 }
-poll(); setInterval(poll, 200);
+poll();
 </script>`;
   const server: Server = createServer((request, response) => {
     if (state.down) { request.socket.destroy(); return; }
@@ -75,7 +89,9 @@ poll(); setInterval(poll, 200);
       state.down = true;
       for (const socket of sockets) socket.destroy();
       try {
-        await page.waitForFunction(count => (window as any).failedPolls >= count, stale ? 1 : 3, {timeout: 4_000});
+        // A brief outage is over before three attempts in a row have failed.
+        if (display === "brief") await new Promise(resolve => setTimeout(resolve, 150));
+        else await page.waitForFunction(count => (window as any).failedPolls >= count, stale || display === "once" ? 1 : 2, {timeout: 6_000});
       } finally { state.down = false; }
     },
     close: () => new Promise<void>(resolve => { for (const socket of sockets) socket.destroy(); server.close(() => resolve()); }),
@@ -88,7 +104,7 @@ function reconnectLab(page: Page, fixture: Awaited<ReturnType<typeof daemon>>, f
   let marked: {status: string; reason: string; qualification: string} | null = null;
   const receipts: string[] = [];
   const fake: any = {
-    page, ui: fixture.url, adminUser: "admin", adminPassword: "unused", reconnectWaitTimeout: 4_000,
+    page, ui: fixture.url, adminUser: "admin", adminPassword: "unused", reconnectWaitTimeout: 6_000,
     createPair: async () => pair,
     uiLogin: async () => { await page.goto(`${fixture.url}/login`); return {status: 200, json: {token}}; },
     api: async (_method: string, path: string) => {
@@ -117,7 +133,7 @@ function reconnectLab(page: Page, fixture: Awaited<ReturnType<typeof daemon>>, f
 
 const operation = {id: "WEB-RECONNECT", title: "fixture", suite: "full"};
 
-for (const display of ["unavailable", "stale"] as const) {
+for (const display of ["unavailable", "stale", "once"] as const) {
   test(`WEB-RECONNECT recovers by polling after a visible ${display} warning`, async ({page}) => {
     const fixture = await daemon(false, display);
     try {
@@ -134,14 +150,14 @@ for (const display of ["unavailable", "stale"] as const) {
   });
 }
 
-for (const display of ["silent", "hidden", "stuck"] as const) {
+for (const display of ["silent", "hidden", "stuck", "brief"] as const) {
   test(`WEB-RECONNECT rejects a ${display} outage indicator`, async ({page}) => {
     const fixture = await daemon(false, display);
     try {
       const fake = reconnectLab(page, fixture);
       if (display !== "stuck") {
         await runCase(fake, operation);
-        expect(fake.marked()).toMatchObject({status: "PARTIAL", qualification: "UNQUALIFIED", reason: expect.stringMatching(/no outage warning/)});
+        expect(fake.marked()).toMatchObject({status: "PARTIAL", qualification: "UNQUALIFIED", reason: expect.stringMatching(/never showed an outage warning/)});
       } else {
         await expect(runCase(fake, operation)).rejects.toThrow(/did not clear/);
         expect(fake.marked()).toBeNull();
